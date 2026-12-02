@@ -1,0 +1,8 @@
+[package]
+name = "rv32im-isa"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+zkdtvm-guest.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "batch-settlement-program"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+zkdtvm-guest = { path = "../../../crates/guest/zkvm", default-features = false, features = ["libm", "codec", "embedded"] }
+batch-settlement-types = { path = "../types" }
+sha3 = { version = "=0.10.8", default-features = false }
+
+[patch.crates-io]
+sha3 = { git = "https://github.com/AntChainOpenLabs/zkDTVM-patches", tag = "patch-sha3-0.10.8-zkdtvm-1.0.0-alpha" }

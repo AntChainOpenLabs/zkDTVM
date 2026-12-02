@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "zkdtvm-bench-guests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+abi = { path = "../../crates/foundation/abi" }
+zkdtvm-guest = { path = "../../crates/guest/zkvm" }
+
+[profile.release]
+opt-level = 3
+panic = "abort"

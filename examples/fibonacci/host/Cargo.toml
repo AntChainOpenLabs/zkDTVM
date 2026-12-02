@@ -1,0 +1,32 @@
+[package]
+name = "fibonacci-host"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+zkdtvm = { workspace = true, features = ["cpu"] }
+aot = { workspace = true, optional = true }
+rv32 = { workspace = true, optional = true }
+rv32-vm = { workspace = true, optional = true }
+clap = { version = "4.5", features = ["derive"] }
+
+
+[features]
+default = []
+aot = ["dep:aot", "dep:rv32", "dep:rv32-vm"]
+cuda = ["zkdtvm/cuda"]
+
+[[bin]]
+name = "fibonacci-cpu"
+path = "src/bin/fibonacci-cpu.rs"
+
+[[bin]]
+name = "fibonacci-aot"
+path = "src/bin/fibonacci-aot.rs"
+required-features = ["aot"]
+
+[[bin]]
+name = "fibonacci-gpu"
+path = "src/bin/fibonacci-gpu.rs"
+required-features = ["cuda"]

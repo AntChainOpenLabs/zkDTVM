@@ -1,0 +1,11 @@
+[package]
+name = "minimal"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+zkdtvm-guest.workspace = true
+
+[features]
+blake3 = ["zkdtvm-guest/blake3"]

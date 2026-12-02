@@ -1,0 +1,31 @@
+[workspace]
+
+[package]
+name = "zkdtvm-e2e"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+cuda = ["zkdtvm/cuda", "dep:cuda-backend"]
+internal-modes = ["dep:prover-core", "prover/test-utils"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+zkdtvm = { path = "../../crates/sdk", features = ["cpu"] }
+zkdtvm-build = { path = "../../crates/tooling/build" }
+zkdtvm-verifier = { path = "../../crates/verifier/seal", features = ["std"] }
+prover = { path = "../../crates/proof/prover" }
+prover-core = { path = "../../crates/proof/prover-core", optional = true }
+rv32-vm = { path = "../../crates/runtime/rv32-vm" }
+cuda-backend = { path = "../../crates/cuda/backend", optional = true, features = ["cuda"] }
+
+[dev-dependencies]
+aot = { path = "../../crates/runtime/aot" }
+rv32 = { path = "../../crates/runtime/rv32" }
+bincode = "1.3"
+batch-settlement-host = { path = "../../examples/batch-settlement/host" }
+batch-settlement-types = { path = "../../examples/batch-settlement/types" }
+tendermint-types = { path = "../../examples/tendermint/types" }
+serde_json = "1"

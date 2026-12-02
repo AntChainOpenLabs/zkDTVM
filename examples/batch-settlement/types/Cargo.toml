@@ -1,0 +1,8 @@
+[package]
+name = "batch-settlement-types"
+version.workspace = true
+edition = "2021"
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }

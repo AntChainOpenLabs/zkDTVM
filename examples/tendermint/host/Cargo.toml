@@ -1,0 +1,27 @@
+[package]
+name = "tendermint-host"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+bincode.workspace = true
+zkdtvm = { workspace = true, features = ["cpu"] }
+tendermint-types = { path = "../types" }
+serde_json = "1.0"
+tendermint = { version = "=0.40.4", default-features = false, features = ["rust-crypto"], optional = true }
+tendermint-testgen = { version = "=0.40.4", optional = true }
+
+[features]
+default = []
+fixtures = ["dep:tendermint", "dep:tendermint-testgen"]
+
+[[bin]]
+name = "tendermint-cpu"
+path = "src/bin/tendermint-cpu.rs"
+
+[[bin]]
+name = "generate-tendermint-fixtures"
+path = "src/bin/generate-fixtures.rs"
+required-features = ["fixtures"]

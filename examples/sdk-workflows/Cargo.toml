@@ -1,0 +1,22 @@
+[package]
+name = "sdk-workflows"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+zkdtvm = { workspace = true, features = ["std"] }
+
+
+[features]
+default = []
+cuda = ["zkdtvm/cuda"]
+
+[[bin]]
+name = "local_gpu"
+path = "src/bin/local_gpu.rs"
+required-features = ["cuda"]
+
+[[bin]]
+name = "verify_receipt"
+path = "src/bin/verify_receipt.rs"

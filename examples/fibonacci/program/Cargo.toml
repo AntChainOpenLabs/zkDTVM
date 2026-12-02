@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "fibonacci-program"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+zkdtvm-guest = { path = "../../../crates/guest/zkvm", default-features = false, features = [
+    "libm",
+    "codec",
+    "embedded",
+] }

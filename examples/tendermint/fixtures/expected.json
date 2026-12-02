@@ -1,0 +1,12 @@
+{
+  "app_hash": "0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C",
+  "checkpoint": {
+    "chain_id": "zkdtvm-example-1",
+    "hash": "A4BDE20006129E79B33659D3694B5487443605C0C39175664079C3768E50D333",
+    "height": 10
+  },
+  "policy": "zkdtvm/tendermint/v1:trust=1/3;period=1209600s;drift=5s",
+  "target_hash": "BC7088378B0A27A26E73A3BD5FFBCFE5E79C3EE7AD45AC78A7669035E2AA61CB",
+  "target_height": 12,
+  "verification_time": "2023-11-14T22:13:45Z"
+}

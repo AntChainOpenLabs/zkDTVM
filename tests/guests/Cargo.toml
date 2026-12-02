@@ -1,0 +1,11 @@
+[workspace]
+members = ["minimal", "rv32im-isa", "io-and-windows", "hash", "bigint", "curves", "patched-crates"]
+resolver = "2"
+
+[workspace.dependencies]
+abi = { path = "../../crates/foundation/abi" }
+zkdtvm-guest = { path = "../../crates/guest/zkvm", features = ["codec"] }
+ruint = { version = "=1.17.2", default-features = false }
+
+[profile.release]
+panic = "abort"

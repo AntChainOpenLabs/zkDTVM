@@ -1,0 +1,9 @@
+[package]
+name = "bigint"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+zkdtvm-guest.workspace = true
+ruint.workspace = true

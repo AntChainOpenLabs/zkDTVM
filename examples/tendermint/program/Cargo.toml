@@ -1,0 +1,15 @@
+[package]
+name = "tendermint-program"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+zkdtvm-guest = { path = "../../../crates/guest/zkvm", default-features = false, features = ["libm", "codec", "embedded"] }
+tendermint-types = { path = "../types" }
+tendermint = { version = "=0.40.4", default-features = false, features = ["rust-crypto"] }
+tendermint-light-client-verifier = { version = "=0.40.4", default-features = false, features = ["rust-crypto"] }
+serde_json = "1.0"
+time = ">=0.3.0, <0.3.37"
