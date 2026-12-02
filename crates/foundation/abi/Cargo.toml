@@ -1,0 +1,10 @@
+[package]
+publish = false
+name = "abi"
+description = "Shared zkDTVM guest/host ABI contract."
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+
+[lints]
+workspace = true

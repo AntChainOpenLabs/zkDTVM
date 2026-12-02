@@ -1,0 +1,46 @@
+[package]
+publish = false
+name = "prover"
+description = "Hart and Seal proof orchestration for zkDTVM."
+readme = "../../../README.md"
+version.workspace = true
+edition = { workspace = true }
+license = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+autobins = false
+
+[dependencies]
+zkdtvm-verifier = { workspace = true, features = ["catalog", "std"] }
+rv32-air = { workspace = true, default-features = false }
+rv32-vm = { workspace = true, default-features = false }
+rv32 = { workspace = true }
+prover-core = { workspace = true, default-features = false }
+protocol = { workspace = true, features = ["p3", "serde"] }
+
+# The recursion pipeline is the sole compression backend.
+recursion = { workspace = true }
+p3-field = { workspace = true }
+p3-matrix = { workspace = true }
+pcs = { workspace = true }
+bincode = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+tracing = { workspace = true }
+serde_json = { workspace = true }
+rayon = { workspace = true }
+
+aot = { workspace = true }
+
+[[bin]]
+name = "inspect-witness"
+path = "src/bin/inspect_witness.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+test-utils = []
+
+[dev-dependencies]
+sha2 = { workspace = true }

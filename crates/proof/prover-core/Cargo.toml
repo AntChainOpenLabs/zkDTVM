@@ -1,0 +1,41 @@
+[package]
+publish = false
+name = "prover-core"
+description = "Constraint compilation, proving, verification, and generic proof protocols."
+readme = "../../../README.md"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+# zkDTVM foundations
+derive = { workspace = true }
+abi = { workspace = true }
+protocol = { workspace = true, features = ["p3", "serde"] }
+zkdtvm-verifier.workspace = true
+
+# p3
+p3-air = { workspace = true }
+p3-field = { workspace = true }
+p3-matrix = { workspace = true }
+p3-maybe-rayon = { workspace = true, features = ["parallel"] }
+pcs = { workspace = true }
+whir-verify.workspace = true
+# misc
+serde = { workspace = true, features = ["derive", "rc"] }
+blake3 = { workspace = true }
+hashbrown = { workspace = true, features = ["serde", "inline-more"] }
+tracing = { workspace = true }
+
+bincode = { workspace = true }
+
+[features]
+default = []
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

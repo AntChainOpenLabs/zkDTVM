@@ -1,0 +1,27 @@
+[package]
+name = "zkdtvm-verifier"
+description = "Portable verification equations for zkDTVM Seals"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+protocol = { workspace = true }
+whir-verify.workspace = true
+blake3.workspace = true
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"], optional = true }
+
+[features]
+default = ["catalog"]
+std = []
+catalog = ["compression"]
+compression = ["dep:miniz_oxide"]
+bake = []
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+[package]
+publish = false
+name = "aot"
+description = "rv2x86 window compilation, loading, and replay."
+version.workspace = true
+edition = { workspace = true }
+license = { workspace = true }
+readme = "README.md"
+include = ["Cargo.toml", "README.md", "src/**", "native/CMakeLists.txt", "native/include/**", "native/src/**"]
+
+[dependencies]
+tracing = { workspace = true }
+abi = { workspace = true }
+rv32 = { workspace = true }
+rv32-vm = { workspace = true }
+sha2 = { workspace = true }
+thiserror = "1.0.63"
+tempfile = "3"
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libloading = "0.8.8"
+memfd = "0.6.5"
+libc = "0.2"
+
+[lints]
+workspace = true

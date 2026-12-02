@@ -1,0 +1,20 @@
+[package]
+publish = false
+name = "derive"
+description = "Derive macro for aligned zkDTVM AIR column layouts."
+readme = "../../../README.md"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[lib]
+proc-macro = true
+
+[dependencies]
+quote = "1.0"
+syn = { version = "1.0", features = ["full"] }
+
+[lints]
+workspace = true

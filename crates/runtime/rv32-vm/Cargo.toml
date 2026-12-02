@@ -1,0 +1,34 @@
+[package]
+publish = false
+name = "rv32-vm"
+description = "Native RV32 execution, capture, and deterministic replay for zkDTVM."
+readme = "../../../README.md"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+# zkDTVM
+abi = { workspace = true }
+protocol = { workspace = true }
+curves = { workspace = true }
+rv32 = { workspace = true }
+
+# misc
+hashbrown = { workspace = true, features = ["inline-more"] }
+tracing = { workspace = true }
+tiny-keccak = { version = "2.0.2", features = ["keccak"] }
+enum-map = { workspace = true }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+blst = "0.3.16"
+crypto-bigint = { version = "0.5.5", default-features = false }
+ruint = { version = "1.17.2", default-features = false }
+
+[dev-dependencies]
+num = "0.4.3"
+
+[lints]
+workspace = true

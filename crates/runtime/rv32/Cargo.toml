@@ -1,0 +1,24 @@
+[package]
+publish = false
+name = "rv32"
+description = "Stable proof-facing RV32 records, opcodes, and syscall identities for zkDTVM."
+readme = "../../../README.md"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+abi = { workspace = true }
+protocol = { workspace = true, features = ["p3", "serde"] }
+
+enum-map = { workspace = true }
+elf = "0.7.4"
+serde = { workspace = true, features = ["derive", "rc"] }
+strum = { version = "0.26.3", features = ["derive"] }
+thiserror = "1.0.63"
+tracing = { workspace = true }
+
+[lints]
+workspace = true

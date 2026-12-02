@@ -1,0 +1,19 @@
+[package]
+publish = false
+name = "protocol"
+description = "Pure semantic contracts for the zkDTVM proof protocol."
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+
+[dependencies]
+p3-field = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+
+[features]
+default = ["p3", "serde"]
+p3 = ["dep:p3-field"]
+serde = ["dep:serde"]
+
+[lints]
+workspace = true

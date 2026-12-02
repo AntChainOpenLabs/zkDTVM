@@ -1,0 +1,17 @@
+[package]
+name = "zkdtvm-verify"
+description = "Single-threaded verifier for a portable zkDTVM Seal"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+zkdtvm-verifier = { workspace = true, features = ["catalog", "std"] }
+
+[lints]
+workspace = true

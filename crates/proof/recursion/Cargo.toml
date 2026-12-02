@@ -1,0 +1,42 @@
+[package]
+publish = false
+name = "recursion"
+description = "Recursion AIRs, proof recording, and Seal verification."
+readme = "README.md"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+tracing = { workspace = true }
+p3-air = { workspace = true }
+p3-field = { workspace = true }
+p3-matrix = { workspace = true }
+p3-maybe-rayon = { workspace = true, features = ["parallel"] }
+derive = { workspace = true }
+blake3-air = { workspace = true }
+prover-core = { workspace = true }
+protocol = { workspace = true, features = ["p3", "serde"] }
+rv32-air = { workspace = true }
+rv32 = { workspace = true }
+pcs = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+bincode = { workspace = true }
+
+[dependencies.zkdtvm-verifier]
+workspace = true
+
+[dependencies.whir-verify]
+workspace = true
+
+[dependencies.miniz_oxide]
+version = "0.8.9"
+optional = true
+
+[features]
+seal-bake = ["dep:miniz_oxide", "zkdtvm-verifier/bake", "zkdtvm-verifier/compression"]
+
+[lints]
+workspace = true

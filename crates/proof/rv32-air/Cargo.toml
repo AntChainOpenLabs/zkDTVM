@@ -1,0 +1,36 @@
+[package]
+publish = false
+name = "rv32-air"
+description = "Core zkDTVM machine AIRs and trace evaluation."
+readme = "../../../README.md"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+tracing = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+ruint = { version = "1.17.2", default-features = false }
+p3-air = { workspace = true }
+p3-field = { workspace = true }
+p3-matrix = { workspace = true }
+p3-maybe-rayon = { workspace = true, features = ["parallel"] }
+derive = { workspace = true }
+abi = { workspace = true }
+
+prover-core = { workspace = true }
+protocol = { workspace = true, features = ["p3", "serde"] }
+rv32 = { workspace = true }
+curves = { workspace = true }
+
+[dev-dependencies]
+num = "0.4.3"
+
+[lib]
+path = "src/lib.rs"
+bench = false
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+publish = false
+name = "blake3-air"
+description = "BLAKE3 compression, streams and transcript AIRs."
+readme = "../../../README.md"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+derive = { workspace = true }
+prover-core = { workspace = true, default-features = false }
+p3-air = { workspace = true }
+p3-field = { workspace = true }
+p3-matrix = { workspace = true }
+p3-maybe-rayon = { workspace = true, features = ["parallel"] }
+
+[lints]
+workspace = true

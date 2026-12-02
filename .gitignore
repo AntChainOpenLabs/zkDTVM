@@ -1,0 +1,14 @@
+target/
+/build/
+*.elf
+/examples/*/elf/
+**/.DS_Store
+**/._*
+*.log
+*.ncu-rep
+*.profraw
+*.profdata
+.idea/
+.vscode/
+/benches/out/
+/benches/elf/

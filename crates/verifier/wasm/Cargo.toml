@@ -1,0 +1,24 @@
+[package]
+name = "zkdtvm-verifier-wasm"
+description = "Single-threaded WebAssembly entry point for the zkDTVM Seal verifier"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zkdtvm-verifier = { workspace = true, features = ["catalog"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+dlmalloc = { version = "0.2.13", features = ["global"] }
+spin = { version = "0.9.9", default-features = false, features = ["mutex", "spin_mutex"] }
+
+[lints]
+workspace = true

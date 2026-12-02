@@ -1,0 +1,28 @@
+[package]
+publish = false
+name = "curves"
+description = "Elliptic-curve operations shared by zkDTVM guest and host code."
+readme = "../../../README.md"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+num = "0.4.3"
+ruint = { version = "1.17.2", default-features = false }
+serde = { workspace = true, features = ["derive"] }
+abi = { workspace = true }
+
+[target.'cfg(not(target_os = "zkvm"))'.dependencies]
+k256 = { version = "0.13.3", features = ["expose-field"] }
+ark-ff = { version = "0.5", default-features = false }
+ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
+ark-bls12-381 = { version = "0.5", default-features = false, features = ["curve"] }
+
+[dev-dependencies]
+rand = { workspace = true }
+
+[lints]
+workspace = true
