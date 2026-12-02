@@ -1,0 +1,38 @@
+[package]
+name = "zkdtvm-guest"
+description = "zkDTVM guest entrypoint and runtime support."
+readme = "README.md"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+rand = { workspace = true }
+libm = { version = "0.2.8", optional = true }
+
+# optional
+serde = { workspace = true, optional = true }
+bincode = { workspace = true, optional = true }
+abi = { workspace = true }
+embedded-alloc = { version = "0.6.0", optional = true }
+critical-section = { version = "1.2.0", optional = true }
+
+[target.'cfg(target_os = "zkvm")'.dependencies]
+getrandom = { version = "0.2.15", features = ["custom"] }
+sha2 = { workspace = true }
+blake3 = { workspace = true, optional = true, features = ["pure", "no_avx2", "no_avx512"] }
+
+[features]
+default = ["libm"]
+embedded = ["dep:embedded-alloc", "dep:critical-section"]
+libm = ["dep:libm"]
+codec = ["dep:serde", "dep:bincode"]
+blake3 = ["dep:blake3"]
+memory-precompiles = []
+
+[lints]
+workspace = true

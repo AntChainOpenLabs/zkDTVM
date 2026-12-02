@@ -1,0 +1,26 @@
+[package]
+name = "zkdtvm-build"
+description = "Build a zkDTVM guest program."
+readme = "README.md"
+
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+cargo_metadata = "0.18.1"
+anyhow = { version = "1.0.83" }
+clap = { version = "4.5.9", features = ["derive"] }
+dirs = "5.0.1"
+sha2 = { workspace = true }
+libc = "0.2"
+
+[features]
+default = []
+
+[lints]
+workspace = true

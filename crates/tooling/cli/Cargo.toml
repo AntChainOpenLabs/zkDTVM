@@ -1,0 +1,39 @@
+[package]
+name = "zkdtvm-cli"
+description = "Unified CLI for zkDTVM toolchain setup, guest builds, key derivation, execution, proving, and Seal verification."
+readme = "README.md"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[dependencies]
+
+clap = { version = "4.5.9", features = ["derive"] }
+zkdtvm-build = { workspace = true, optional = true }
+zkdtvm = { workspace = true, optional = true, features = ["cpu"] }
+zkdtvm-verifier = { workspace = true, features = ["catalog", "std"] }
+serde_json.workspace = true
+
+[target.'cfg(not(unix))'.dependencies]
+same-file = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+default = ["build", "cpu"]
+build = ["dep:zkdtvm-build"]
+cpu = ["dep:zkdtvm", "dep:same-file"]
+cuda = ["cpu", "zkdtvm/cuda"]
+
+[[bin]]
+name = "zkdtvm"
+path = "src/main.rs"
+doc = false
+
+[lints]
+workspace = true

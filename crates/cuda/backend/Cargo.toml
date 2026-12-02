@@ -1,0 +1,34 @@
+[package]
+publish = false
+name = "cuda-backend"
+version.workspace = true
+description = "Machine-independent staged CUDA proof backend for zkDTVM."
+license = { workspace = true }
+edition.workspace = true
+
+[dependencies]
+rv32 = { workspace = true }
+cuda-kernels = { workspace = true, default-features = false }
+blake3-air = { workspace = true, optional = true }
+prover-core = { workspace = true }
+
+p3-field = { workspace = true }
+p3-util = { workspace = true }
+p3-matrix = { workspace = true }
+pcs = { workspace = true }
+rayon = { workspace = true }
+
+tracing = { workspace = true }
+
+[features]
+default = []
+cuda = ["cuda-kernels/cuda", "dep:blake3-air"]
+
+[dev-dependencies]
+p3-dft = { workspace = true }
+rand = { workspace = true }
+rand_core = "0.6"
+rand_xoshiro = "0.6"
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "seal-bake"
+description = "Offline generator and verifier for the baked zkDTVM Seal AIR catalog."
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+recursion = { workspace = true, features = ["seal-bake"] }
+
+[lints]
+workspace = true

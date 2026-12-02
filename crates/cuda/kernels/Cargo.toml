@@ -1,0 +1,35 @@
+[package]
+publish = false
+name = "cuda-kernels"
+version.workspace = true
+description = "CUDA runtime, allocation, stream, and kernel substrate for zkDTVM."
+license = { workspace = true }
+edition.workspace = true
+
+[dependencies]
+tracing = { workspace = true }
+rv32 = { workspace = true }
+blake3 = { workspace = true, optional = true }
+blake3-air = { workspace = true, optional = true }
+prover-core = { workspace = true, default-features = false }
+p3-field.workspace = true
+p3-matrix.workspace = true
+p3-util.workspace = true
+tempfile = { version = "3", optional = true }
+
+[build-dependencies]
+cmake = { version = "0.1", optional = true }
+bindgen = { version = "0.72", optional = true }
+blake3-air = { workspace = true, optional = true }
+
+[features]
+default = []
+cuda = ["dep:blake3", "dep:blake3-air", "dep:tempfile", "dep:cmake", "dep:bindgen"]
+
+[dev-dependencies]
+p3-maybe-rayon.workspace = true
+p3-dft.workspace = true
+rand.workspace = true
+
+[lints]
+workspace = true
