@@ -1,0 +1,33 @@
+name: Release build and guest checks
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ZKDTVM_GUEST_CLANG: /usr/bin/clang-14
+    steps:
+      - name: Check out the public release
+        run: git clone --depth 1 --branch v1.0.0-alpha https://github.com/AntChainOpenLabs/zkDTVM.git .
+      - name: Install guest compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-14
+      - name: Build host CLI and verifier
+        run: |
+          cargo build --release --locked -p zkdtvm-cli -p zkdtvm-verify
+          cargo test --release --locked -p zkdtvm-verifier --lib
+          echo "$PWD/target/release" >> "$GITHUB_PATH"
+      - name: Provision guest toolchain
+        run: zkdtvm setup
+      - name: Build and execute the patched crypto guest
+        working-directory: tests/guests/patched-crates
+        run: |
+          zkdtvm build --packages patched-crates --elf-name crypto.elf --output-directory "$RUNNER_TEMP/guest"
+          zkdtvm execute --elf "$RUNNER_TEMP/guest/crypto.elf" --public-out "$RUNNER_TEMP/crypto.public"
+          python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_bytes() == (1).to_bytes(4,"little")' "$RUNNER_TEMP/crypto.public"
+      - name: Build the batch settlement guest
+        working-directory: examples/batch-settlement/program
+        run: zkdtvm build --elf-name settlement.elf --output-directory "$RUNNER_TEMP/guest"
