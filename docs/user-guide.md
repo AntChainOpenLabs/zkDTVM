@@ -38,6 +38,28 @@ Proving with `rv2x86` ahead-of-time (AOT) window capture and CUDA acceleration t
 
 ## 2. Installation and Build Setup
 
+### Docker for local proving
+
+Build the Linux x86-64 image from the repository root. The default CUDA architecture targets the RTX 5090. For a different GPU, pass its compute capability, for example `--build-arg CUDA_ARCH=89` for an RTX 4090.
+
+```sh
+docker build --platform linux/amd64 -t zkdtvm-prover .
+```
+
+The image runs the zkDTVM CLI on a guest ELF you supply. With a compatible NVIDIA driver and the NVIDIA Container Toolkit on the host, mount a directory containing your ELF and inputs at `/work`. For example, with the compiled Fibonacci guest in the current directory:
+
+```sh
+docker run --rm --gpus device=0 -v "$PWD:/work" zkdtvm-prover \
+    prove --cuda --elf fibonacci.elf --u32 100 -o fibonacci.seal
+```
+
+The Seal is written to the mounted directory. To verify a proof on a CPU-only host, select the standalone verifier and supply the trusted key and expected public output:
+
+```sh
+docker run --rm -v "$PWD:/work:ro" --entrypoint zkdtvm-verify zkdtvm-prover \
+    fibonacci.key fibonacci.seal expected.bin
+```
+
 ### Install the CLI and Provision Guest Tools
 
 From the `zkDTVM/` repository root:
