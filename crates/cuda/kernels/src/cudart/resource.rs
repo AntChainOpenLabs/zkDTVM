@@ -956,9 +956,40 @@ mod device_tests {
         assert!(count >= 2, "select two CUDA devices for this test");
     }
 
+    // A poisoned CUDA context outlives its last session in the process.
+    fn run_poison_test(test: &str, body: fn()) {
+        const CHILD: &str = "ZKDTVM_CUDA_POISON_TEST_CHILD";
+        let name = format!("cudart::resource::device_tests::{test}");
+        if std::env::var(CHILD).as_deref() == Ok(name.as_str()) {
+            body();
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--ignored", "--nocapture"])
+            .env(CHILD, &name)
+            .output()
+            .expect("could not start isolated CUDA test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // libtest also exits successfully when an exact filter matches zero tests.
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line == "running 1 test"),
+            "{name} child exited with {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     #[ignore = "requires two explicitly selected CUDA devices; poisons one owned context"]
     fn group_retains_physical_capacity_through_late_sibling_enqueue() {
+        run_poison_test(
+            "group_retains_physical_capacity_through_late_sibling_enqueue",
+            late_enqueue,
+        );
+    }
+
+    fn late_enqueue() {
         require_two_devices();
         let sessions = (0..2)
             .map(|rank| CudaContext::new(rank).unwrap().session().unwrap())
@@ -1124,6 +1155,10 @@ mod device_tests {
     #[test]
     #[ignore = "sticky unconfirmed allocator deliberately closes one test context"]
     fn sticky_unconfirmed_storage_survives_foreign_thread_drop() {
+        run_poison_test("sticky_unconfirmed_storage_survives_foreign_thread_drop", foreign_drop);
+    }
+
+    fn foreign_drop() {
         let session = CudaContext::new(0).unwrap().session().unwrap();
         let _permit = session.acquire().unwrap();
         let allocation = super::super::allocation::DeviceAllocation::<u32>::alloc_async_from_pool(
