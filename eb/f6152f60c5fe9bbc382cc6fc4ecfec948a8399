@@ -1,0 +1,26 @@
+Dockerfile
+  s_cbeec0d30a2f93::t_4e8345833120f7 5-11,14-15,35
+  s_cbeec0d30a2f93::t_5b263e0b2b1d02 1-4,12-13,16-34,36-40
+.dockerignore
+  s_cbeec0d30a2f93::t_faa542f45be0fc 26
+  s_cbeec0d30a2f93::t_5b263e0b2b1d02 1-25,27-28
+docs/user-guide.md
+  s_cbeec0d30a2f93::t_5b263e0b2b1d02 41-51,53-62
+  s_cbeec0d30a2f93::t_faa542f45be0fc 52
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ebf6152f60c5fe9bbc382cc6fc4ecfec948a8399",
+  "prompts": {},
+  "sessions": {
+    "s_cbeec0d30a2f93": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a230ab-cc17-7953-8156-26618ffa9794",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "HLong-Wang <wjoss0166@gmail.com>"
+    }
+  }
+}
