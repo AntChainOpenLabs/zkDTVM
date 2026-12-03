@@ -15,10 +15,13 @@ struct Args {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let elf_path = args.elf.unwrap_or_else(default_elf_path);
-    let elf = load_elf(Some(&elf_path))?;
     let seal_path = args.receipt.with_extension("seal");
     let key_path = args.receipt.with_extension("key");
+    if args.receipt == seal_path || args.receipt == key_path {
+        return Err("receipt path conflicts with .seal or .key output. Try proof.receipt".into());
+    }
+    let elf_path = args.elf.unwrap_or_else(default_elf_path);
+    let elf = load_elf(Some(&elf_path))?;
     if let Some(parent) = args.receipt.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }

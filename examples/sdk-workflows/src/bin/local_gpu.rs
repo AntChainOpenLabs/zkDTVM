@@ -12,6 +12,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let receipt_path = PathBuf::from(&args[2]);
     let seal_path = receipt_path.with_extension("seal");
     let key_path = receipt_path.with_extension("key");
+    if receipt_path == seal_path || receipt_path == key_path {
+        return Err("receipt path conflicts with .seal or .key output. Try proof.receipt".into());
+    }
     if let Some(parent) = receipt_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
