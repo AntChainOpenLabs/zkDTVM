@@ -46,14 +46,22 @@ Build the Linux x86-64 image from the repository root. The default CUDA architec
 docker build --platform linux/amd64 -t zkdtvm-prover .
 ```
 
-The image runs the zkDTVM CLI on a guest ELF you supply. With a compatible NVIDIA driver and the NVIDIA Container Toolkit on the host, mount a directory containing your ELF and inputs at `/work`. For example, with the compiled Fibonacci guest in the current directory:
+The image runs the zkDTVM CLI on a guest ELF you supply. Build the [Fibonacci guest](../examples/fibonacci/README.md), then prepare the verifier's inputs from the repository root using the host CLI and Python 3.
+
+```sh
+cd examples/fibonacci/elf
+zkdtvm key --elf fibonacci.elf --uri > fibonacci.key
+python3 ../expected.py 100 > expected.bin
+```
+
+The key identifies the trusted guest ELF. For input `100`, the script independently computes the 12 public bytes the guest should emit. From the same directory, run the prover with a compatible NVIDIA driver and the NVIDIA Container Toolkit.
 
 ```sh
 docker run --rm --gpus device=0 -v "$PWD:/work" zkdtvm-prover \
     prove --cuda --elf fibonacci.elf --u32 100 -o fibonacci.seal
 ```
 
-The Seal is written to the mounted directory. To verify a proof on a CPU-only host, select the standalone verifier and supply the trusted key and expected public output:
+The prover writes `fibonacci.seal` to the mounted directory. With the Seal, trusted key, and expected public bytes in the current directory, verification can run on a CPU-only host.
 
 ```sh
 docker run --rm -v "$PWD:/work:ro" --entrypoint zkdtvm-verify zkdtvm-prover \
