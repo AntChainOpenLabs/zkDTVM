@@ -1,0 +1,28 @@
+crates/cuda/backend/src/device/mod.rs
+  h_1a25d6818bbd09 206-215
+crates/proof/prover-core/src/engine/framework.rs
+  h_1a25d6818bbd09 210,261-294
+crates/proof/prover-core/src/engine/hart_rows.rs
+  h_1a25d6818bbd09 462,484-529
+crates/proof/prover-core/src/engine/recursive.rs
+  h_1a25d6818bbd09 199,204,212,224-228,245,251-256,286-287,291,294
+crates/proof/prover-core/src/engine/working_set.rs
+  h_1a25d6818bbd09 347,363-366,379,394-398
+crates/proof/prover/src/bridge.rs
+  h_1a25d6818bbd09 882,1874,1893-1894
+crates/proof/prover/src/unit.rs
+  h_1a25d6818bbd09 272,457-461,630-637,827,831,1068-1069
+crates/proof/recursion/src/readers/recursive.rs
+  h_1a25d6818bbd09 790-791,810-811
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "8e8479b98af7348e8371783955aa82ace77beb1e",
+  "prompts": {},
+  "humans": {
+    "h_1a25d6818bbd09": {
+      "author": "HLong-Wang <wjoss0166@gmail.com>"
+    }
+  }
+}
