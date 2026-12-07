@@ -269,7 +269,7 @@ impl<B: CoreBackend> MainRows<B> {
     ) -> Result<Self, &'static str> {
         let (names, heights): (Vec<_>, Vec<_>) = shapes.iter().cloned().unzip();
         let allocation = machine
-            .reserve_native(&names, &heights, key, external_preprocessing, |_| false)
+            .reserve_native(&names, &heights, key, external_preprocessing, |_| false, packed)
             .map_err(|error| {
                 tracing::error!("{error}");
                 "native Main workspace capacity"
@@ -453,8 +453,12 @@ impl<B: CoreBackend> MainRows<B> {
             .map(|trace| hart_rows::stride_dimensions(trace.rows().dimensions(), 1, geometry))
             .collect::<Vec<_>>();
         let options = MlCommitOptions::paired_with_geometry(PairedBatchKind::Main, geometry);
-        let peak = suite.pcs().cpu_commit_memory_need(&dims, options)?;
         let parked = backend.parked_bytes(suite, &dims, geometry)?;
+        let peak = if backend.uses_packed_originals() {
+            parked + (128 << 20)
+        } else {
+            suite.pcs().cpu_commit_memory_need(&dims, options)?
+        };
         let lease = registry
             .cpu
             .working_set
@@ -622,11 +626,15 @@ impl<B: CoreBackend> Pending<B> {
             .iter()
             .map(|trace| hart_rows::stride_dimensions(trace.rows().dimensions(), 1, geometry))
             .collect::<Vec<_>>();
-        let peak = suite.pcs().cpu_commit_memory_need(
-            &dims,
-            MlCommitOptions::paired_with_geometry(PairedBatchKind::Main, geometry),
-        )?;
         let parked = backend.parked_bytes(suite, &dims, geometry)?;
+        let peak = if backend.uses_packed_originals() {
+            parked + (128 << 20)
+        } else {
+            suite.pcs().cpu_commit_memory_need(
+                &dims,
+                MlCommitOptions::paired_with_geometry(PairedBatchKind::Main, geometry),
+            )?
+        };
         let lease = registry
             .cpu
             .working_set
@@ -816,10 +824,11 @@ impl<B: CoreBackend> Pending<B> {
             auxiliary_layout.iter().map(|source| source.dimensions()).collect::<Vec<_>>();
         let mut workspace = std::mem::take(&mut packets[0].workspace);
         if let Some(budget) = &registry.cpu.working_set {
+            let offloaded = backend.execution_topology().device_offloaded_codewords;
             let (scratch, output) = scopes.iter().zip(&main_shapes).try_fold(
                 (0, 0),
                 |(scratch, output), (scope, dims)| {
-                    let (local, wire) = scope.workspace(suite, &[], dims)?;
+                    let (local, wire) = scope.workspace(suite, &[], dims, offloaded)?;
                     Ok::<_, &'static str>((scratch + local, output + wire))
                 },
             )?;
@@ -1056,7 +1065,8 @@ impl<B: CoreBackend> Pending<B> {
                 });
             tracing::debug!("NATIVE_AUX_INVENTORY profile={profile:?} ordinal={ordinal} padded_sites={original_sites} effective_denominators={denominators} inverse_cells={inverses}");
             if let Some(budget) = &registry.cpu.working_set {
-                let (scratch, output) = probe.workspace(suite, &prep_roots, &main)?;
+                let offloaded = backend.execution_topology().device_offloaded_codewords;
+                let (scratch, output) = probe.workspace(suite, &prep_roots, &main, offloaded)?;
                 workspace.admit_shard_rows(budget, scratch, output)?;
             }
         }

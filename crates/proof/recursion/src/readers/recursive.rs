@@ -787,7 +787,8 @@ where
     let compact = role != Stage::Seal;
     let sources = catalog.inventory(&shapes, role)?;
     let output = if compact { sources.compact_output(machine.config())? } else { 2 << 20 };
-    let [bytes, early, rows, opening, base] = sources.workspace(machine.config(), bounded_host)?;
+    let [bytes, early, rows, opening, base, device_algebra] =
+        sources.workspace(machine.config(), bounded_host)?;
     if prover_core::diag_enabled() {
         tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_FOLD_FINISH role={role:?} record_bytes={record_bytes} workspace={bytes} output={output} heights={shapes:?}");
     }
@@ -806,7 +807,8 @@ where
                 opening,
                 None,
             )
-            .with_limits(base),
+            .with_limits(base)
+            .with_device_algebra(device_algebra),
         ),
         Some(result),
         shapes,

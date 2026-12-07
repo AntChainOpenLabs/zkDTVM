@@ -203,8 +203,16 @@ impl Device {
             session.pool().prepare_digest_park(&host)?;
             let park =
                 Arc::new(PinnedParkPool::new(&host, device, 4 << 30, "CUDA native Main park"));
-            if host.limit() >= 320usize << 30 {
-                park.preallocate(initial_park)?;
+            let preallocate = if host.limit() >= 320usize << 30 {
+                initial_park
+            } else if host.limit() >= 96usize << 30 {
+                let step = 4usize << 30;
+                (((host.limit() - (64usize << 30)) / 4) / step * step).min(initial_park)
+            } else {
+                0
+            };
+            if preallocate != 0 {
+                park.preallocate(preallocate)?;
             }
             park
         };

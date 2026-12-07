@@ -196,11 +196,12 @@ impl SourceCatalog {
 
 impl SourceInventory {
     /// Additional workspace beyond the admitted controller record and immutable Prep.
+    /// Returns `[peak, early, rows, opening, base, device_algebra]`.
     pub fn workspace<S: ProofProtocol>(
         &self,
         config: &S,
         bounded_host: bool,
-    ) -> Result<[usize; 5], &'static str> {
+    ) -> Result<[usize; 6], &'static str> {
         self.workspace_for(config, &[self.prep.as_slice()], bounded_host)
     }
     pub fn workspace_for<S: ProofProtocol>(
@@ -208,7 +209,7 @@ impl SourceInventory {
         config: &S,
         prep: &[&[Dimensions]],
         bounded_host: bool,
-    ) -> Result<[usize; 5], &'static str> {
+    ) -> Result<[usize; 6], &'static str> {
         let pcs = config.pcs();
         let stack = config
             .commit_options()
@@ -220,8 +221,11 @@ impl SourceInventory {
         let raw = self.main.iter().map(|d| d.width as u128 * d.height as u128 * 4).sum::<u128>();
         if bounded_host {
             // The GPU streams encoded columns and retains codewords on device.
-            // The host can still own packed Main, parked authentication digests,
-            // auxiliary coefficients, row/GKR spill and opening generations.
+            // Host storage covers packed Main (including GPU-written BLAKE3 spill),
+            // parked authentication digests, auxiliary coefficient spill, opening
+            // generations, and (for terminal Seal) GKR host generation spill.
+            // Device-side algebra scratch is returned separately so ReadyEncoding
+            // keeps its VRAM reserve without billing CPU-only row tracks to host RAM.
             let main = pcs.cpu_batch_work(&self.main, main_options)?;
             let auxiliary = pcs.cpu_batch_work(&self.auxiliary, aux_options)?;
             let prep_height = prep.iter().try_fold(0, |height, &dims| {
@@ -238,14 +242,18 @@ impl SourceInventory {
             let opening = heap(&auxiliary)
                 + rounds.encoded_fields as u128 * 4
                 + rounds.writer_nodes as u128 * 64;
-            let algebra = if S::SEAL_TERMINAL_GKR {
+            let device_algebra = if S::SEAL_TERMINAL_GKR {
                 self.phase.gkr::<E>() + self.phase.row_workspace()
             } else {
                 self.phase.auxiliary_rows()
             };
             let open = base + coefficients + opening;
-            let early = base + coefficients + opening.max(algebra);
-            return [early, early, early, open, base]
+            let host_early = if S::SEAL_TERMINAL_GKR {
+                base + coefficients + opening.max(self.phase.gkr::<E>() + (256 << 20))
+            } else {
+                open + (256 << 20)
+            };
+            return [host_early, host_early, host_early, open, base, device_algebra]
                 .map(|bytes| usize::try_from(bytes).map_err(|_| "GPU recursive workspace size"))
                 .into_iter()
                 .collect::<Result<Vec<_>, _>>()
@@ -275,12 +283,15 @@ impl SourceInventory {
             )
         };
         let early = base + algebra.max(retained + rows.max(opening));
+        let row_bound = base + retained + rows.max(opening);
+        let device_algebra = early.max(row_bound).saturating_sub(base);
         [
             early.max(raw + commit + (16 << 20)),
             early,
-            base + retained + rows.max(opening),
+            row_bound,
             base + retained + opening,
             base,
+            device_algebra,
         ]
         .map(|bytes| usize::try_from(bytes).map_err(|_| "recursive workspace size"))
         .into_iter()

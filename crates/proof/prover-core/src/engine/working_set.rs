@@ -344,6 +344,7 @@ pub struct LocalWorkspace {
     pub(crate) phase: Option<(Arc<Lease>, usize, usize, usize)>,
     pub(crate) output: Option<Lease>,
     pub(crate) base: usize,
+    pub(crate) device_algebra: Option<usize>,
 }
 impl LocalWorkspace {
     pub fn admitted(
@@ -359,6 +360,10 @@ impl LocalWorkspace {
         self.base = base;
         self
     }
+    pub fn with_device_algebra(mut self, bytes: usize) -> Self {
+        self.device_algebra = Some(bytes);
+        self
+    }
     pub fn admit_shard_rows(
         &mut self,
         budget: &Arc<WorkingSet>,
@@ -371,6 +376,7 @@ impl LocalWorkspace {
         self.output = Some(lease.carve(output)?);
         self.phase = Some((lease, scratch, scratch, scratch));
         self.base = 0;
+        self.device_algebra = None;
         Ok(())
     }
 
@@ -385,9 +391,11 @@ impl LocalWorkspace {
     /// Peak algebra envelope above the original source backing. Optional
     /// codewords may use device space that this work cannot use.
     pub fn algebra_bytes(&self) -> usize {
-        self.phase
-            .as_ref()
-            .map_or(0, |(_, early, rows, _)| (*early).max(*rows).saturating_sub(self.base))
+        self.device_algebra.unwrap_or_else(|| {
+            self.phase
+                .as_ref()
+                .map_or(0, |(_, early, rows, _)| (*early).max(*rows).saturating_sub(self.base))
+        })
     }
     pub fn before_gkr(&self, concrete: u128) -> Result<(), &'static str> {
         if let Some((lease, early, rows, _)) = &self.phase {

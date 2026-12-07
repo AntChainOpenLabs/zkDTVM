@@ -207,6 +207,7 @@ where
         key: &ProvingKey<S>,
         external_preprocessing: &[p3_matrix::Dimensions],
         late: impl Fn(&str) -> bool,
+        bounded_host: bool,
     ) -> Result<Option<crate::engine::working_set::NativeAllocation>, String> {
         let Some(budget) = &self.working_set else { return Ok(None) };
         let mut source_inventory = crate::engine::working_set::PhaseInventory::default();
@@ -257,11 +258,40 @@ where
             Some(source_inventory),
         )?;
         tracing::debug!("ZKDTVM_HART_ADMISSION {memory:?}");
-        let retained = interface.iter().map(|d| d.width * d.height * 4).sum::<usize>()
-            + memory.f_live
-            + memory.output;
-        let lease =
-            std::sync::Arc::new(budget.reserve_finisher(memory.peak.max(memory.raw), retained)?);
+        let (reserve_peak, retained) = if bounded_host {
+            // On GPU backends, RS encoding and row sumchecks stream in VRAM.
+            // Host credit only needs to cover packed Main raw storage, worst-case
+            // parked authentication digests, staging headroom, and output proof bytes.
+            use pcs::whir::{mlpcs::MlCommitOptions, MlPCS, PairedBatchKind};
+            let main_dims = wide.iter().chain(&interface).copied().collect::<Vec<_>>();
+            let raw_padded = main_dims
+                .iter()
+                .map(|d| d.width * (d.height + 2) * std::mem::size_of::<Val>())
+                .sum::<usize>();
+            let heap_bound = if main_dims.is_empty() {
+                0
+            } else {
+                let work = self
+                    .config
+                    .pcs()
+                    .cpu_batch_work(&main_dims, MlCommitOptions::paired(PairedBatchKind::Main))?;
+                64 * work.writer_leaves.iter().map(|&(_, leaves)| leaves).max().unwrap_or(0)
+            };
+            let host_peak = raw_padded + heap_bound + (64 << 20) + memory.output;
+            let host_retained = (interface
+                .iter()
+                .map(|d| d.width * (d.height + 2) * std::mem::size_of::<Val>())
+                .sum::<usize>()
+                + memory.output)
+                .min(host_peak);
+            (host_peak, host_retained)
+        } else {
+            let retained = interface.iter().map(|d| d.width * d.height * 4).sum::<usize>()
+                + memory.f_live
+                + memory.output;
+            (memory.peak.max(memory.raw), retained)
+        };
+        let lease = std::sync::Arc::new(budget.reserve_finisher(reserve_peak, retained)?);
         Ok(Some(crate::engine::working_set::NativeAllocation {
             lease,
             early_bytes: memory.early,

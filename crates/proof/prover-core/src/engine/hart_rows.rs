@@ -459,6 +459,7 @@ impl<'a> Scope<'a> {
         suite: &S,
         prep: &[(ByteDigest, Vec<Dimensions>)],
         main: &[Dimensions],
+        bounded_host: bool,
     ) -> Result<(usize, usize), &'static str> {
         let main = main.iter().map(|&d| stride_dimensions(d, 1, self.geometry)).collect::<Vec<_>>();
         let aux = self
@@ -478,41 +479,54 @@ impl<'a> Scope<'a> {
             .collect::<Vec<_>>();
         let pcs = suite.pcs();
         let aux_options = options(PairedBatchKind::P);
-        let (encoded, aux_live) = if aux.is_empty() {
-            (0, 0)
-        } else {
-            (
-                pcs.cpu_commit_memory_need(&aux, aux_options)?,
-                pcs.retained_memory_need(&aux, aux_options)?,
-            )
-        };
         let aux_raw =
             aux.iter().map(|d| d.height * d.width * std::mem::size_of::<F>()).sum::<usize>();
-        let mut gates = crate::engine::working_set::PhaseInventory::default();
-        for (program, &height) in self.programs.iter().zip(self.heights) {
-            crate::engine::working_set::SourceWork::new::<F, E>(program)
-                .add::<F, E>(&mut gates, 1 << height);
-        }
-        let tracks = self
-            .sources
-            .iter()
-            .map(|source| {
-                (source.forms.len() + source.layout.width())
-                    * (1usize << source.layout.log_height)
-                    * std::mem::size_of::<E>()
-            })
-            .sum::<usize>();
-        let adjacent_tracks = self
-            .adjacency
-            .iter()
-            .map(|adjacent| (14 * std::mem::size_of::<E>()) << self.heights[adjacent.rank])
-            .sum::<usize>();
-        let scratch = (encoded + aux_raw).max(
-            aux_raw
-                + aux_live
-                + (gates.row_workspace() as usize + tracks + adjacent_tracks)
-                    .max(pcs.cpu_open_memory_need(&batches)?),
-        ) + (16 << 20);
+        let scratch = if bounded_host {
+            // On GPU backends, auxiliary folds and row sumchecks execute in VRAM;
+            // host credit only covers auxiliary coefficient spill, digest heap,
+            // and streaming source/lookup upload staging.
+            let aux_heap = if aux.is_empty() {
+                0
+            } else {
+                let work = pcs.cpu_batch_work(&aux, aux_options)?;
+                64 * work.writer_leaves.iter().map(|&(_, leaves)| leaves).max().unwrap_or(0)
+            };
+            aux_raw + aux_heap + (256 << 20)
+        } else {
+            let (encoded, aux_live) = if aux.is_empty() {
+                (0, 0)
+            } else {
+                (
+                    pcs.cpu_commit_memory_need(&aux, aux_options)?,
+                    pcs.retained_memory_need(&aux, aux_options)?,
+                )
+            };
+            let mut gates = crate::engine::working_set::PhaseInventory::default();
+            for (program, &height) in self.programs.iter().zip(self.heights) {
+                crate::engine::working_set::SourceWork::new::<F, E>(program)
+                    .add::<F, E>(&mut gates, 1 << height);
+            }
+            let tracks = self
+                .sources
+                .iter()
+                .map(|source| {
+                    (source.forms.len() + source.layout.width())
+                        * (1usize << source.layout.log_height)
+                        * std::mem::size_of::<E>()
+                })
+                .sum::<usize>();
+            let adjacent_tracks = self
+                .adjacency
+                .iter()
+                .map(|adjacent| (14 * std::mem::size_of::<E>()) << self.heights[adjacent.rank])
+                .sum::<usize>();
+            (encoded + aux_raw).max(
+                aux_raw
+                    + aux_live
+                    + (gates.row_workspace() as usize + tracks + adjacent_tracks)
+                        .max(pcs.cpu_open_memory_need(&batches)?),
+            ) + (16 << 20)
+        };
         let columns =
             batches.iter().flat_map(|(dims, _)| dims.iter()).map(|d| d.width).sum::<usize>();
         let output = pcs.compact_group_output_need(&batches)?

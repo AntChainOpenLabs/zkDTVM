@@ -879,9 +879,8 @@ impl PreparedRegions {
                 }
                 pool_output_row += query_row(&separate) - query_row(&pooled);
             }
-            let [workspace, early, rows, _, base] =
+            let [workspace, _, _, _, _, wide_algebra] =
                 inventory.workspace_for(config, &prep_dims, offloaded_codewords)?;
-            let wide_algebra = early.max(rows).saturating_sub(base);
             let workspace = workspace + pool_workspace;
             let output_bytes = inventory.compact_output_for(config, &prep_dims)?
                 + 2 * cfg.num_queries * pool_output_row;
@@ -1872,7 +1871,7 @@ impl PreparedRegions {
         let prep = plan.prep_dimensions().to_vec();
         let prep_dims = prep.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let config = machine.config();
-        let [bytes, early, rows, opening, base] = sources.workspace_for(
+        let [bytes, early, rows, opening, base, device_algebra] = sources.workspace_for(
             config,
             &prep_dims,
             backend.execution_topology().device_offloaded_codewords,
@@ -1891,7 +1890,8 @@ impl PreparedRegions {
                         opening,
                         None,
                     )
-                    .with_limits(base),
+                    .with_limits(base)
+                    .with_device_algebra(device_algebra),
                 ),
                 Some(storage),
                 Some(record_credit),
