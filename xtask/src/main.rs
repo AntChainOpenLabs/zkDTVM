@@ -157,6 +157,8 @@ fn check() -> Result<()> {
         "-p",
         "recursion",
         "-p",
+        "pq-signature",
+        "-p",
         "prover",
         "-p",
         "derive",
@@ -251,6 +253,8 @@ fn check() -> Result<()> {
         "zkdtvm-cli",
         "-p",
         "zkdtvm-verify",
+        "-p",
+        "pq-signature",
     ]))?;
     run(Command::new("cargo").env("RUSTDOCFLAGS", "-D warnings").args([
         "doc",

@@ -16,6 +16,7 @@ members = [
     "crates/proof/prover",
     "crates/proof/prover-core",
     "crates/proof/recursion",
+    "crates/pq-signature",
     "crates/verifier/seal",
 
     "crates/cuda/backend",
@@ -52,6 +53,7 @@ default-members = [
     "crates/proof/prover",
     "crates/proof/prover-core",
     "crates/proof/recursion",
+    "crates/pq-signature",
     "crates/verifier/seal",
     "crates/cuda/backend",
     "crates/cuda/kernels",
