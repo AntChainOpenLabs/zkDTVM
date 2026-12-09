@@ -275,6 +275,32 @@ pub(crate) fn compact_merkle_extent(
     })
 }
 
+#[doc(hidden)]
+pub fn compact_merkle_rows(
+    proof_idx: usize,
+    commit_id: usize,
+    path_slot: usize,
+    dimensions: &[p3_matrix::Dimensions],
+    sorted_indices: &[u32],
+    siblings: &[[u8; 32]],
+    layer_widths: &[u32],
+    opened_rows: &[Vec<Vec<F>>],
+) -> Result<(Vec<RecursionMerklePathRow>, Vec<crate::chips::transcript::blake3::MergeSource>), String>
+{
+    compact_merkle_dag(
+        proof_idx,
+        commit_id,
+        path_slot,
+        dimensions,
+        sorted_indices,
+        siblings,
+        layer_widths,
+        opened_rows,
+        None,
+    )
+    .map_err(|e| format!("{e:?}"))
+}
+
 pub(crate) fn compact_merkle_dag(
     proof_idx: usize,
     commit_id: usize,

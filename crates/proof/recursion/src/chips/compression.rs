@@ -175,3 +175,29 @@ impl RecursionAirRows for NativeBlake {
         self.kind.generate_preprocessed_trace(p)
     }
 }
+
+/// Staged native BLAKE3 witness builder writing directly into a `NativeWitnessWriter`.
+pub struct NativeBlakeStage(Stage);
+
+impl NativeBlakeStage {
+    pub fn prepare<S: prover_core::ProofProtocol>(
+        machine: &crate::readers::recursive::Verifier<S>,
+        record: &RecursionRecord,
+        shapes: &[(String, usize)],
+    ) -> Self {
+        Self(prepare(machine, record, shapes))
+    }
+
+    pub fn raw_bytes(&self) -> usize {
+        self.0.raw_bytes
+    }
+
+    pub fn finish<B: blake3_air::blake3::NativeWitnessWriter>(
+        self,
+        record: &RecursionRecord,
+        writer: &B,
+    ) -> Result<Vec<(String, prover_core::engine::raw::BackendTrace<B::Resident>)>, &'static str>
+    {
+        self.0.finish(record, writer)
+    }
+}

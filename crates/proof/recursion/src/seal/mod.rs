@@ -6,4 +6,5 @@ pub mod ladder;
 pub mod proof;
 pub(crate) mod proof_decode;
 pub(crate) mod seal_authority;
-pub(crate) mod seal_codec;
+#[doc(hidden)]
+pub mod seal_codec;

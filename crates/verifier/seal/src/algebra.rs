@@ -387,11 +387,22 @@ impl Circuit {
 pub fn verify_algebra(
     active: &[ActiveChip<'_>],
     preprocessing: &[PreparedChip<'_>],
-    public: &[KoalaBear; 101],
+    public: &[KoalaBear],
     main_commit: &Digest,
     reader: &mut Reader<'_>,
     tape: &mut Challenger,
 ) -> Result<AlgebraClaims, VerifyError> {
+    if active.iter().any(|entry| {
+        entry.chip.nodes.iter().any(|node| {
+            matches!(
+                node.operation,
+                Operation::Known(crate::program::Known::Public(i))
+                    if usize::from(i) >= public.len()
+            )
+        })
+    }) {
+        return Err(VerifyError::Shape);
+    }
     let layout = Layout::new(active, preprocessing)?;
     tape.observe_bytes(main_commit);
     let mut observe = |word| tape.observe_base(KoalaBear::from_canonical(word).unwrap());

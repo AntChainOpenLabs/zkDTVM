@@ -1,0 +1,36 @@
+[package]
+name = "pq-signature"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Post-quantum hash-based signature aggregation (XMSS-128 & SLH-DSA-128s) over BLAKE3 WHIR proofs"
+publish = false
+
+[features]
+default = []
+cuda = ["dep:cuda-backend", "cuda-backend/cuda"]
+
+[dependencies]
+bincode.workspace = true
+blake3.workspace = true
+blake3-air.workspace = true
+cuda-backend = { workspace = true, optional = true }
+derive.workspace = true
+p3-air.workspace = true
+p3-field.workspace = true
+p3-matrix.workspace = true
+p3-maybe-rayon.workspace = true
+pcs.workspace = true
+protocol.workspace = true
+prover-core.workspace = true
+rayon.workspace = true
+recursion.workspace = true
+whir-verify.workspace = true
+zkdtvm-verifier = { workspace = true, features = ["catalog"] }
+
+[lints]
+workspace = true

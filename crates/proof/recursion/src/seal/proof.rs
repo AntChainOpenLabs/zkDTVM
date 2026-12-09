@@ -260,7 +260,8 @@ pub(crate) fn encode_seal(
     Ok(bare)
 }
 
-pub(crate) fn encode_terminal(proof: &Proof<TerminalSuite>) -> bincode::Result<Vec<u8>> {
+#[doc(hidden)]
+pub fn encode_terminal(proof: &Proof<TerminalSuite>) -> bincode::Result<Vec<u8>> {
     let t = proof.terminal.as_ref().ok_or_else(|| decode_error("missing terminal payload"))?;
     let mut out = Vec::new();
     put_len(&mut out, t.lookup_nonce as usize)?;

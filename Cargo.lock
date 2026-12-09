@@ -1571,6 +1571,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "pq-signature"
+version = "1.0.0-alpha"
+dependencies = [
+ "bincode",
+ "blake3",
+ "blake3-air",
+ "cuda-backend",
+ "derive",
+ "dt-p3-air",
+ "dt-p3-field",
+ "dt-p3-matrix",
+ "dt-p3-maybe-rayon",
+ "protocol",
+ "prover-core",
+ "rayon",
+ "recursion",
+ "whir-pcs",
+ "whir-verify",
+ "zkdtvm-verifier",
+]
+
+[[package]]
 name = "prettyplease"
 version = "0.2.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
