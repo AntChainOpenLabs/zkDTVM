@@ -81,6 +81,7 @@ The [examples](examples/README.md) include documented inputs and instructions fo
 | [Batch settlement](examples/batch-settlement/README.md) | Order-batch commitment using `UINT256_MUL`, `SHA_EXTEND`, and `SHA_COMPRESS` syscalls and a patched `sha3::Keccak256` | `cargo run --release --locked -p batch-settlement-host --bin batch-cpu` |
 | [Tendermint](examples/tendermint/README.md) | Offline Tendermint `0.40.4` light-client update with a validator-set change, bound to a checkpoint and policy | `cargo run --release --locked -p tendermint-host --bin tendermint-cpu` |
 | [SDK workflows](examples/sdk-workflows/README.md) | CUDA proving of a caller-supplied ELF, receipt persistence, and offline verification | `cargo run --release --locked -p sdk-workflows --bin verify_receipt -- <seal.key> <proof.receipt>` |
+| [Post-quantum signatures](crates/pq-signature/README.md) | Hash-based XMSS-128 and SLH-DSA-128s batch signature aggregation into a compact Seal proof | `cargo run --release --locked -p pq-signature --example xmss_aggregation` |
 
 ## Documentation
 
