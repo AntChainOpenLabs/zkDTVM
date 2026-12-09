@@ -104,7 +104,7 @@ fn pruned<T: Copy>(
     Ok(())
 }
 
-pub(crate) fn encode(
+pub fn encode(
     out: &mut Vec<u8>,
     proof: &Opening,
     geometry: OpeningGeometry,
