@@ -21,19 +21,22 @@ use prover_core::engine::{
     sumcheck::SumcheckTranscript,
     twist::{
         self, bind_round, checked, initial_write, selectors, start, Claims, Proof, ADDRESS_BITS,
-        MAIN_WIDTH, READ_PORTS, READ_ROUND_VALUES, REGISTERS, WRITE_ROUND_VALUES,
+        MAIN_WIDTH, READ_PORTS, READ_ROUND_VALUES, REGISTERS, WORD_LIMBS, WRITE_FACTORS,
+        WRITE_ROUND_VALUES, WRITE_TABLE_COLUMNS,
     },
 };
 use std::sync::Arc;
 
 const GRAIN: usize = 256;
-const MAX_BLOCKS: usize = 2048;
-const READ_POINTS: usize = 4;
-const WRITE_POINTS: usize = 6;
-const READ_TABLE_COLUMNS: usize = 1 + 4 * READ_PORTS;
+const EVENT_PLANES: usize = 1 + (READ_PORTS + 1) * WORD_LIMBS / 2;
+const READ_FACTORS: usize = ADDRESS_BITS + 1;
+const READ_TABLE_COLUMNS: usize = 1 + READ_FACTORS * READ_PORTS;
 
-#[cfg(test)]
-mod tests;
+// These dimensions must match the CUDA layouts in open/twist.cu.
+const _: () = {
+    assert!(EVENT_PLANES == 9 && MAIN_WIDTH == 41);
+    assert!(READ_TABLE_COLUMNS == 19 && WRITE_TABLE_COLUMNS == 7);
+};
 
 fn eq_bit(target: E, value: E) -> E {
     target * value + (E::one() - target) * (E::one() - value)
@@ -55,9 +58,12 @@ fn read_time_message(
     }
     let weights = [suffix * (E::one() - target), suffix * target];
     values[skip] = (claim - weights[1 - skip] * values[1 - skip]) * weights[skip].inverse();
-    // The inner polynomial has degree four, so its fifth finite difference is zero.
-    let [a, b, c, d, e, _] = values;
-    values[5] = a + (e - b) * F::from_canonical_u32(5) + (c - d) * F::from_canonical_u32(10);
+    // Six affine factors. The seventh finite difference vanishes before EQ.
+    let [a, b, c, d, e, f, g, _] = values;
+    values[7] = a
+        + (g - b) * F::from_canonical_u32(7)
+        + (c - f) * F::from_canonical_u32(21)
+        + (e - d) * F::from_canonical_u32(35);
     for (i, value) in values.iter_mut().enumerate() {
         *value *= suffix * eq_bit(target, E::from_canonical_usize(i));
     }
@@ -81,16 +87,14 @@ struct TwistWeights {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct TwistSelectors {
-    high: [E; 4],
-    mid: [E; 4],
-    low: [E; 2],
+    bit: [[E; 2]; ADDRESS_BITS],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct TwistQuarterWeights {
     weight: [E; 4],
-    word_high: [E; 4],
+    word_high: [[E; 4]; WORD_LIMBS - 1],
     selector: [TwistSelectors; 4],
 }
 
@@ -128,8 +132,9 @@ struct RoundJob {
     events: EventRows,
     raw_time: *const E,
     eq: *const std::ffi::c_void,
-    coefficients: *const E,
-    eta: E,
+    // Per-member scratch shared by rounds zero and one on the same stream.
+    coefficients: *mut E,
+    eta: [E; WORD_LIMBS - 1],
     challenge: E,
     weights: TwistWeights,
     selectors: TwistSelectors,
@@ -138,17 +143,14 @@ struct RoundJob {
 }
 
 impl TwistQuarterWeights {
-    fn new(r: E, s: E, eta: E, selectors: TwistSelectors) -> Self {
+    fn new(r: E, s: E, eta: [E; WORD_LIMBS - 1], selectors: TwistSelectors) -> Self {
         let one = E::one();
         let weight = [(one - r) * (one - s), (one - r) * s, r * (one - s), r * s];
         Self {
             weight,
-            word_high: weight.map(|w| w * eta),
-            selector: weight.map(|w| TwistSelectors {
-                high: selectors.high.map(|v| v * w),
-                mid: selectors.mid.map(|v| v * w),
-                low: selectors.low.map(|v| v * w),
-            }),
+            word_high: eta.map(|e| weight.map(|w| w * e)),
+            selector: weight
+                .map(|w| TwistSelectors { bit: selectors.bit.map(|pair| pair.map(|v| v * w)) }),
         }
     }
 }
@@ -170,32 +172,45 @@ fn address_rounds(
 ) -> Result<([[E; 3]; ADDRESS_BITS], [E; ADDRESS_BITS]), &'static str> {
     let mut address = Vec::with_capacity(ADDRESS_BITS);
     let mut address_rounds = [[E::zero(); 3]; ADDRESS_BITS];
-    let (linear, bilinear) = histogram.split_at_mut(REGISTERS);
+    // The CUDA histogram has already subtracted the observed word
+    // from every writer column. The separate linear part is identically zero.
+    let bilinear = histogram;
+    // Both axes bind the same challenge. Store B_ij+B_ji once off diagonal.
+    for i in 0..REGISTERS {
+        for j in i + 1..REGISTERS {
+            let transpose = bilinear[j * REGISTERS + i];
+            bilinear[i * REGISTERS + j] += transpose;
+        }
+    }
     for (round, message) in address_rounds.iter_mut().enumerate() {
         let half = REGISTERS >> (round + 1);
         let mut m = [E::zero(); 3];
         for k in 0..half {
             let j = k + half;
             let b00 = bilinear[k * REGISTERS + k];
-            let b01 = bilinear[k * REGISTERS + j];
-            let b10 = bilinear[j * REGISTERS + k];
+            let cross = bilinear[k * REGISTERS + j];
             let b11 = bilinear[j * REGISTERS + j];
-            m[0] += linear[k] - b00;
-            m[1] += linear[j] - b11;
-            m[2] +=
-                linear[j].double() - linear[k] - b00 + (b01 + b10).double() - b11.double().double();
+            m[0] -= b00;
+            m[1] -= b11;
+            m[2] += cross.double() - b00 - b11.double().double();
         }
         *message = m;
         let r = bind_round(message, claim, tape, &mut checked)?;
         address.push(r);
+        if half == 1 {
+            break;
+        }
         for k in 0..half {
-            linear[k] += (linear[k + half] - linear[k]) * r;
-            for j in 0..half {
+            for j in k..half {
                 let ix = k * REGISTERS + j;
-                let low = bilinear[ix] + (bilinear[ix + half] - bilinear[ix]) * r;
-                let hi = ix + half * REGISTERS;
-                let high = bilinear[hi] + (bilinear[hi + half] - bilinear[hi]) * r;
-                bilinear[ix] = low + (high - low) * r;
+                let low = bilinear[ix];
+                let high = bilinear[ix + half * (REGISTERS + 1)];
+                let mut cross = bilinear[ix + half];
+                if k != j {
+                    cross += bilinear[j * REGISTERS + k + half];
+                }
+                let s = cross - low;
+                bilinear[ix] = low + r * (s - low + r * (high - s));
             }
         }
     }
@@ -207,8 +222,8 @@ impl Terminal<'_> {
         &self,
         rows: Rows<'_, F, crate::device::CudaResident>,
         first: usize,
-        initial: &[[F; 2]; REGISTERS],
-        final_: &[[F; 2]; REGISTERS],
+        initial: &[[F; WORD_LIMBS]; REGISTERS],
+        final_: &[[F; WORD_LIMBS]; REGISTERS],
         tape: &mut impl SumcheckTranscript<E>,
     ) -> Result<(Proof<E>, Claims<E>), &'static str> {
         let input = TwistInput { rows, initial, final_ };
@@ -264,7 +279,7 @@ impl Terminal<'_> {
             // time table retires at the quarter and fits in that envelope.
             let read_fold = READ_TABLE_COLUMNS * (height / 4 + height / 8);
             let per_member = (height - 1 + read_fold) * size_of::<E>()
-                + height * 5 * size_of::<u32>()
+                + height * EVENT_PLANES * size_of::<u32>()
                 + (12 << 20);
             let mut remaining = free.saturating_sub(free / 8);
             let count = group
@@ -369,11 +384,18 @@ impl Terminal<'_> {
         first: usize,
         tapes: &mut [impl SumcheckTranscript<E>],
     ) -> Result<Vec<(Proof<E>, Claims<E>)>, &'static str> {
+        const MAX_BLOCKS: usize = 2048;
+        const READ_POINTS: usize = READ_ROUND_VALUES - 2;
+        const WRITE_POINTS: usize = WRITE_ROUND_VALUES - 1;
+        const READ_COEFFICIENTS: usize = READ_POINTS * READ_PORTS * 40 * 40;
+        const COEFFICIENTS: usize = READ_COEFFICIENTS + WRITE_POINTS * REGISTERS * REGISTERS;
+        const _: () = assert!(READ_POINTS == 6 && WRITE_POINTS == 7);
+
         let height = group[0].rows.height();
         let log_h = height.ilog2() as usize;
         let grains = height / GRAIN;
         let blocks = grains.div_ceil(8).min(512);
-        let terms = REGISTERS * (1 + REGISTERS);
+        let terms = REGISTERS * REGISTERS;
         let count = group.len();
         let owners = group
             .iter()
@@ -385,23 +407,25 @@ impl Terminal<'_> {
         let mut times = Vec::with_capacity(count);
         let mut jobs = Vec::with_capacity(count);
         let histograms = self.alloc::<E>(count * blocks * terms)?;
-        let words = |r: &[[F; 2]; REGISTERS]| {
-            r.map(|[lo, hi]| lo.as_canonical_u32() | (hi.as_canonical_u32() << 16))
+        let words = |r: &[[F; WORD_LIMBS]; REGISTERS]| {
+            r.map(|v| {
+                v.into_iter().rev().fold(0u64, |a, x| (a << 16) | u64::from(x.as_canonical_u32()))
+            })
         };
         for (i, ((owner, col), input)) in owners.iter().zip(group).enumerate() {
             let main = owner.device_view().ok_or("CUDA Twist packed view")?.raw;
             let (eta, values, time) = start(log_h, &mut tapes[i]);
             let weights = TwistWeights { values };
             let eq = EqPyramid::new_suffix(self, &time[1..])?;
-            let before = self.alloc::<u32>(grains * REGISTERS)?;
-            let events = self.alloc::<u32>(height * 5)?;
+            let before = self.alloc::<u64>(grains * REGISTERS)?;
+            let events = self.alloc::<u32>(height * EVENT_PLANES)?;
             let grain_bits = log_h - GRAIN.ilog2() as usize;
             let high_eq = EqPyramid::new_inclusive(self, &time[..grain_bits])?;
             let low_eq = eq_table(&time[grain_bits..]);
             let low_weights = self.upload(
-                values.iter().flat_map(|w| low_eq.iter().map(move |e| *e * *w)).collect(),
+                values.iter().flat_map(|w| low_eq.iter().map(move |e| *e * *w)).collect::<Vec<_>>(),
             )?;
-            let initial = self.upload(words(input.initial).to_vec())?;
+            let initial = self.upload(words(input.initial))?;
             let writes = self.alloc::<u64>((grains + 1) * REGISTERS)?;
             let prefix = |scratch, bytes: &mut usize| {
                 cuda_check(unsafe {
@@ -441,13 +465,13 @@ impl Terminal<'_> {
             .map_err(|_| "CUDA Twist address histogram")?;
             jobs.push(RoundJob {
                 events: EventRows { data: events.as_ptr(), height: height as u32 },
-                eta,
+                eta: [eta, eta.square(), eta.cube()],
                 weights,
                 skip: 0,
                 challenge: E::zero(),
                 raw_time: std::ptr::null(),
                 eq: std::ptr::null(),
-                coefficients: std::ptr::null(),
+                coefficients: std::ptr::null_mut(),
                 selectors: TwistSelectors::default(),
                 quarter: TwistQuarterWeights::default(),
             });
@@ -465,15 +489,9 @@ impl Terminal<'_> {
             let mut claim = E::zero();
             let (rounds, address) =
                 address_rounds(&mut hist[i * terms..(i + 1) * terms], &mut tapes[i], &mut claim)?;
-            let [high, mid, low] = selectors(&address);
             let j = &mut jobs[i];
-            j.selectors = TwistSelectors {
-                high: high.try_into().unwrap(),
-                mid: mid.try_into().unwrap(),
-                low: low.try_into().unwrap(),
-            };
-            let pairs =
-                self.alloc::<E>(READ_POINTS * 3 * 40 * 40 + WRITE_POINTS * REGISTERS * REGISTERS)?;
+            j.selectors = TwistSelectors { bit: selectors(&address) };
+            let pairs = self.alloc::<E>(COEFFICIENTS)?;
             cuda_check(unsafe {
                 twist_selector_pairs_cuda(
                     (&j.selectors as *const TwistSelectors).cast(),
@@ -484,7 +502,7 @@ impl Terminal<'_> {
                 )
             })
             .map_err(|_| "CUDA Twist selector pairs")?;
-            j.coefficients = pairs.as_ptr();
+            j.coefficients = pairs.as_mut_ptr();
             coefficients.push(pairs);
             let addr = TwistAddressWeights { values: eq_table(&address).try_into().unwrap() };
             let val = self.alloc::<E>(height)?;
@@ -493,7 +511,7 @@ impl Terminal<'_> {
                     j.events.data,
                     grains as u32,
                     before.as_ptr().cast(),
-                    (&j.eta as *const E).cast(),
+                    j.eta.as_ptr().cast(),
                     (&addr as *const TwistAddressWeights).cast(),
                     val.as_mut_ptr().cast(),
                     self.stream.as_raw(),
@@ -507,8 +525,8 @@ impl Terminal<'_> {
                 read_rounds: Vec::with_capacity(log_h),
                 write_rounds: Vec::with_capacity(log_h),
                 read_state: E::zero(),
-                read_ports: [[E::zero(); 4]; READ_PORTS],
-                write_port: [E::zero(); 5],
+                read_ports: [[E::zero(); READ_FACTORS]; READ_PORTS],
+                write_port: [E::zero(); WRITE_FACTORS],
             };
             members.push(Member {
                 time,
@@ -524,7 +542,7 @@ impl Terminal<'_> {
         let partial = self.alloc::<E>(count * WRITE_POINTS * MAX_BLOCKS)?;
         let descriptors = self.alloc::<RoundJob>(count)?;
         for read in [true, false] {
-            let cols = if read { READ_TABLE_COLUMNS } else { 6 };
+            let cols = if read { READ_TABLE_COLUMNS } else { WRITE_TABLE_COLUMNS };
             let points = if read { READ_POINTS } else { WRITE_POINTS };
             let mut folded = None;
             let mut rows = height;
@@ -575,7 +593,13 @@ impl Terminal<'_> {
                         &m.write_point
                     };
                     j.challenge = point[round];
-                    if round == 1 {
+                    if round == 0 {
+                        // The raw second round folds the two Boolean selector
+                        // rows with weights 1-r, r. Reuse the quarter ABI,
+                        // with s=0 placing these weights in slots 0 and 2.
+                        j.quarter =
+                            TwistQuarterWeights::new(point[0], E::zero(), j.eta, j.selectors);
+                    } else if round == 1 {
                         j.quarter =
                             TwistQuarterWeights::new(point[0], point[1], j.eta, j.selectors);
                     }
@@ -636,8 +660,10 @@ impl Terminal<'_> {
                     m.proof.read_rounds.extend(vs);
                     m.read_point.extend(rs);
                     m.proof.read_state = endpoint[1];
-                    m.proof.read_ports =
-                        std::array::from_fn(|p| endpoint[2 + 4 * p..6 + 4 * p].try_into().unwrap());
+                    m.proof.read_ports = std::array::from_fn(|p| {
+                        let start = 2 + READ_FACTORS * p;
+                        endpoint[start..start + READ_FACTORS].try_into().unwrap()
+                    });
                     tapes[i].observe(m.proof.read_state);
                     for value in m.proof.read_ports.into_iter().flatten() {
                         tapes[i].observe(value);
@@ -647,7 +673,7 @@ impl Terminal<'_> {
                     let final_ = group[i].final_.map(|v| v.map(E::from_base));
                     m.claim = initial_write(
                         &m.address,
-                        j.eta,
+                        j.eta[0],
                         exit_weight,
                         &initial,
                         &final_,
@@ -680,7 +706,7 @@ impl Terminal<'_> {
                         twist::write_time_rounds(table, m.claim, &mut tapes[i])?;
                     m.proof.write_rounds.extend(vs);
                     m.write_point.extend(rs);
-                    m.proof.write_port = endpoint[..5].try_into().unwrap();
+                    m.proof.write_port = endpoint[..WRITE_FACTORS].try_into().unwrap();
                     for value in m.proof.write_port {
                         tapes[i].observe(value);
                     }
@@ -692,7 +718,7 @@ impl Terminal<'_> {
             .zip(jobs)
             .map(|(m, j)| {
                 let claims = Claims::from_parts(
-                    j.eta,
+                    j.eta[0],
                     m.address,
                     m.read_point,
                     m.write_point,
@@ -704,3 +730,6 @@ impl Terminal<'_> {
             .collect())
     }
 }
+
+#[cfg(test)]
+mod tests;

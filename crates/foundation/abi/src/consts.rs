@@ -1,9 +1,9 @@
 use alloc::vec::Vec;
 
-/// The maximum representable address-space size in bytes.
-pub const MAXIMUM_MEMORY_SIZE: u32 = u32::MAX;
+/// Maximum frame length in bytes for `HINT_LEN` and `HINT_READ`, before padding.
+pub const MAX_HINT_FRAME_BYTES: u64 = (1 << 31) - 4;
 
-/// The size of a word in bytes.
+/// Bytes per instruction or serialized word. An RV64 RAM cell holds two words.
 pub const WORD_BYTES: usize = 4;
 
 /// BLS12-381 base-field modulus in little-endian byte order.
@@ -16,8 +16,8 @@ pub const BLS12381_BASE_FIELD_MODULUS: [u8; 48] = [
 /// The KoalaBear prime.
 pub const KOALABEAR_PRIME: u32 = 0x7F00_0001;
 
-/// Exclusive upper byte bound for guest allocations. Executor checks separately
-/// admit valid aligned word starts below the field prime; these are distinct bounds.
+/// Exclusive upper address for allocations in the default guest linker layout.
+/// The runtime checks instruction fetches and data accesses separately.
 pub const GUEST_MEMORY_LIMIT: usize = 0x7F00_0000;
 
 /// Initial guest stack-pointer slot.

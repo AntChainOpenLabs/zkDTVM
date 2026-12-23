@@ -1,18 +1,17 @@
 use crate::syscalls::sys_alloc_aligned;
 use core::alloc::{GlobalAlloc, Layout};
 
-/// A simple heap allocator.
-///
-/// Allocates memory from left to right, without any deallocation.
-struct SimpleAlloc;
+/// Bump allocator that never reuses storage. Even byte buffers start on an
+/// eight-byte boundary so `HINT_READ` can fill fresh RV64 RAM cells.
+struct BumpAllocator;
 
-unsafe impl GlobalAlloc for SimpleAlloc {
+unsafe impl GlobalAlloc for BumpAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        sys_alloc_aligned(layout.size(), layout.align().max(4))
+        sys_alloc_aligned(layout.size(), layout.align().max(8))
     }
 
     unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
 }
 
 #[global_allocator]
-static HEAP: SimpleAlloc = SimpleAlloc;
+static HEAP: BumpAllocator = BumpAllocator;

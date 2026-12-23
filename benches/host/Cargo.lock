@@ -103,8 +103,8 @@ dependencies = [
  "libc",
  "libloading",
  "memfd",
- "rv32",
- "rv32-vm",
+ "rv64",
+ "rv64-vm",
  "sha2",
  "tempfile",
  "thiserror",
@@ -577,7 +577,7 @@ dependencies = [
  "dt-p3-util",
  "prover-core",
  "rayon",
- "rv32",
+ "rv64",
  "tracing",
  "whir-pcs",
 ]
@@ -594,7 +594,8 @@ dependencies = [
  "dt-p3-matrix",
  "dt-p3-util",
  "prover-core",
- "rv32",
+ "rv64",
+ "rv64-air",
  "tempfile",
  "tracing",
 ]
@@ -628,7 +629,7 @@ name = "derive"
 version = "1.0.0-alpha"
 dependencies = [
  "quote",
- "syn 1.0.109",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1241,17 +1242,19 @@ dependencies = [
 name = "prover"
 version = "1.0.0-alpha"
 dependencies = [
+ "abi",
  "aot",
  "bincode",
+ "curves",
  "dt-p3-field",
  "dt-p3-matrix",
  "protocol",
  "prover-core",
  "rayon",
  "recursion",
- "rv32",
- "rv32-air",
- "rv32-vm",
+ "rv64",
+ "rv64-air",
+ "rv64-vm",
  "serde",
  "serde_json",
  "tracing",
@@ -1358,8 +1361,8 @@ dependencies = [
  "dt-p3-maybe-rayon",
  "protocol",
  "prover-core",
- "rv32",
- "rv32-air",
+ "rv64",
+ "rv64-air",
  "serde",
  "tracing",
  "whir-pcs",
@@ -1458,7 +1461,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
-name = "rv32"
+name = "rv64"
 version = "1.0.0-alpha"
 dependencies = [
  "abi",
@@ -1468,11 +1471,10 @@ dependencies = [
  "serde",
  "strum",
  "thiserror",
- "tracing",
 ]
 
 [[package]]
-name = "rv32-air"
+name = "rv64-air"
 version = "1.0.0-alpha"
 dependencies = [
  "abi",
@@ -1485,13 +1487,14 @@ dependencies = [
  "protocol",
  "prover-core",
  "ruint",
- "rv32",
+ "rv64",
  "serde",
+ "tiny-keccak",
  "tracing",
 ]
 
 [[package]]
-name = "rv32-vm"
+name = "rv64-vm"
 version = "1.0.0-alpha"
 dependencies = [
  "abi",
@@ -1502,7 +1505,7 @@ dependencies = [
  "hashbrown 0.14.5",
  "protocol",
  "ruint",
- "rv32",
+ "rv64",
  "tiny-keccak",
  "tracing",
 ]
@@ -1660,17 +1663,6 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
-
-[[package]]
-name = "syn"
-version = "1.0.109"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b64191b275b66ffe2469e8af2c1cfe3bafa67b529ead792a6d0160888b4237"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
 
 [[package]]
 name = "syn"
@@ -1963,8 +1955,8 @@ dependencies = [
  "cuda-backend",
  "prover",
  "prover-core",
- "rv32",
- "rv32-vm",
+ "rv64",
+ "rv64-vm",
  "thiserror",
  "tracing",
  "zkdtvm-verifier",
@@ -1989,12 +1981,14 @@ dependencies = [
 name = "zkdtvm-build"
 version = "1.0.0-alpha"
 dependencies = [
+ "abi",
  "anyhow",
  "cargo_metadata",
  "clap",
  "dirs",
  "libc",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]

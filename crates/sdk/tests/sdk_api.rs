@@ -1,5 +1,3 @@
-#![cfg(feature = "cpu")]
-
 use zkdtvm::{execute, CpuConfig, Input, OutputHash, ProveError, Prover};
 
 #[test]

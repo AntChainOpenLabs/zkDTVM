@@ -44,7 +44,7 @@ impl MerklePathTraceGenerator {
 }
 
 pub fn merkle_row_count(record: &RecursionRecord) -> usize {
-    record.proof_records.iter().map(|proof| proof.merkle_path.row_count()).sum()
+    record.proof_records.iter().map(|proof| proof.merkle_path.rows().len()).sum()
 }
 
 pub(crate) fn padding_row() -> Vec<F> {
@@ -123,9 +123,9 @@ pub(crate) fn fill_trace_row(values: &mut [F], row: &RecursionMerklePathRow) {
 /// Register complete compressions and all logical byte-certification requests.
 pub fn register_merkle_source_hashes(record: &mut RecursionRecord) {
     use prover_core::protocol::hash::BlakePurpose;
+    let max = super::bounds::max_query_multiplicity();
     for proof in &mut record.proof_records {
         for row in proof.merkle_path.rows() {
-            let max = crate::chips::transcript::merkle_path::bounds::max_query_multiplicity();
             for value in [
                 row.root_cnt,
                 max - row.root_cnt,
@@ -158,14 +158,12 @@ pub fn register_merkle_source_hashes(record: &mut RecursionRecord) {
             for value in [offset, end, row.length] {
                 record.blake.record_canonical(F::from_canonical_u32(value));
             }
-            let mut chunk = [0u8; blake3_air::blake3::chunk::POSITION_LOOKUPS];
-            if !row.is_result() {
-                chunk[..3].copy_from_slice(&(offset / 1024).to_le_bytes()[..3]);
-                chunk[3..7].copy_from_slice(&(row.length - end).to_le_bytes());
-                let delta = if row.length > 1024 { row.length - 1025 } else { 1024 - row.length };
-                chunk[7..].copy_from_slice(&delta.to_le_bytes());
-            }
-            for byte in chunk {
+            let (counter, remaining, delta) = if row.is_result() {
+                Default::default()
+            } else {
+                blake3_air::blake3::chunk::position_bytes(offset, end, row.length)
+            };
+            for byte in counter.into_iter().chain(remaining).chain(delta) {
                 record.blake.record_xor(byte, 0, 0, 1);
             }
             if row.is_result() {

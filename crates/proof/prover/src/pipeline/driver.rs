@@ -18,10 +18,12 @@ use recursion::{
     readers::{physical::RegionalRequest, recursive::ChildWork},
     seal::ladder::{CompleteProof, FrontierChild, Ladder, Node, RecursionBackend, SealMode},
 };
+use rv64::execution::{RunOutcome, RunPolicy, RunRequest, RunStatus};
+use rv64_vm::{rv64::CapturedRun, ExecutionConfig};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Instant,
 };
@@ -50,7 +52,7 @@ type RegionSummary = prover_core::schema::range::Summary;
 
 enum SlotMessage {
     Body(RegionBody, RegionSummary),
-    Ready(Ready, Instant),
+    Ready(Ready, Option<Instant>),
 }
 
 type SlotWriters = std::collections::BTreeMap<(u64, u64), std::sync::mpsc::Sender<SlotMessage>>;
@@ -59,7 +61,8 @@ fn route_frontier(slots: &mut SlotWriters, frontier: &mut Vec<Ready>, child: Rea
     let start = child.node.summary.start;
     let end = start + child.node.summary.count;
     if let Some(writer) = slots.remove(&(start, end)) {
-        let _ = writer.send(SlotMessage::Ready(child, Instant::now()));
+        let _ =
+            writer.send(SlotMessage::Ready(child, prover_core::diag_enabled().then(Instant::now)));
     } else {
         frontier.push(child);
     }
@@ -84,13 +87,14 @@ fn prove_interval<B: CoreBackend + RecursionBackend>(
     started: Instant,
     cooperate: bool,
 ) -> Result<Ready, String> {
-    let bytes = children.iter().map(|c| c.bytes).sum::<usize>();
-    let begin = started.elapsed().as_secs_f64();
-    let start = children[0].node.summary.start;
-    if prover_core::diag_enabled() {
+    let timing = prover_core::diag_enabled().then(|| {
+        let bytes = children.iter().map(|c| c.bytes).sum::<usize>();
+        let begin = started.elapsed().as_secs_f64();
+        let start = children[0].node.summary.start;
         tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_FOLD_ADMIT start={start} covered={} arity={} input_bytes={bytes} begin={begin:.6}",
         children.iter().map(|c| c.node.summary.count).sum::<u64>(), children.len());
-    }
+        (start, begin)
+    });
     pcs::whir::profile::reset();
     let nodes = children.into_iter().map(|r| r.node).collect();
     let result = app
@@ -98,7 +102,7 @@ fn prove_interval<B: CoreBackend + RecursionBackend>(
         .fold_with(nodes, &app.prepared_backend.backend, cooperate)
         .map_err(|e| e.to_string())?;
     let result = publish(app.ladder(), result)?;
-    if prover_core::diag_enabled() {
+    if let Some((start, begin)) = timing {
         tracing::debug!(target: "zkdtvm::diagnostics",
             "ZKDTVM_FOLD_RUN start={start} begin={begin:.6} end={:.6} profile_ms={:?}",
             started.elapsed().as_secs_f64(),
@@ -117,9 +121,11 @@ enum Event {
     Failure { fold: Option<u64>, error: String },
 }
 
-enum RegionPart {
-    Core(crate::packet::ClosedOutput),
-    Recursive(std::sync::mpsc::Receiver<Result<crate::bridge::RecordedFragment, String>>),
+// A Regional worker can already be waiting when the producer unwinds.
+fn close_native(done: &OnceLock<Result<(), String>>, produce: impl FnOnce() -> Result<(), String>) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(produce))
+        .unwrap_or_else(|_| Err("native close worker panicked".into()));
+    done.set(result).expect("single native close producer");
 }
 
 type RecordReply = std::sync::mpsc::SyncSender<Result<crate::bridge::RecordedFragment, String>>;
@@ -140,6 +146,7 @@ pub struct Output<P> {
     pub proof: P,
     pub public_values: Vec<u8>,
     pub cycles: u64,
+    public_storage: rv64_vm::rv64::CaptureStorage,
     pub storage: Vec<prover_core::engine::working_set::Lease>,
 }
 impl<P> Output<P> {
@@ -149,6 +156,7 @@ impl<P> Output<P> {
             public_values: self.public_values,
             cycles: self.cycles,
             storage: self.storage,
+            public_storage: self.public_storage,
         }
     }
 }
@@ -224,8 +232,8 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
     pub fn prove_hart(
         &self,
         input: Vec<Vec<u8>>,
-        config: rv32_vm::ExecutionConfig,
-        policy: rv32::execution::RunPolicy,
+        config: ExecutionConfig,
+        policy: RunPolicy,
     ) -> Result<Output<Arc<HartProofBundle>>, String> {
         self.prove_from(input, config, policy, Stage::Hart, Instant::now()).map(|output| {
             output.map(|proof| {
@@ -239,8 +247,8 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
     pub fn prove_seal_from(
         &self,
         input: Vec<Vec<u8>>,
-        config: rv32_vm::ExecutionConfig,
-        policy: rv32::execution::RunPolicy,
+        config: ExecutionConfig,
+        policy: RunPolicy,
         started: Instant,
     ) -> Result<Output<recursion::SealProof>, String> {
         self.prove_from(input, config, policy, Stage::Seal, started).map(|output| {
@@ -254,57 +262,53 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
     fn prove_from(
         &self,
         stdin: Vec<Vec<u8>>,
-        context: rv32_vm::ExecutionConfig,
-        policy: rv32::execution::RunPolicy,
+        config: ExecutionConfig,
+        policy: RunPolicy,
         kind: Stage,
         started: Instant,
     ) -> Result<Output<StageProof>, String> {
-        let (live, _) = self.proving().working_set.snapshot();
         if prover_core::diag_enabled() {
+            let (live, _) = self.proving().working_set.snapshot();
             tracing::debug!(target: "zkdtvm::diagnostics",
                 "ZKDTVM_HART_REQUEST_START kind={kind:?} live_bytes={live} rayon_threads={}",
                 rayon::current_num_threads()
             );
         }
-        std::thread::scope(|scope| self.prove_scoped(scope, stdin, context, policy, kind, started))
+        std::thread::scope(|scope| self.prove_scoped(scope, stdin, config, policy, kind, started))
     }
-    fn commit_request(
-        &self,
+
+    pub(super) fn commit_request(
+        backend: &B,
+        hash: crate::application::OutputHash,
+        application: Digest,
         lane: &mut EarlyLane<'_, '_, B>,
-        outcome: &rv32::execution::RunOutcome,
+        outcome: &RunOutcome,
         started: Instant,
     ) -> Result<(physical::Header, Digest, Digest, GlobalChallenges<E>), String> {
-        let rv32::execution::RunStatus { exit_code } = outcome.status;
-        let output = outcome
-            .committed_digest
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
+        let RunStatus { exit_code } = outcome.status;
+        let output = outcome.committed_digest_bytes();
+        if output != hash.digest(&outcome.public_output) {
+            return Err(format!(
+                "guest commitment differs from {hash:?} of public output; check guest features and the application output hash"
+            ));
+        }
         let main_ready = lane.commit_facts()?;
         if prover_core::diag_enabled() {
             tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_HART_MAIN_READY seconds={:.6}", main_ready.as_secs_f64());
         }
-        let (mut header, final_cv) =
-            lane.originals.manifest(self.registry().application, output, exit_code)?;
+        let (mut header, final_cv) = lane.originals.manifest(application, output, exit_code)?;
         let base =
             physical::context(&mut NativeHasher, &header.digest(&mut NativeHasher)?, &final_cv)?;
-        let lookup = prover_core::schema::manifest::physical::lookup_transcript(&base);
-        let grinding = Instant::now();
+        let lookup = physical::lookup_transcript(&base);
+        let grinding = prover_core::diag_enabled().then(Instant::now);
         header.lookup_nonce = <B as prover_core::engine::backend::Backend<
             prover_core::protocol::HartSuite,
         >>::grind_lookup(
-            &self.prepared_backend.backend,
-            &lookup,
-            prover_core::schema::range::NATIVE_POW_BITS,
+            backend, &lookup, prover_core::schema::range::NATIVE_POW_BITS
         )?
         .as_canonical_u32();
-        let gamma = prover_core::schema::manifest::physical::lookup_challenges(
-            lookup,
-            header.lookup_nonce,
-        )?;
-        if prover_core::diag_enabled() {
+        let gamma = physical::lookup_challenges(lookup, header.lookup_nonce)?;
+        if let Some(grinding) = grinding {
             tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_HART_LOOKUP_POW seconds={:.6}", grinding.elapsed().as_secs_f64());
         }
         let context = physical::challenged_context(
@@ -327,15 +331,15 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
         &'env self,
         scope: &'scope std::thread::Scope<'scope, 'env>,
         stdin: Vec<Vec<u8>>,
-        context: rv32_vm::ExecutionConfig,
-        policy: rv32::execution::RunPolicy,
+        config: ExecutionConfig,
+        policy: RunPolicy,
         kind: Stage,
         started: Instant,
     ) -> Result<Output<StageProof>, String> {
         pcs::whir::profile::reset();
         let ingress = prover_core::engine::working_set::Ingress::new(
             &self.proving().working_set,
-            crate::application::MAX_RESIDENT + 1,
+            self.prepared_backend.runtime.manifest + 1,
             self.proving().payload_slot_bytes,
         )?;
         let mut lane = EarlyLane::new(
@@ -347,45 +351,57 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
             &self.prepared_backend.runtime,
             started,
         )?;
-        let request = rv32::execution::RunRequest { input: stdin, policy };
-        let outcome = self.registry().execute_windows(
+        let request = RunRequest { input: stdin, policy };
+        let CapturedRun { outcome, public_storage } = self.registry().execute_windows(
             &self.execution.window_runner,
             &self.prepared_backend.device_inputs,
             request,
-            context,
+            config,
             &mut lane,
             started,
         )?;
-        let (header, final_cv, context, gamma) =
-            self.commit_request(&mut lane, &outcome, started)?;
+        let (header, final_cv, context, gamma) = Self::commit_request(
+            &self.prepared_backend.backend,
+            self.proving().output_hash,
+            self.registry().application,
+            &mut lane,
+            &outcome,
+            started,
+        )?;
+        let finish = |proof, storage| {
+            if prover_core::diag_enabled() {
+                tracing::debug!(target: "zkdtvm::diagnostics",
+                    "ZKDTVM_HART_COMPLETE stage={kind:?} seconds={:.6}", started.elapsed().as_secs_f64());
+                let (live, peak) = self.proving().working_set.snapshot();
+                tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_HART_WORKING_SET limit_bytes={} accounted_live_bytes={live} accounted_peak_bytes={peak} estimates_are_not_RSS=true",self.proving().working_set.limit());
+            }
+            Ok(Output {
+                proof,
+                public_values: outcome.public_output,
+                cycles: outcome.cycles,
+                storage,
+                public_storage,
+            })
+        };
+        if kind == Stage::Hart {
+            let proof = std::thread::scope(|close| {
+                close
+                    .spawn(|| lane.close_hart(header, final_cv, &context.map(E::from_base), &gamma))
+                    .join()
+                    .map_err(|_| "native close worker panicked")?
+            })?;
+            return finish(StageProof::Hart(Arc::new(proof)), Vec::new());
+        }
         let regional_request =
             RegionalRequest::from_commitment(&header, final_cv, context, gamma.clone())?;
         let context = context.map(E::from_base);
-        let mut native = HartProofBundle::new(header.clone(), final_cv);
         let mut frontier: Vec<Ready> = Vec::new();
         let native_count = lane.originals.entries.len();
         use crate::bridge::RequestPlan;
-        let (graph, alternatives, group_choices) = if kind == Stage::Hart {
-            (
-                RequestPlan {
-                    native_order: (0..native_count).map(|at| (at, 1, None)).collect(),
-                    regions: (0..native_count).map(|at| at..at + 1).collect(),
-                    region_work: Vec::new(),
-                    direct: false,
-                    folds: Vec::new(),
-                    seal_size_upper_bound: None,
-                    seal_work: None,
-                    peak: 0,
-                    deferred_regions: Vec::new(),
-                },
-                Vec::new(),
-                Vec::new(),
-            )
-        } else {
-            let group_start = Instant::now();
+        let (graph, alternatives, group_choices) = {
+            let group_start = prover_core::diag_enabled().then(Instant::now);
             let (choices, early_device_bytes) = lane.group_candidates(&gamma)?;
-            let group_us = group_start.elapsed().as_micros();
-            let planning = Instant::now();
+            let timing = group_start.map(|start| (start.elapsed().as_micros(), Instant::now()));
             let fragments = lane
                 .originals
                 .entries
@@ -397,7 +413,6 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
                 &fragments,
                 &choices,
                 self.ladder(),
-                kind == Stage::Seal,
                 topology,
                 self.prepared_backend.backend.device_rates(),
                 early_device_bytes,
@@ -407,7 +422,11 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
                 None,
             )?;
             let graph = graphs.remove(0);
-            if prover_core::diag_enabled() {
+            if let Some((group_us, planning)) = timing {
+                tracing::debug!(target: "zkdtvm::diagnostics",
+                    "ZKDTVM_RECURSIVE_PLAN direct={} regions={} folds={} predicted_bytes={:?} peak={} alternates={}",
+                    graph.direct, graph.regions.len(), graph.folds.len(),
+                    graph.seal_work.predicted_seal_bytes, graph.peak, graphs.len());
                 tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_APEX_GRAPH_PLANNER duration_us={} group_us={group_us} begin={:.6} end={:.6}",
                     planning.elapsed().as_micros(), planning.duration_since(started).as_secs_f64(),
                     started.elapsed().as_secs_f64());
@@ -419,14 +438,14 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
             regions: region_jobs,
             direct,
             mut folds,
-            seal_size_upper_bound,
+            seal_work,
             deferred_regions,
             ..
         } = graph;
         lane.start_proofs(native_order, &group_choices)?;
         let expected = region_jobs.len();
         let mut joins = std::collections::BTreeMap::new();
-        if kind != Stage::Hart {
+        {
             for region in &region_jobs {
                 let index = join_index(region.len()).ok_or("regional Join arity")?;
                 joins.entry(index).or_insert_with(std::sync::OnceLock::new);
@@ -434,7 +453,7 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
         }
         let mut slots = SlotWriters::new();
         let mut readers = Vec::new();
-        if kind != Stage::Hart && !direct {
+        if !direct {
             let mut cursor = 0;
             for region in &region_jobs {
                 if region.start < cursor {
@@ -454,55 +473,55 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
             }
         }
         let regional_slots = slots.keys().copied().collect::<std::collections::BTreeSet<_>>();
-        let seal_requested = kind == Stage::Seal;
         let retry_limit = recursion::seal::proof::TARGET_SEAL_PROOF_BYTES;
-        let retain_for_retry = seal_requested
-            && !alternatives.is_empty()
-            && seal_size_upper_bound.is_none_or(|bytes| bytes > retry_limit);
+        let retain_for_retry = !alternatives.is_empty()
+            && seal_work.seal_size_upper_bound.is_none_or(|bytes| bytes > retry_limit);
         let mut retry_originals = Vec::new();
-        let (seal_body_tx, seal_open_tx, seal_worker, seal_plan_rx) = if seal_requested
-            && self.prepared_backend.backend.execution_topology().streaming_seal
-        {
-            let (body_tx, body_rx) = std::sync::mpsc::channel();
-            let (open_tx, open_rx) = std::sync::mpsc::channel();
-            let (plan_tx, plan_rx) = retain_for_retry.then(std::sync::mpsc::channel).unzip();
-            let worker = scope.spawn(move || {
-                let (mode, body) = body_rx.recv().map_err(|_| {
-                    RecursionAssemblyError::Record("Seal body publisher stopped".into())
-                })?;
-                pcs::whir::profile::reset();
-                let before = started.elapsed().as_secs_f64();
-                let seal = self.ladder().seal_reading(
-                    mode,
-                    body,
-                    || open_rx.recv().map_err(|_| "Seal opening publisher stopped".to_owned()),
-                    &self.prepared_backend.backend,
-                    plan_tx.map(|tx| {
-                        move |bytes| {
-                            let _ = tx.send(bytes);
-                        }
-                    }),
-                )?;
-                if prover_core::diag_enabled() {
-                    tracing::debug!(target: "zkdtvm::diagnostics",
-                        "ZKDTVM_SEAL_RUN begin={before:.6} end={:.6} profile_ms={:?}",
-                            started.elapsed().as_secs_f64(),
-                        pcs::whir::profile::take()
-                    );
-                }
-                Ok::<_, RecursionAssemblyError>(seal)
-            });
-            (Some(body_tx), Some(open_tx), Some(worker), plan_rx)
-        } else {
-            (None, None, None, None)
-        };
-        let reader_header = header.clone();
-        let frontier_seal_body = seal_body_tx.clone();
+        let (seal_body_tx, seal_open_tx, seal_worker, seal_plan_rx) =
+            if self.prepared_backend.backend.execution_topology().streaming_seal {
+                let (body_tx, body_rx) = std::sync::mpsc::channel();
+                let (open_tx, open_rx) = std::sync::mpsc::channel();
+                let (plan_tx, plan_rx) = retain_for_retry.then(std::sync::mpsc::channel).unzip();
+                let worker = scope.spawn(move || {
+                    let (mode, body) = body_rx.recv().map_err(|_| {
+                        RecursionAssemblyError::Record("Seal body publisher stopped".into())
+                    })?;
+                    pcs::whir::profile::reset();
+                    let before =
+                        prover_core::diag_enabled().then(|| started.elapsed().as_secs_f64());
+                    let seal = self.ladder().seal_reading(
+                        mode,
+                        body,
+                        || open_rx.recv().map_err(|_| "Seal opening publisher stopped".to_owned()),
+                        &self.prepared_backend.backend,
+                        plan_tx.map(|tx| {
+                            move |bytes| {
+                                let _ = tx.send(bytes);
+                            }
+                        }),
+                    )?;
+                    if let Some(before) = before {
+                        tracing::debug!(target: "zkdtvm::diagnostics",
+                            "ZKDTVM_SEAL_RUN begin={before:.6} end={:.6} profile_ms={:?}",
+                                started.elapsed().as_secs_f64(),
+                            pcs::whir::profile::take()
+                        );
+                    }
+                    Ok::<_, RecursionAssemblyError>(seal)
+                });
+                (Some(body_tx), Some(open_tx), Some(worker), plan_rx)
+            } else {
+                (None, None, None, None)
+            };
         let apex = (!readers.is_empty()).then(|| {
+            let reader_header = header.clone();
+            let frontier_seal_body = seal_body_tx.clone();
             scope.spawn(move || {
                 let arity = readers.len();
                 let mut readers = readers.into_iter();
-                let stats = std::rc::Rc::new(std::cell::Cell::new((ChildWork::default(), started)));
+                let stats = prover_core::diag_enabled().then(|| {
+                    std::rc::Rc::new(std::cell::Cell::new((ChildWork::default(), started)))
+                });
                 pcs::whir::profile::reset();
                 let proof = self
                     .ladder()
@@ -510,11 +529,13 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
                         arity,
                         || {
                             let rx = readers.next().unwrap();
-                            let stats = std::rc::Rc::clone(&stats);
-                            let accept = move |child: Ready, published: Instant| {
-                                let (mut work, last) = stats.get();
-                                work.add(child.work);
-                                stats.set((work, last.max(published)));
+                            let stats = stats.clone();
+                            let accept = move |child: Ready, published: Option<Instant>| {
+                                if let Some(stats) = stats {
+                                    let (mut work, last) = stats.get();
+                                    work.add(child.work);
+                                    stats.set((work, last.max(published.unwrap_or(last))));
+                                }
                                 child.node
                             };
                             match rx.recv().map_err(|_| "frontier publisher ended early")? {
@@ -550,19 +571,17 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
                         },
                     )
                     .map_err(|e| e.to_string())?;
-                let end = started.elapsed().as_secs_f64();
-                let (work, last_published) = stats.get();
-                let begin = last_published.duration_since(started).as_secs_f64();
-                let estimate = self.ladder().terminal_work(
-                    work,
-                    arity,
-                    seal_requested,
-                    self.prepared_backend.backend.execution_topology().device_offloaded_codewords,
-                );
-                if prover_core::diag_enabled() {
+                if let Some(stats) = stats {
+                    let end = started.elapsed().as_secs_f64();
+                    let (work, last_published) = stats.get();
+                    let begin = last_published.duration_since(started).as_secs_f64();
+                    let estimate = self.ladder().terminal_work(
+                        work,
+                        arity,
+                        true,
+                        self.prepared_backend.backend.execution_topology().device_offloaded_codewords,
+                    );
                     tracing::debug!(target: "zkdtvm::diagnostics", "ZKDTVM_APEX_TERMINAL children={arity} estimate={estimate:?}");
-                }
-                if prover_core::diag_enabled() {
                     tracing::debug!(target: "zkdtvm::diagnostics",
                         "ZKDTVM_APEX_CLOSE begin={begin:.6} end={end:.6} profile_ms={:?}",
                         pcs::whir::profile::take()
@@ -572,6 +591,7 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
             })
         });
         let mut complete = None;
+        let native_done = OnceLock::new();
         std::thread::scope(|close_scope| -> Result<(), String> {
             for (&index, ready) in &joins {
                 close_scope.spawn(move || {
@@ -590,9 +610,8 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
             let (sender, receiver) = std::sync::mpsc::channel();
             let (events_tx, events_rx) = std::sync::mpsc::channel();
             let cancelled = Arc::new(AtomicBool::new(false));
-            let native_done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let native_done = &native_done;
             let stop = Arc::clone(&cancelled);
-            let producer_done = Arc::clone(&native_done);
             let wake_on_cancel = lane.wake_on_cancel();
             let lane = &mut lane;
             let request_ref = &regional_request;
@@ -618,20 +637,20 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
             drop(record_rx);
             let retained = &mut retry_originals;
             let region_jobs = &region_jobs;
-            let producer = close_scope.spawn(move || -> Result<(), String> {
-                let mut destinations = std::collections::BTreeMap::new();
-                let mut assembled = Vec::new();
-                for (job, region) in region_jobs.iter().enumerate() {
-                    for (i, index) in region.clone().enumerate() {
-                        destinations.insert(index, (job, i));
+            let producer = close_scope.spawn(move || {
+                close_native(native_done, || {
+                    let mut destinations = std::collections::BTreeMap::new();
+                    let mut assembled = Vec::new();
+                    for (job, region) in region_jobs.iter().enumerate() {
+                        for (i, index) in region.clone().enumerate() {
+                            destinations.insert(index, (job, i));
+                        }
+                        assembled.push((
+                            region.start,
+                            region.len(),
+                            (0..region.len()).map(|_| None).collect::<Vec<_>>(),
+                        ));
                     }
-                    assembled.push((
-                        region.start,
-                        region.len(),
-                        (0..region.len()).map(|_| None).collect::<Vec<_>>(),
-                    ));
-                }
-                let result = (|| -> Result<(), String> {
                     let mut covered = 0;
                     while covered < native_count {
                         let Some((at, closed)) = lane.ready_leaf(&stop, &context, &gamma)? else {
@@ -651,22 +670,15 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
                             }
                         }
                         let (first, remaining, fragments) = &mut assembled[job];
-                        fragments[part] = Some(if kind == Stage::Hart {
-                            let NativeOutput::Single(closed) = closed else {
-                                return Err("shared native proof in the Hart receipt path".into());
-                            };
-                            RegionPart::Core(closed)
-                        } else {
-                            let (status, record) = std::sync::mpsc::sync_channel(1);
-                            let closed = Arc::new(closed);
-                            if retain_for_retry {
-                                retained.push((at, Arc::clone(&closed)));
-                            }
-                            record_tx
-                                .send((closed, status))
-                                .map_err(|_| "native fragment recorder stopped")?;
-                            RegionPart::Recursive(record)
-                        });
+                        let (status, record) = std::sync::mpsc::sync_channel(1);
+                        let closed = Arc::new(closed);
+                        if retain_for_retry {
+                            retained.push((at, Arc::clone(&closed)));
+                        }
+                        record_tx
+                            .send((closed, status))
+                            .map_err(|_| "native fragment recorder stopped")?;
+                        fragments[part] = Some(record);
                         *remaining -= size;
                         covered += size;
                         if *remaining == 0 {
@@ -678,28 +690,12 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
                         }
                     }
                     if stop.load(Ordering::Acquire) {
-                        Ok(())
+                        Err("native close cancelled".into())
                     } else {
                         lane.join()
                     }
-                })();
-                *producer_done.0.lock().unwrap() = true;
-                producer_done.1.notify_all();
-                result
+                });
             });
-            if kind == Stage::Hart {
-                let mut regions = Vec::new();
-                for (at, mut roster) in receiver {
-                    let RegionPart::Core(closed) = roster.pop().unwrap() else { unreachable!() };
-                    regions.push((at, closed));
-                }
-                regions.sort_unstable_by_key(|r| r.0);
-                for (_, closed) in regions {
-                    native.regions.push(closed.region);
-                    native.storage.extend(closed.storage);
-                }
-                return producer.join().map_err(|_| "native close worker panicked")?;
-            }
             let receiver = Arc::new(std::sync::Mutex::new(receiver));
             let deferred_regions = &deferred_regions;
             let undispatched = Arc::new(std::sync::atomic::AtomicUsize::new(expected));
@@ -707,7 +703,6 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
             for _ in 0..2 {
                 let region_tx = events_tx.clone();
                 let receiver = Arc::clone(&receiver);
-                let wait_native = Arc::clone(&native_done);
                 let region_backend = &self.prepared_backend.backend;
                 let joins = &joins;
                 let undispatched = Arc::clone(&undispatched);
@@ -717,32 +712,41 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
                         loop {
                             let Ok((at, roster)) = receiver.lock().unwrap().recv() else { break };
-                            let records = roster.into_iter().map(|part| {
-                                let RegionPart::Recursive(record) = part else { unreachable!() };
+                            let records = roster.into_iter().map(|record| {
                                 record.recv().map_err(|_| "native fragment recorder stopped".to_owned())?
                             }).collect::<Result<Vec<_>, _>>()?;
                             let count = records.iter().map(|record| record.port_count()).sum::<usize>();
-                            let prepare = Instant::now();
+                            let prepare = prover_core::diag_enabled().then(Instant::now);
                             let staged = self.regions().prepare_recorded(
                                 self.registry(), request_ref, records, direct,
                             )?;
-                            let prepare_ms = prepare.elapsed().as_millis();
+                            let prepare_ms = prepare.map(|start| start.elapsed().as_millis());
                             let region_index = region_jobs.binary_search_by_key(&at, |range| range.start).unwrap();
-                            let defer = deferred_regions[region_index];
-                            if self.prepared_backend.backend.worker_count() == 1 || defer {
-                                let mut done = wait_native.0.lock().unwrap();
-                                while !*done {
-                                    done = wait_native.1.wait(done).unwrap();
-                                }
+                            let deferred = deferred_regions[region_index];
+                            let single_worker = region_backend.worker_count() == 1;
+                            if deferred && !single_worker {
+                                native_done.wait().clone()?;
                             }
                             pcs::whir::profile::reset();
-                            let begin = Instant::now();
+                            let timing = prepare_ms.map(|ms| (ms, Instant::now()));
                             let index = join_index(count).ok_or("regional Join arity")?;
                             let opening = joins[&index].wait().as_ref().map_err(Clone::clone)?;
                             let final_region = undispatched.fetch_sub(1, Ordering::Relaxed) == 1;
-                            let cooperate = final_region || defer;
+                            let cooperate = final_region || deferred;
                             let (proof, storage, summary) = self.regions().prove_prepared_region(
-                                staged, direct, opening, region_backend, cooperate, |body, summary| {
+                                staged, direct, opening, region_backend, cooperate,
+                                || {
+                                    if single_worker {
+                                        let gate = prover_core::diag_enabled().then(Instant::now);
+                                        native_done.wait().clone()?;
+                                        if let Some(gate) = gate {
+                                            tracing::debug!(target: "zkdtvm::diagnostics",
+                                                "ZKDTVM_BRIDGE_GATE start={at} wait_us={}", gate.elapsed().as_micros());
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                                |body, summary| {
                                     if direct {
                                         if let Some(tx) = &seal_body_tx {
                                             let _ = tx.send((SealMode::Direct, body.clone()));
@@ -752,7 +756,7 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
                                     }
                                 },
                             )?;
-                            if prover_core::diag_enabled() {
+                            if let Some((prepare_ms, begin)) = timing {
                                 tracing::debug!(target: "zkdtvm::diagnostics",
                                     "ZKDTVM_BRIDGE_RUN start={at} fragments={count} direct={direct} prepare_ms={prepare_ms} begin={:.6} end={:.6} profile_ms={:?}",
                                     begin.duration_since(started).as_secs_f64(),
@@ -864,17 +868,16 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
             for worker in region_workers {
                 worker.join().map_err(|_| "native Regional worker panicked")?;
             }
-            let close_result = producer.join().map_err(|_| "native close worker panicked")?;
+            producer.join().map_err(|_| "native close worker panicked")?;
             if let Some(error) = failure {
                 return Err(error);
             }
-            close_result?;
+            native_done.wait().clone()?;
             if region_count != expected {
                 return Err("native Regional publishers ended early".into());
             }
             Ok(())
         })?;
-        lane.join()?;
         frontier.sort_unstable_by_key(|r| r.node.summary.start);
         for job in folds {
             let first = fold_start(&frontier, job).ok_or("missing approved Fold children")?;
@@ -883,17 +886,8 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
             route_frontier(&mut slots, &mut frontier, child);
             frontier.sort_unstable_by_key(|r| r.node.summary.start);
         }
-        let mut storage = Vec::with_capacity(2);
-        if outcome.public_output.capacity() != 0 {
-            storage.push(
-                self.proving()
-                    .working_set
-                    .reserve(outcome.public_output.capacity(), "native public output")?,
-            );
-        }
-        let proof = if kind == Stage::Hart {
-            StageProof::Hart(Arc::new(native))
-        } else {
+        let mut storage = Vec::with_capacity(1);
+        let proof = {
             if !frontier.is_empty() || !slots.is_empty() {
                 return Err("missing final frontier interval".into());
             }
@@ -902,6 +896,7 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
                 (None, Some(worker)) => worker.join().map_err(|_| "frontier reader panicked")??,
                 _ => return Err("incomplete terminal frontier".into()),
             };
+            tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_PRESEAL_READY seconds={:.9}", started.elapsed().as_secs_f64());
             pcs::whir::profile::reset();
             let initial = if let (Some(worker), Some(opening)) = (seal_worker, seal_open_tx) {
                 drop(seal_body_tx);
@@ -914,7 +909,7 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
                 }
                 worker.join().map_err(|_| "Seal reader panicked")?
             } else {
-                let before = started.elapsed().as_secs_f64();
+                let before = prover_core::diag_enabled().then(|| started.elapsed().as_secs_f64());
                 let result = self.ladder().seal_with_plan(
                     pre,
                     &self.prepared_backend.backend,
@@ -924,7 +919,7 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
                         }
                     }),
                 );
-                if prover_core::diag_enabled() {
+                if let Some(before) = before {
                     tracing::debug!(target: "zkdtvm::diagnostics",
                         "ZKDTVM_SEAL_RUN begin={before:.6} end={:.6} profile_ms={:?}",
                         started.elapsed().as_secs_f64(),
@@ -971,16 +966,30 @@ impl<B: CoreBackend + RecursionBackend> ApplicationProver<B> {
             storage.extend(retained);
             StageProof::Seal(seal)
         };
-        if prover_core::diag_enabled() {
-            tracing::debug!(target: "zkdtvm::diagnostics",
-                "ZKDTVM_HART_COMPLETE stage={kind:?} seconds={:.6}",
-                started.elapsed().as_secs_f64()
+        finish(proof, storage)
+    }
+}
+
+#[test]
+fn native_close_reports_failure_to_regional_waiters() {
+    for panic in [false, true] {
+        let done = OnceLock::new();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                close_native(&done, || {
+                    if panic {
+                        panic!("interrupted native close");
+                    }
+                    Err("native close failed".into())
+                })
+            });
+            worker.join().unwrap();
+            let error =
+                done.get().expect("regional admission must be released").as_ref().unwrap_err();
+            assert_eq!(
+                error,
+                if panic { "native close worker panicked" } else { "native close failed" }
             );
-        }
-        let (live, peak) = self.proving().working_set.snapshot();
-        if prover_core::diag_enabled() {
-            tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_HART_WORKING_SET limit_bytes={} accounted_live_bytes={live} accounted_peak_bytes={peak} estimates_are_not_RSS=true",self.proving().working_set.limit());
-        }
-        Ok(Output { proof, public_values: outcome.public_output, cycles: outcome.cycles, storage })
+        });
     }
 }

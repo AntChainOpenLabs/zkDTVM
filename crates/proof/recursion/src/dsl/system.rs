@@ -153,8 +153,7 @@ impl RecursionMerklePathRecord {
         self.rows.push(row);
     }
 
-    #[doc(hidden)]
-    pub fn install_rows(
+    pub(crate) fn install_rows(
         &mut self,
         rows: Vec<RecursionMerklePathRow>,
         merges: Vec<crate::chips::transcript::blake3::MergeSource>,
@@ -166,10 +165,6 @@ impl RecursionMerklePathRecord {
 
     pub fn rows(&self) -> &[RecursionMerklePathRow] {
         &self.rows
-    }
-
-    pub fn row_count(&self) -> usize {
-        self.rows.len()
     }
 }
 

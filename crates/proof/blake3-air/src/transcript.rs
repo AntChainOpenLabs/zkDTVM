@@ -542,23 +542,31 @@ fn digest_fields<F: Field>(digest: &[u8; 32]) -> [F; 16] {
     })
 }
 
-/// Physical row counts, before controller-wide compressed padding.
-pub fn transcript_row_counts(record: &BlakeTranscriptRecord) -> (usize, usize) {
+fn state_rows(record: &BlakeTranscriptRecord) -> usize {
     assert!(
         record.events.last().is_none_or(|e| !matches!(e.action, TranscriptAction::Observe(_))),
         "complete transcript cannot end with unflushed observations"
     );
-    let state = record.events.iter().map(|e| e.candidates.len()).sum();
+    record.events.iter().map(|e| e.candidates.len()).sum()
+}
+
+fn flush_geometry(observations: usize, seeded: bool) -> (usize, usize, bool) {
+    let length = 4 * observations + if seeded { 32 } else { 0 };
+    (length, length.div_ceil(64).max(1), length > 1024)
+}
+
+/// Physical row counts, before controller-wide compressed padding.
+pub fn transcript_row_counts(record: &BlakeTranscriptRecord) -> (usize, usize) {
     let input = record
         .flushes
         .iter()
         .enumerate()
-        .map(|(index, f)| {
-            let n = 4 * f.observations.len() + if index == 0 { 0 } else { 32 };
-            n.div_ceil(64).max(1) + usize::from(n > 1024)
+        .map(|(i, f)| {
+            let (_, blocks, result) = flush_geometry(f.observations.len(), i > 0);
+            blocks + usize::from(result)
         })
         .sum();
-    (state, input)
+    (state_rows(record), input)
 }
 
 pub(crate) fn populate_state<F: PrimeField32>(
@@ -615,11 +623,9 @@ pub(crate) fn populate_input<F: PrimeField32>(
         q.observed[i] = F::from_bool(source.observed & (1 << i) != 0);
         q.fields[i].populate(F::from_canonical_u32(source.fields[i]));
     }
-    for i in 0..16 {
-        q.first_message_limbs[i] = F::from_canonical_u16(u16::from_le_bytes([
-            source.message[2 * i],
-            source.message[2 * i + 1],
-        ]));
+    for (limbs, word) in q.first_message_limbs.chunks_exact_mut(2).zip(source.first_message) {
+        limbs[0] = F::from_canonical_u16(word as u16);
+        limbs[1] = F::from_canonical_u16((word >> 16) as u16);
     }
 }
 
@@ -662,7 +668,7 @@ pub struct TranscriptInputSource {
     pub end: usize,
     pub observed: u16,
     pub fields: [u32; 16],
-    pub message: [u8; 64],
+    pub first_message: [u32; 8],
 }
 
 /// Native event/candidate ordering and carry owner. This enumerates semantic
@@ -674,7 +680,7 @@ pub fn transcript_sources(
     mut state: impl FnMut(TranscriptStateSource),
     mut input: impl FnMut(TranscriptInputSource),
 ) {
-    let (state_rows, _) = transcript_row_counts(record);
+    let state_rows = state_rows(record);
     let (mut step, mut next_flush, mut lane, mut pending, mut before_tidx) = (0, 0, 8, 0, 0);
     let mut seed = [0u8; 32];
     let mut have_seed = false;
@@ -759,8 +765,7 @@ pub fn transcript_sources(
     let mut blocks = blocks.iter().filter(|b| b.proof_idx == proof_idx);
     for (flush_idx, flush) in record.flushes.iter().enumerate() {
         let seeded = flush_idx > 0;
-        let length = 4 * flush.observations.len() + if seeded { 32 } else { 0 };
-        let n = length.div_ceil(64).max(1);
+        let (length, n, result) = flush_geometry(flush.observations.len(), seeded);
         let old_seed = if seeded { record.flushes[flush_idx - 1].digest } else { [0; 32] };
         let mut processed = 0;
         for block_idx in 0..n {
@@ -786,9 +791,9 @@ pub fn transcript_sources(
                 end,
                 observed: 0,
                 fields: [0; 16],
-                message: core::array::from_fn(|i| block.input.block[i / 4].to_le_bytes()[i % 4]),
+                first_message: core::array::from_fn(|i| block.input.block[i]),
             };
-            if block_idx + 1 == n && length <= 1024 {
+            if block_idx + 1 == n && !result {
                 debug_assert_eq!(q.after_h, flush.digest);
             }
             for i in 0..16 {
@@ -805,7 +810,7 @@ pub fn transcript_sources(
             }
             input(q);
         }
-        if length > 1024 {
+        if result {
             input(TranscriptInputSource {
                 result: true,
                 length,
@@ -822,7 +827,7 @@ pub fn transcript_sources(
                 end: 0,
                 observed: 0,
                 fields: [0; 16],
-                message: [0; 64],
+                first_message: [0; 8],
             });
         }
         debug_assert_eq!(processed, flush.observations.len());

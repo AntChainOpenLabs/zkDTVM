@@ -54,9 +54,10 @@ impl HartProofBundle {
             &mut NativeHasher,
             &base,
             physical::field(F::from_canonical_u32(self.header.lookup_nonce)),
-        )?
-        .map(E::from_base);
-        let request = RegionalRequest::new(&self.header, self.final_cv)?;
+        )?;
+        let request =
+            RegionalRequest::from_commitment(&self.header, self.final_cv, context, gamma.clone())?;
+        let context = context.map(E::from_base);
         let mut counts = [0u16; COUNT];
         let mut previous_profile = None;
         let mut summaries = Vec::<Summary>::with_capacity(self.regions.len());

@@ -1,5 +1,5 @@
 [workspace]
-members = ["minimal", "rv32im-isa", "io-and-windows", "hash", "bigint", "curves", "patched-crates"]
+members = ["minimal", "rv64im-isa", "io-and-windows", "hash", "bigint", "curves", "patched-crates"]
 resolver = "2"
 
 [workspace.dependencies]

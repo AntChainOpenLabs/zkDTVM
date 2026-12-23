@@ -15,17 +15,11 @@ pub struct CoreColumnCols<T> {
     pub demand_bytes: [T; 2],
 }
 impl<T: AbstractField> CoreColumnCols<T> {
-    fn integer(bytes: &[T]) -> T {
-        bytes
-            .iter()
-            .enumerate()
-            .fold(T::zero(), |s, (i, bit)| s + bit.clone() * T::from_canonical_usize(1 << (8 * i)))
-    }
     pub fn column(&self) -> T {
-        Self::integer(&self.column_bytes)
+        crate::chips::whir::common::byte_value(&self.column_bytes)
     }
     pub fn demand(&self) -> T {
-        Self::integer(&self.demand_bytes)
+        crate::chips::whir::common::byte_value(&self.demand_bytes)
     }
 }
 const CW: usize = CoreColumnCols::<u8>::width();
@@ -123,7 +117,7 @@ impl<AB: NativeAirBuilder<F = F>> NativeAir<AB> for CoreColumnAir {
                 q.active.clone(),
             );
             b.assert_zero((c::<AB>(1) - q.active.clone()) * q.demand());
-            let slack = CoreColumnCols::<AB::VarMaybeExt>::integer(&q.slack_bytes);
+            let slack = crate::chips::whir::common::byte_value(&q.slack_bytes);
             b.assert_zero(q.active.clone() * (q.column() + c::<AB>(1) + slack - q.info[3].clone()));
             for v in &q.value {
                 b.assert_zero((c::<AB>(1) - q.info[4].clone()) * v.clone());

@@ -1,4 +1,5 @@
-//! The application couples the generic proof backend to its RV32 witness writers.
+//! Shared backend interface for proof generation and RV64 witness writing.
+
 use prover_core::{
     engine::{
         backend::{CoreBackend as ProofBackend, Cpu},
@@ -7,7 +8,8 @@ use prover_core::{
     },
     protocol::Val,
 };
-use rv32::witness::{self, Rv32CoreBackend, Rv32DeviceWitness};
+use rv64::witness::{self, DeviceWitness, MachineBackend};
+use std::convert::Infallible;
 
 /// Keeps the host allocation charged until the witness writer consumes it.
 pub struct WitnessPayload {
@@ -20,20 +22,19 @@ impl WitnessPayload {
     }
 }
 
-pub(crate) type AluSpan = witness::AluSpan<WitnessPayload>;
+pub(crate) type AluSpan = witness::AluSpan<WitnessPayload, witness::AluRecord>;
 pub(crate) type RamEffects = witness::RamEffects<WitnessPayload>;
 pub(crate) type RamReplay = witness::RamReplay<WitnessPayload>;
-pub(crate) type RamInput<W> =
-    witness::RamInput<WitnessPayload, <W as Rv32DeviceWitness>::RamBatches>;
+pub(crate) type RamInput<W> = witness::RamInput<WitnessPayload, <W as DeviceWitness>::RamBatches>;
 
-pub(crate) struct DeviceInputs<W: Rv32DeviceWitness> {
+pub(crate) struct DeviceInputs<W: DeviceWitness> {
     pub rom: Option<W::CpuRom>,
     pub image: Option<W::RamImage>,
 }
 
 pub struct HostWitness;
 
-impl Rv32DeviceWitness for HostWitness {
+impl DeviceWitness for HostWitness {
     type CpuRom = ();
     type ProgramCounts = ();
     type ImageCounts = ();
@@ -43,15 +44,16 @@ impl Rv32DeviceWitness for HostWitness {
     type RamSource = ();
 }
 
-impl Rv32CoreBackend<Val, BackendTrace<std::convert::Infallible>, WitnessPayload> for Cpu {
+impl MachineBackend<Val, BackendTrace<Infallible>, WitnessPayload> for Cpu {
     type Witness = HostWitness;
 }
 
 pub trait CoreBackend:
-    ProofBackend + Rv32CoreBackend<Val, BackendTrace<Self::Resident>, WitnessPayload>
+    ProofBackend + MachineBackend<Val, BackendTrace<Self::Resident>, WitnessPayload>
 {
 }
-impl<B: ProofBackend + Rv32CoreBackend<Val, BackendTrace<B::Resident>, WitnessPayload>> CoreBackend
-    for B
+
+impl<B> CoreBackend for B where
+    B: ProofBackend + MachineBackend<Val, BackendTrace<B::Resident>, WitnessPayload>
 {
 }

@@ -34,7 +34,7 @@ pub unsafe fn keccak_call(selector: u32, digest: &mut [u32; 8], source: *const u
     unsafe {
         core::arch::asm!(
             "ecall",
-            inlateout("t0") selector => _,
+            inlateout("t0") selector as usize => _,
             inlateout("a0") digest.as_mut_ptr() => _,
             inlateout("a1") source => _,
             options(nostack),

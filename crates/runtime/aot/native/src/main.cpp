@@ -1,10 +1,11 @@
 # include <fstream>
+# include <utility>
 # include <cerrno>
 # include <cctype>
 # include <cstdlib>
 # include <string_view>
 # include <program/normalized.h>
-# include <rv2x86/asm_format.h>
+# include <rv64tox86/asm_format.h>
 # include <getopt.h>
 # include <fmt/core.h>
 # include <lib.h>
@@ -12,7 +13,7 @@
 # include <exception>
 
 int main(int argc, char *argv[]) {
-    using namespace rv2x86;
+    using namespace rv64tox86;
     opterr = 0;
 
     const char short_opt[] = ":hi:o:b:";
@@ -149,7 +150,7 @@ int main(int argc, char *argv[]) {
     }
 
     std::string assembly_str;
-    asm_format(std::back_inserter(assembly_str), program, config);
+    asm_format(std::back_inserter(assembly_str), std::move(program), config);
     assembly_file << assembly_str;
     assembly_file.flush();
     if (!assembly_file) {

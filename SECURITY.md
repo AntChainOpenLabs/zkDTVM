@@ -2,7 +2,7 @@
 
 ## Audit Status
 
-zkDTVM's circuits, runtime, prover, and verifiers have **not** undergone a formal third-party security audit. **Do not use zkDTVM in production** without an independent security audit.
+zkDTVM's circuits, runtime, prover, and verifiers have **not** undergone a formal third-party security audit. **Do not use zkDTVM in production.** This alpha verifies execution without hiding the witness.
 
 For protocol parameters, `soundcalc` soundness bounds, and reproduction commands, see the [Security Analysis](docs/security.md).
 
@@ -12,12 +12,12 @@ zkDTVM is in alpha. Security fixes are applied only to the latest release and th
 
 ## Reporting a Vulnerability
 
-Report vulnerabilities through [GitHub private vulnerability reporting](https://github.com/AntChainOpenLabs/zkDTVM/security/advisories/new). Do not open a public issue or publish exploit details before the report has been addressed.
+Use [GitHub private vulnerability reporting](https://github.com/AntChainOpenLabs/zkDTVM/security/advisories/new) to contact the maintainers. Do not open a public issue or publish exploit details before the report has been addressed.
 
 Please include:
 
 - the affected commit SHA or release tag;
-- the affected component (`runtime`, `rv32-air`, `recursion`, `prover-core`, `whir-pcs`, `verifier`, `cuda`, or `guest`);
+- the affected component (`runtime`, `rv64-air`, `recursion`, `prover-core`, `whir-pcs`, `verifier`, `cuda`, or `guest`);
 - minimal reproduction steps and the observed security impact (soundness, completeness, memory safety, or denial of service).
 
 Do not include private keys, credentials, or sensitive third-party data in reports.
@@ -35,6 +35,6 @@ Do not include private keys, credentials, or sensitive third-party data in repor
 
 ## Execution and Deployment Boundaries
 
-- **Set resource budgets on CPU and GPU provers for untrusted inputs.** When proving external ELFs or inputs, configure `with_max_elf_words`, `with_cycle_limit`, and `with_io_limits` on `CpuConfig` or `GpuConfig`. `CpuConfig` and `GpuConfig` both default to unbounded execution and I/O limits for trusted offline workloads. The standalone `zkdtvm::execute(elf, input)` helper takes no `CpuConfig` and runs without limits; isolate untrusted dry runs externally or run them through a budgeted `Prover::cpu` configuration.
+- **Set resource budgets on CPU and GPU provers for untrusted inputs.** When proving external ELFs or inputs, configure `with_max_elf_words`, `with_cycle_limit`, and `with_io_limits` on `CpuConfig` or `GpuConfig`. `CpuConfig` and `GpuConfig` both default to unbounded execution and I/O limits for trusted offline workloads. The standalone `zkdtvm::execute(elf, input)` helper accepts no prover budget. Machine limits and available host resources still apply. Isolate untrusted dry runs with external resource controls.
 - **Protect native AOT `.so` caches and libraries.** On Linux x86-64, compiled AOT shared libraries execute host machine code via `dlopen`. Build them with a trusted toolchain into a builder-owned writable directory, then publish the ELF, keys, and `.so` artifacts together into a read-only runtime directory whose parent directories are also protected. Keep writable build, AOT, and CUDA caches separate and restricted to trusted identities, and never overwrite a shared library while it is loaded. Re-hashing a file before `dlopen` does not defend against an attacker-writable directory.
 - **Guest randomness is deterministic.** Guest `getrandom` / `sys_rand` expands a fixed public seed (`0x123456789abcdef0`) for reproducible execution only. Never use it for private keys, signing nonces, or zero-knowledge blinding.

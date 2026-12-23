@@ -2,7 +2,7 @@
 
 Zero-import WebAssembly entry point for the zkDTVM Seal verifier, built on [`zkdtvm-verifier`](../seal/README.md).
 
-Build the module with `cargo build --profile wasm-release --target wasm32-unknown-unknown -p zkdtvm-verifier-wasm`.
+Build the module with `cargo build --profile wasm-release --locked --target wasm32-unknown-unknown -p zkdtvm-verifier-wasm`.
 The module uses `core` and `alloc` and keeps one verification session per instance.
 Instantiate the resulting WASM module and call `seal_input(proofLength, publicLength)`.
 After the reservation, write the trusted 32-byte Seal key, bare Seal or receipt, and optional

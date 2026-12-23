@@ -104,7 +104,7 @@ where
     }
 
     fn preprocessed_trace(&self) -> Option<RowMajorMatrix<F>> {
-        panic!("Chip should not use the `BaseAir` method, but the `AirSchema` method.")
+        panic!("Chip does not generate preprocessing through BaseAir::preprocessed_trace")
     }
 }
 
@@ -202,21 +202,18 @@ where
     }
     pub fn reserve_native(
         &self,
-        names: &[String],
-        heights: &[usize],
+        shapes: &[(String, usize)],
         key: &ProvingKey<S>,
         external_preprocessing: &[p3_matrix::Dimensions],
-        late: impl Fn(&str) -> bool,
         bounded_host: bool,
-    ) -> Result<Option<crate::engine::working_set::NativeAllocation>, String> {
+    ) -> Result<Option<(crate::engine::working_set::NativeAllocation, usize)>, String> {
         let Some(budget) = &self.working_set else { return Ok(None) };
         let mut source_inventory = crate::engine::working_set::PhaseInventory::default();
         let mut wide = Vec::new();
-        let mut interface = Vec::new();
         let mut auxiliary = Vec::new();
-        let mut sources = names.iter().zip(heights).collect::<Vec<_>>();
+        let mut sources = shapes.iter().collect::<Vec<_>>();
         sources.sort_unstable_by_key(|&(name, height)| (std::cmp::Reverse(*height), name));
-        for (name, &height) in sources {
+        for (name, height) in sources {
             let chip =
                 self.chips.iter().find(|c| c.name() == *name).ok_or("native workspace source")?;
             let program = chip.terminal_program();
@@ -225,11 +222,7 @@ where
             work.add::<Val, Challenge>(&mut source_inventory, rows);
             auxiliary.extend(work.auxiliary_dimensions(rows));
             let dimensions = p3_matrix::Dimensions { width: program.main_width, height: rows };
-            if late(name) {
-                interface.push(dimensions);
-            } else {
-                wide.push(dimensions);
-            }
+            wide.push(dimensions);
         }
         let mut prep = key
             .traces
@@ -250,7 +243,7 @@ where
         let memory = crate::engine::working_set::native_memory(
             self.config.pcs(),
             &wide,
-            &interface,
+            &[],
             &prep,
             &auxiliary,
             external_preprocessing,
@@ -258,51 +251,47 @@ where
             Some(source_inventory),
         )?;
         tracing::debug!("ZKDTVM_HART_ADMISSION {memory:?}");
-        let (reserve_peak, retained) = if bounded_host {
-            // On GPU backends, RS encoding and row sumchecks stream in VRAM.
-            // Host credit only needs to cover packed Main raw storage, worst-case
-            // parked authentication digests, staging headroom, and output proof bytes.
+        let (reserve_peak, retained, raw_bytes) = if bounded_host {
             use pcs::whir::{mlpcs::MlCommitOptions, MlPCS, PairedBatchKind};
-            let main_dims = wide.iter().chain(&interface).copied().collect::<Vec<_>>();
-            let raw_padded = main_dims
-                .iter()
-                .map(|d| d.width * (d.height + 2) * std::mem::size_of::<Val>())
-                .sum::<usize>();
-            let heap_bound = if main_dims.is_empty() {
+
+            // The host retains proof output after Main rows and digest heap are released.
+            let padded_bytes = |dims: &p3_matrix::Dimensions| {
+                dims.width * (dims.height + 2) * std::mem::size_of::<Val>()
+            };
+            let padded_main_bytes = wide.iter().map(padded_bytes).sum::<usize>();
+            let digest_heap_bytes = if wide.is_empty() {
                 0
             } else {
                 let work = self
                     .config
                     .pcs()
-                    .cpu_batch_work(&main_dims, MlCommitOptions::paired(PairedBatchKind::Main))?;
+                    .cpu_batch_work(&wide, MlCommitOptions::paired(PairedBatchKind::Main))?;
                 64 * work.writer_leaves.iter().map(|&(_, leaves)| leaves).max().unwrap_or(0)
             };
-            let host_peak = raw_padded + heap_bound + (64 << 20) + memory.output;
-            let host_retained = (interface
-                .iter()
-                .map(|d| d.width * (d.height + 2) * std::mem::size_of::<Val>())
-                .sum::<usize>()
-                + memory.output)
-                .min(host_peak);
-            (host_peak, host_retained)
+            let host_peak = padded_main_bytes + digest_heap_bytes + (64 << 20) + memory.output;
+            (host_peak, memory.output, padded_main_bytes)
         } else {
-            let retained = interface.iter().map(|d| d.width * d.height * 4).sum::<usize>()
-                + memory.f_live
-                + memory.output;
-            (memory.peak.max(memory.raw), retained)
+            (memory.peak.max(memory.raw), memory.f_live + memory.output, memory.raw)
         };
         let lease = std::sync::Arc::new(budget.reserve_finisher(reserve_peak, retained)?);
-        Ok(Some(crate::engine::working_set::NativeAllocation {
-            lease,
-            early_bytes: memory.early,
-            row_bytes: memory.raw
-                + memory.a_live
-                + memory.f_live
-                + memory.row_fold.max(memory.opening)
-                + (16 << 20),
-            opening_bytes: memory.raw + memory.a_live + memory.f_live + memory.opening + (16 << 20),
-            base_bytes: memory.raw + memory.a_live + memory.f_live + (16 << 20),
-        }))
+        Ok(Some((
+            crate::engine::working_set::NativeAllocation {
+                lease,
+                early_bytes: memory.early,
+                row_bytes: memory.raw
+                    + memory.a_live
+                    + memory.f_live
+                    + memory.row_fold.max(memory.opening)
+                    + (16 << 20),
+                opening_bytes: memory.raw
+                    + memory.a_live
+                    + memory.f_live
+                    + memory.opening
+                    + (16 << 20),
+                base_bytes: memory.raw + memory.a_live + memory.f_live + (16 << 20),
+            },
+            raw_bytes,
+        )))
     }
 
     pub fn host_storage_bytes(&self) -> usize {
@@ -529,13 +518,17 @@ where
                 crate::engine::backend::OriginalMatrix::new(trace)
             })
             .collect::<Vec<_>>();
+        // Both retention modes bind the same fixed marker without an opening batch.
+        let empty_commit = || {
+            use p3_field::AbstractField;
+            let marker = CompressedMatrix::from_full_matrix_no_padding(
+                p3_matrix::dense::RowMajorMatrix::new(vec![Val::zero()], 1),
+            );
+            self.config.pcs().commit(vec![&marker])
+        };
         if !retain {
             let root = if traces.is_empty() {
-                use p3_field::AbstractField;
-                let marker = CompressedMatrix::from_full_matrix_no_padding(
-                    p3_matrix::dense::RowMajorMatrix::new(vec![Val::zero()], 1),
-                );
-                self.config.pcs().commit(vec![&marker]).0
+                empty_commit().0
             } else {
                 self.config.commit_preprocessing_root(
                     traces.iter().map(|trace| trace.as_ref()).collect(),
@@ -545,17 +538,10 @@ where
             return Ok((None, metadata.verifying_key(root)));
         }
         let (commit, data) = tracing::info_span!("commit to preprocessed traces").in_scope(|| {
-            let pcs = self.config.pcs();
             if traces.is_empty() {
-                use p3_field::AbstractField;
-                // The key binds an empty source inventory. Its commitment
-                // field carries a fixed marker and has no opening batch.
-                let marker = CompressedMatrix::from_full_matrix_no_padding(
-                    p3_matrix::dense::RowMajorMatrix::new(vec![Val::zero()], 1),
-                );
-                pcs.commit(vec![&marker])
+                empty_commit()
             } else {
-                pcs.commit_with_options(
+                self.config.pcs().commit_with_options(
                     traces.iter().map(|trace| trace.as_ref()).collect(),
                     options,
                 )

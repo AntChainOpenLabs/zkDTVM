@@ -26,10 +26,6 @@ pub struct ProtocolDriver<S: ProofProtocol> {
 }
 
 impl<S: ProofProtocol> ProtocolDriver<S> {
-    pub fn from_challenger(challenger: Challenger<S>) -> Self {
-        Self { challenger }
-    }
-
     pub fn new(config: &S) -> Self {
         Self { challenger: config.challenger() }
     }
@@ -37,14 +33,10 @@ impl<S: ProofProtocol> ProtocolDriver<S> {
     /// Construct the reusable canonical post-proving-key seed. Product
     /// workers fork this before acquiring a CUDA permit; each fork still owns
     /// its shard-local mutable challenger.
-    pub fn seeded(config: &S, key: &ProvingKey<S>) -> Self {
+    pub(crate) fn seeded(config: &S, key: &ProvingKey<S>) -> Self {
         let mut driver = Self::new(config);
-        driver.observe_proving_key(key);
+        key.observe_into(&mut driver.challenger);
         driver
-    }
-
-    pub fn observe_proving_key(&mut self, key: &ProvingKey<S>) {
-        key.observe_into(&mut self.challenger);
     }
 
     pub fn observe_values(&mut self, values: &[Val]) {

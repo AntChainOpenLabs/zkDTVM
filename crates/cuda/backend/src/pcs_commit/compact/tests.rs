@@ -171,6 +171,7 @@ fn compact_tiles_and_regenerated_rows_match_native_with_host_backing() {
     let _device = cuda_kernels::cudart::resource::CudaDeviceScope::new(0).unwrap();
     let stream = Arc::new(CudaStream::new().unwrap());
     let allocator = CudaMemPool::create_perf().unwrap();
+    let mut failures_checked = 0;
     let config = HartSuite::default();
     let mmcs = ByteValMmcs::new(Default::default(), Default::default());
     for compact_geometry in
@@ -355,8 +356,8 @@ fn compact_tiles_and_regenerated_rows_match_native_with_host_backing() {
                 data.retained
                     .lock()
                     .unwrap()
-                    .tiles
                     .iter()
+                    .flat_map(|p| &p.tiles)
                     .map(|t| t.values.byte_len())
                     .sum::<usize>(),
                 grant
@@ -541,9 +542,58 @@ fn compact_tiles_and_regenerated_rows_match_native_with_host_backing() {
             let queries = [3, 0, 3, (1u32 << tree.max_log_n) - 1];
             let unique = vec![0, 3, ((1u32 << tree.max_log_n) - 1) as usize];
             let rows = data.query_rows(&unique, &stream, &allocator).unwrap();
-            assert!(data.retained.lock().unwrap().tiles.is_empty());
+            assert!(data
+                .retained
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|p| p.tiles.is_empty() && p.prefix == 0));
+            if kind == PairedBatchKind::Preprocessed && lanes == 8 {
+                assert!(data.layout.physical_dimensions()[0].width > 2);
+                for (failure, message) in [
+                    (QueryFailure::SecondGather, "injected second gather failure"),
+                    (QueryFailure::Tail, "injected tail regeneration failure"),
+                ] {
+                    let mut pools = data.retained.lock().unwrap();
+                    for (pool, cached) in pools[..2].iter_mut().enumerate() {
+                        data.encoded_columns(
+                            pool,
+                            0..2,
+                            None,
+                            None,
+                            None,
+                            &stream,
+                            &allocator,
+                            |first, count, tile| {
+                                cached.prefix += count;
+                                cached.tiles.push(RetainedTile {
+                                    first,
+                                    count,
+                                    stride: tile.column_stride,
+                                    values: tile.values,
+                                });
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(cached.tiles.len(), 2);
+                    }
+                    pools[0].failure = Some(failure);
+                    drop(pools);
+                    assert_eq!(data.query_rows(&unique, &stream, &allocator).unwrap_err(), message);
+                    let pools = data.retained.lock().unwrap();
+                    assert_eq!(pools[0].prefix, 0);
+                    assert!(pools[0].tiles.is_empty());
+                    assert_eq!(pools[1].prefix, 2);
+                    assert_eq!(pools[1].tiles.len(), 2);
+                    drop(pools);
+                    failures_checked += 1;
+                    // Rebuild pool zero and consume the unaffected second pool.
+                    assert_eq!(data.query_rows(&unique, &stream, &allocator).unwrap(), rows);
+                }
+            }
             let paths = cuda_kernels::ops::iopp::get_merkle_paths(
-                &[&tree],
+                &tree,
                 tree.max_log_n as u32,
                 &queries,
                 &stream,
@@ -561,7 +611,7 @@ fn compact_tiles_and_regenerated_rows_match_native_with_host_backing() {
                 .collect::<Vec<_>>();
             for (q, &index) in queries.iter().enumerate() {
                 let slot = unique.binary_search(&(index as usize)).unwrap();
-                let path = paths[q][0]
+                let path = paths[q]
                     .iter()
                     .map(|w| {
                         let mut bytes = [0; 32];
@@ -594,8 +644,8 @@ fn compact_tiles_and_regenerated_rows_match_native_with_host_backing() {
                         data.retained
                             .lock()
                             .unwrap()
-                            .tiles
                             .iter()
+                            .flat_map(|p| &p.tiles)
                             .map(|t| t.values.byte_len())
                             .sum::<usize>(),
                         quota
@@ -604,11 +654,17 @@ fn compact_tiles_and_regenerated_rows_match_native_with_host_backing() {
                         tree.merkle_root.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
                     assert_eq!(bytes.as_slice(), root.as_ref());
                     assert_eq!(data.query_rows(&unique, &stream, &allocator).unwrap(), rows);
-                    assert!(data.retained.lock().unwrap().tiles.is_empty());
+                    assert!(data
+                        .retained
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|p| p.tiles.is_empty() && p.prefix == 0));
                 }
             }
         }
     }
+    assert_eq!(failures_checked, 2);
 }
 #[test]
 fn selected_query_regeneration_matches_full_with_extension_sources() {

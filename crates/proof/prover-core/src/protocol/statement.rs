@@ -65,7 +65,7 @@ pub const fn class_tag(class: ConfigClass) -> u32 {
     }
 }
 pub fn hash_bytes(purpose: BlakePurpose, bytes: &[u8]) -> [u8; 32] {
-    crate::protocol::CoreHash::hash_purpose(purpose, bytes)
+    purpose.hash(bytes)
 }
 pub fn encode_fields(fields: &[Val]) -> Vec<u8> {
     fields.iter().flat_map(|f| f.as_canonical_u32().to_le_bytes()).collect()

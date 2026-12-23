@@ -18,7 +18,7 @@ pub unsafe extern "C" fn syscall_secp256k1_add(p: *mut [u32; 16], q: *const [u32
     unsafe {
         asm!(
             "ecall",
-            in("t0") crate::syscalls::SECP256K1_ADD,
+            in("t0") crate::syscalls::SECP256K1_ADD as usize,
             in("a0") p,
             in("a1") q
         );
@@ -44,9 +44,9 @@ pub unsafe extern "C" fn syscall_secp256k1_double(p: *mut [u32; 16]) {
     unsafe {
         asm!(
             "ecall",
-            in("t0") crate::syscalls::SECP256K1_DOUBLE,
+            in("t0") crate::syscalls::SECP256K1_DOUBLE as usize,
             in("a0") p,
-            in("a1") 0
+            in("a1") 0usize
         );
     }
 

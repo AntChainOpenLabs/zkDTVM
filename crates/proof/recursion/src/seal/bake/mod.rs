@@ -5,7 +5,15 @@ use prover_core::protocol::protocol_id;
 use std::{fs, path::Path};
 use zkdtvm_verifier::air::BakedCatalog;
 
-pub fn encode_catalog() -> (usize, Vec<u8>, Vec<u8>) {
+struct Encoded {
+    chip_count: usize,
+    raw_len: usize,
+    protocol_id: [u8; 32],
+    table_digest: [u8; 32],
+    compressed: Vec<u8>,
+}
+
+fn encode_catalog() -> Encoded {
     let mut chips = Vec::new();
     for air in VerificationAir::seal_bake_universe() {
         let chip = export(&VerificationAir::chip(air));
@@ -19,32 +27,36 @@ pub fn encode_catalog() -> (usize, Vec<u8>, Vec<u8>) {
         decoded.program_id(chip).expect("generated AIR round trip");
     }
     let compressed = miniz_oxide::deflate::compress_to_vec(&raw, 9);
-    (chips.len(), raw, compressed)
+    Encoded {
+        chip_count: chips.len(),
+        raw_len: raw.len(),
+        protocol_id: decoded.protocol_id,
+        table_digest: decoded.table_digest,
+        compressed,
+    }
 }
 
 pub fn bake_catalog(path: &Path) -> (usize, usize, usize) {
-    let (chip_count, raw, compressed) = encode_catalog();
+    let Encoded { chip_count, raw_len, compressed, .. } = encode_catalog();
     let temporary = path.with_extension(format!("deflate.{}.tmp", std::process::id()));
     fs::write(&temporary, &compressed).expect("write Seal AIR catalog");
     fs::rename(&temporary, path).expect("publish Seal AIR catalog");
-    (chip_count, raw.len(), compressed.len())
+    (chip_count, raw_len, compressed.len())
 }
 
 pub fn verify_catalog(path: &Path) -> Result<(), String> {
-    let (_, expected_raw, expected_compressed) = encode_catalog();
+    let expected = encode_catalog();
     let committed = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    if committed != expected_compressed {
+    if committed != expected.compressed {
         return Err(format!(
             "{} is out of date ({} committed bytes vs {} expected bytes); run `cargo xtask bake-catalog`",
             path.display(),
             committed.len(),
-            expected_compressed.len(),
+            expected.compressed.len(),
         ));
     }
     let decoded = BakedCatalog::decode_compressed(&committed)
         .map_err(|error| format!("decode {}: {error}", path.display()))?;
-    let expected = BakedCatalog::decode(&expected_raw)
-        .map_err(|error| format!("decode generated catalog: {error}"))?;
     if decoded.protocol_id != expected.protocol_id || decoded.table_digest != expected.table_digest
     {
         return Err(format!("{} catalog digest mismatch", path.display()));

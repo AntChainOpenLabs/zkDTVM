@@ -9,14 +9,13 @@ members = [
     "crates/proof/blake3-air",
 
     "crates/runtime/aot",
-    "crates/runtime/rv32-vm",
-    "crates/runtime/rv32",
+    "crates/runtime/rv64-vm",
+    "crates/runtime/rv64",
 
-    "crates/proof/rv32-air",
+    "crates/proof/rv64-air",
     "crates/proof/prover",
     "crates/proof/prover-core",
     "crates/proof/recursion",
-    "crates/pq-signature",
     "crates/verifier/seal",
 
     "crates/cuda/backend",
@@ -47,13 +46,12 @@ default-members = [
     "crates/foundation/protocol",
     "crates/proof/blake3-air",
     "crates/runtime/aot",
-    "crates/runtime/rv32-vm",
-    "crates/runtime/rv32",
-    "crates/proof/rv32-air",
+    "crates/runtime/rv64-vm",
+    "crates/runtime/rv64",
+    "crates/proof/rv64-air",
     "crates/proof/prover",
     "crates/proof/prover-core",
     "crates/proof/recursion",
-    "crates/pq-signature",
     "crates/verifier/seal",
     "crates/cuda/backend",
     "crates/cuda/kernels",
@@ -111,9 +109,9 @@ blake3-air = { path = "crates/proof/blake3-air", version = "1.0.0-alpha" }
 zkdtvm-build = { path = "crates/tooling/build", version = "1.0.0-alpha", default-features = false }
 curves = { path = "crates/foundation/curves", version = "1.0.0-alpha" }
 derive = { path = "crates/foundation/derive", version = "1.0.0-alpha" }
-rv32-vm = { path = "crates/runtime/rv32-vm", version = "1.0.0-alpha", default-features = false }
-rv32 = { path = "crates/runtime/rv32", version = "1.0.0-alpha", default-features = false }
-rv32-air = { path = "crates/proof/rv32-air", version = "1.0.0-alpha", default-features = false }
+rv64-vm = { path = "crates/runtime/rv64-vm", version = "1.0.0-alpha", default-features = false }
+rv64 = { path = "crates/runtime/rv64", version = "1.0.0-alpha", default-features = false }
+rv64-air = { path = "crates/proof/rv64-air", version = "1.0.0-alpha", default-features = false }
 protocol = { path = "crates/foundation/protocol", version = "1.0.0-alpha", default-features = false }
 prover-core = { path = "crates/proof/prover-core", version = "1.0.0-alpha", default-features = false }
 recursion = { path = "crates/proof/recursion", version = "1.0.0-alpha", default-features = false }

@@ -8,12 +8,11 @@ use std::{
 use cuda_backend::device::Device;
 use prover::application::ApplicationProver;
 use prover_core::engine::working_set::WorkingSet;
-use rv32::{execution::RunPolicy, Image};
-use rv32_vm::ExecutionConfig;
+use rv64::Image;
 
 use crate::{
-    config::ExecutionLimits, host::seal_receipt, CpuConfig, CudaPhaseError, GpuConfig, OutputHash,
-    ProveError, ProverError, Receipt, SealKey,
+    config::ExecutionLimits, host::seal_receipt, CudaPhaseError, GpuConfig, OutputHash, ProveError,
+    ProverError, Receipt, SealKey,
 };
 
 pub(crate) struct Worker {
@@ -53,14 +52,7 @@ impl Worker {
                 ))
             }
         };
-        let budget = config
-            .host_memory_gb
-            .unwrap_or_else(|| CpuConfig::default().memory_gb())
-            .checked_mul(1 << 30)
-            .filter(|&n| n != 0)
-            .ok_or_else(|| {
-                ProveError::InvalidConfig("CUDA host memory budget is unavailable".into())
-            })?;
+        let budget = config.host_memory_bytes()?;
         let limits = config.limits;
         let (commands, receiver) = mpsc::channel();
         let (init, initialized) = mpsc::sync_channel(1);
@@ -159,11 +151,12 @@ fn run(
         match command {
             Command::Prepare { elf, elf_sha256, output_hash, reply } => {
                 let result = (|| {
-                    let image = Image::from_elf_bytes_with_max_words(&elf, limits.max_elf_words)
+                    let (image, cells) = Image::from_rv64_elf_bytes(&elf, limits.max_elf_words)
                         .map_err(|err| err.to_string())?;
+                    drop(elf);
                     let app = ApplicationProver::prepare_on_with_output_hash(
                         device.clone(),
-                        Arc::new(image),
+                        (Arc::new(image), cells.into()),
                         elf_sha256,
                         &host,
                         output_hash,
@@ -190,11 +183,7 @@ fn run(
                     device
                         .begin_request()
                         .map_err(|source| CudaPhaseError::new("begin request", source))?;
-                    let context = ExecutionConfig {
-                        max_write_bytes: limits.max_write_bytes,
-                        remaining_write_bytes: limits.total_write_bytes,
-                    };
-                    let policy = RunPolicy { max_cycles: limits.max_cycles };
+                    let (context, policy) = limits.request();
                     let output = app.prove_seal_from(stdin, context, policy, started).map_err(
                         |message| match device.take_runtime_error() {
                             Some(source) => {

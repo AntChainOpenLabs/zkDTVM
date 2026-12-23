@@ -341,12 +341,18 @@ impl<F: Field, R> Rows<'_, F, R> {
     }
     pub fn extent(self) -> Range<usize> {
         match self {
-            Self::Compressed(m) if m.padding_position == PaddingPosition::Front => {
-                m.total_height - m.stored_height()..m.total_height
-            }
-            Self::Compressed(m) => 0..m.stored_height(),
+            Self::Compressed(m) => row_extent(m.matrix),
             Self::Packed(m) => 0..m.stored,
             Self::Resident(m) => 0..m.stored,
         }
+    }
+}
+
+pub(crate) fn row_extent<F: Field>(matrix: &CompressedMatrix<F>) -> Range<usize> {
+    let n = matrix.stored_height();
+    if matrix.padding_position == PaddingPosition::Front {
+        matrix.total_height - n..matrix.total_height
+    } else {
+        0..n
     }
 }

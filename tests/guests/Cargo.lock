@@ -554,7 +554,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e75f6a532d0fd9f7f13144f392b6ad56a32696bfcd9c78f797f16bbb6f072d6"
 
 [[package]]
-name = "rv32im-isa"
+name = "rv64im-isa"
 version = "0.1.0"
 dependencies = [
  "zkdtvm-guest",
@@ -617,7 +617,7 @@ dependencies = [
 [[package]]
 name = "sha3"
 version = "0.10.8"
-source = "git+https://github.com/AntChainOpenLabs/zkDTVM-patches?tag=patch-sha3-0.10.8-zkdtvm-1.0.0-alpha#2ff4f79bd756f28b0972ad054c8f8ff680c6215a"
+source = "git+https://github.com/AntChainOpenLabs/zkDTVM-patches?tag=patch-sha3-0.10.8-zkdtvm-1.1.0-alpha#32a5b6baa297d05511471f3335f63ef7d7401e68"
 dependencies = [
  "digest",
  "keccak",

@@ -17,11 +17,11 @@ impl std::io::Write for PublicWriter {
     }
 }
 
-/// Read one complete input chunk into an owned buffer, including a valid empty chunk.
-/// Panics at EOF; ownership is adopted exactly once with the entrypoint's len/capacity.
+/// Read one input frame into an owned buffer. An empty frame returns an empty
+/// vector. Reading past the last frame panics.
 ///
-/// A nonempty frame transfers a global allocation with layout `(capacity, 1)`.
-/// The bump allocator rounds capacity up to four bytes; the embedded allocator uses `len`.
+/// The bump allocator rounds the capacity up to a multiple of eight bytes.
+/// With `embedded`, the capacity equals the frame length.
 ///
 /// ### Examples
 /// ```ignore
@@ -38,7 +38,7 @@ pub fn read_vec() -> Vec<u8> {
             std::panic::Location::caller()
         )
     }
-
+    // SAFETY: read_vec_raw transfers the buffer and its exact Vec layout, including empty frames.
     unsafe { Vec::from_raw_parts(ptr, len, capacity) }
 }
 

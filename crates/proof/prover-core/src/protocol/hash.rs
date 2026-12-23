@@ -54,41 +54,11 @@ pub fn digest_limbs<F: AbstractField>(digest: &[u8; 32]) -> [F; DIGEST_LIMBS] {
     })
 }
 
-#[derive(Clone, Copy)]
-pub enum MerkleDomain {
-    Leaf,
-    Node,
-}
-impl MerkleDomain {
-    pub const fn purpose(self) -> BlakePurpose {
-        match self {
-            Self::Leaf => BlakePurpose::Leaf,
-            Self::Node => BlakePurpose::Node,
-        }
-    }
-}
-
-/// The digest and transcript domains used by the shipped proof formats.
-#[derive(Clone, Debug)]
-pub struct Blake3_256;
-
-impl Blake3_256 {
-    fn start(domain: MerkleDomain) -> blake3::Hasher {
-        domain.purpose().hasher()
-    }
-
-    pub fn hash_purpose(purpose: BlakePurpose, bytes: &[u8]) -> [u8; 32] {
-        let mut state = purpose.hasher();
-        state.update(bytes);
-        *state.finalize().as_bytes()
-    }
-}
-
 #[derive(Clone, Default)]
 pub struct FieldLeafHasher;
 impl CryptographicHasher<Val, [u8; 32]> for FieldLeafHasher {
     fn hash_iter<I: IntoIterator<Item = Val>>(&self, input: I) -> [u8; 32] {
-        let mut state = Blake3_256::start(MerkleDomain::Leaf);
+        let mut state = BlakePurpose::Leaf.hasher();
         let mut buffer = [0u8; 256];
         let mut used = 0;
         for value in input {
@@ -129,7 +99,7 @@ impl CryptographicHasher<NativeFieldPack, [PackedByte; 32]> for FieldLeafHasher 
 pub struct NodeCompressor;
 impl PseudoCompressionFunction<[u8; 32], 2> for NodeCompressor {
     fn compress(&self, input: [[u8; 32]; 2]) -> [u8; 32] {
-        let mut state = Blake3_256::start(MerkleDomain::Node);
+        let mut state = BlakePurpose::Node.hasher();
         state.update(&input[0]);
         state.update(&input[1]);
         *state.finalize().as_bytes()

@@ -2,6 +2,12 @@
 
 use alloc::{borrow::Cow, boxed::Box, format, string::String, vec::Vec};
 
+/// Static catalog row limit shared by ELF admission, commitment and recursive opening.
+/// The Image catalog counts occupied 8-byte cells plus gaps, up to `2^29` rows.
+pub const MAX_STATIC_CATALOG_ROWS: usize = 1 << 29;
+/// Base-two logarithm of the maximum row count for the program dictionary.
+pub const PROGRAM_DICTIONARY_LOG_CAPACITY: usize = 23;
+
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RetiredVariant {}
@@ -250,6 +256,10 @@ pub enum HartChip {
     K1RecoverGroup,
     K1RecoverRound,
     RlpBranchScan,
+    WideHigh,
+    ByteMem,
+    Blake2fHead,
+    Blake2fRound,
 }
 
 impl HartChip {
@@ -270,6 +280,8 @@ impl HartChip {
             Self::K1Recover => "K1Recover",
             Self::K1RecoverGroup => "K1RecoverGroup",
             Self::K1RecoverRound => "K1RecoverRound",
+            Self::Blake2fHead => "Blake2fHead",
+            Self::Blake2fRound => "Blake2fRound",
             Self::RlpBranchScan => "RlpBranchScan",
             Self::R1Add => "R1AddArithmetic",
             Self::R1Double => "R1DoubleArithmetic",
@@ -311,6 +323,8 @@ impl HartChip {
             Self::InputBlake3Compression => "InputBlake3Compression",
             Self::RequestByte => "RequestByte",
             Self::Bitwise => "Bitwise",
+            Self::WideHigh => "WideHigh",
+            Self::ByteMem => "ByteMem",
             Self::Shift => "Shift",
             Self::Mul => "Mul",
             Self::DivRem => "DivRem",

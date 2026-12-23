@@ -31,6 +31,7 @@ pub(crate) struct Key {
     #[arg(long)]
     #[cfg_attr(not(feature = "build"), arg(required = true))]
     elf: Option<PathBuf>,
+    /// Build with default features. For custom features, build first and use --elf.
     #[cfg(feature = "build")]
     #[arg(long)]
     program: Option<String>,
@@ -70,12 +71,17 @@ impl Frames {
 
 #[derive(Args)]
 pub(crate) struct Execute {
+    /// Forward merged guest diagnostics, including available panic text, to stderr.
+    #[arg(long)]
+    guest_debug: bool,
     #[arg(long)]
     elf: PathBuf,
     #[command(flatten)]
     frames: Frames,
+    /// Check the guest's public_digest against this hash of all public bytes.
     #[arg(long, value_enum, default_value = "sha256")]
     output_hash: Hash,
+    /// Save the public bytes only after successful execution and a matching digest.
     #[arg(long)]
     public_out: Option<PathBuf>,
 }
@@ -98,8 +104,10 @@ pub(crate) struct Prove {
     receipt: Option<PathBuf>,
     #[arg(long)]
     public_out: Option<PathBuf>,
+    /// Cap guest instructions, including HALT. Proof capacity limits still apply.
     #[arg(long)]
     max_cycles: Option<u64>,
+    /// Cap expanded ELF words, rounding each LOAD memory size up to four-byte words.
     #[arg(long)]
     max_elf_words: Option<u64>,
 }
@@ -138,11 +146,23 @@ pub(crate) fn execute(args: Execute, matches: &ArgMatches) -> Result {
             [args.elf.as_path()].into_iter().chain(args.frames.frames.iter().map(PathBuf::as_path)),
         )?;
     }
-    let report = zkdtvm::execute(&fs::read(args.elf)?, args.frames.read(matches)?)?;
+    let elf = fs::read(args.elf)?;
+    let input = args.frames.read(matches)?;
+    let report = if args.guest_debug {
+        zkdtvm::execute_with_debug(&elf, input, std::io::stderr().lock())?
+    } else {
+        zkdtvm::execute(&elf, input)?
+    };
+    let hash = OutputHash::from(args.output_hash);
+    if report.committed_digest != hash.digest(&report.public_output) {
+        return Err(format!(
+            "guest commitment differs from {hash:?} of public output; check guest features and --output-hash"
+        )
+        .into());
+    }
     write_optional(args.public_out.as_deref(), &report.public_output)?;
-    let digest = OutputHash::from(args.output_hash).digest(&report.public_output);
     print!("cycles={} exit_code={} public_digest=", report.cycles, report.exit_code);
-    for byte in digest {
+    for byte in report.committed_digest {
         print!("{byte:02x}");
     }
     println!();
@@ -184,12 +204,13 @@ pub(crate) fn prove(args: Prove, matches: &ArgMatches) -> Result {
         Prover::cpu(config)?
     };
     let app = prover.prepare(&elf, args.output_hash.into())?;
+    drop(elf);
     let receipt = app.prove(frames)?;
     zkdtvm_verifier::Verifier::new()?.verify_receipt(&app.seal_key(), &receipt)?;
     output::write(&args.output, receipt.seal_bytes())?;
     write_optional(args.public_out.as_deref(), receipt.public_bytes())?;
     if let Some(path) = args.receipt.as_deref() {
-        output::write(path, &receipt.to_bytes())?;
+        output::write_with(path, |file| receipt.write_to(file))?;
     }
     println!(
         "key={} mode={} exit_code={}",

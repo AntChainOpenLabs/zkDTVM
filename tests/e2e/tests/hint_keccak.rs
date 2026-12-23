@@ -1,10 +1,9 @@
 //! Actual private hint and pure Keccak computation through the native Hart owner.
 
 use prover::pipeline::CpuApplication;
-use rv32_vm::{ExecutionConfig, Image};
-use std::sync::Arc;
+use rv64_vm::ExecutionConfig;
 use zkdtvm::OutputHash;
-use zkdtvm_e2e::Guest;
+use zkdtvm_e2e::{guest_image, Guest};
 
 #[path = "../../../crates/proof/prover/tests/support/keccak_oracle.rs"]
 mod keccak_oracle;
@@ -12,7 +11,7 @@ mod keccak_oracle;
 #[test]
 fn hint_keccak_cpu_proof_uses_tracked_witness() {
     let elf = Guest::Hash.elf().unwrap();
-    let image = Arc::new(Image::from_elf_bytes(elf).unwrap());
+    let image = guest_image(elf).unwrap();
     let app = CpuApplication::prepare(image, OutputHash::Sha256.digest(elf), 96).unwrap();
     let key = app.verifying_key();
     let input: [u8; 200] = core::array::from_fn(|i| u8::from(i % 8 == 0));
@@ -24,5 +23,5 @@ fn hint_keccak_cpu_proof_uses_tracked_witness() {
     let expected = state.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
     assert_eq!(output.public_values, expected);
     let proof = output.proof;
-    proof.verify(&key, &output.public_values).unwrap();
+    proof.verify(&key, &expected).unwrap();
 }

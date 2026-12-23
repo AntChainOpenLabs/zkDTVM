@@ -26,7 +26,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=ZKDTVM_BUILD_CUDA_TESTS");
     println!("cargo:rustc-check-cfg=cfg(zkdtvm_cuda_tests)");
-    print_cuda_rerun_rules(&cuda_dir);
+    println!("cargo:rerun-if-changed={}", cuda_dir.display());
 
     let build_cuda_tests = env::var("ZKDTVM_BUILD_CUDA_TESTS").ok().as_deref() == Some("ON");
     let mut cmake_cfg = cmake::Config::new(cuda_dir);
@@ -39,6 +39,7 @@ fn main() {
     }
     let generated = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is not set"));
     generate_blake_layout(&generated);
+    generate_witness_layout(&generated);
     cmake_cfg.define("NATIVE_BLAKE_LAYOUT_DIR", generated);
     let dst = cmake_cfg.build();
 
@@ -234,7 +235,7 @@ fn generate_blake_layout(out: &Path) {
         format!("{:?}", &IV[..4]).replace('[', "{").replace(']', "}")
     )
     .unwrap();
-    fs::write(out.join("native_blake_layout.cuh"), header).expect("native BLAKE3 layout");
+    write_layout(out, "native_blake_layout.cuh", &header);
 }
 
 #[cfg(feature = "cuda")]
@@ -257,22 +258,53 @@ fn generate_cuda_runtime_bindings(header: &Path, cuda_include_dir: &Path, output
 }
 
 #[cfg(feature = "cuda")]
-fn print_cuda_rerun_rules(dir: &Path) {
-    println!("cargo:rerun-if-changed={}", dir.display());
-
-    for entry in fs::read_dir(dir).expect("failed to read cuda source directory") {
-        let entry = entry.expect("failed to read cuda source directory entry");
-        let path = entry.path();
-
-        if path.is_dir() {
-            print_cuda_rerun_rules(&path);
-            continue;
-        }
-
-        let file_name = path.file_name().and_then(|name| name.to_str());
-        let extension = path.extension().and_then(|ext| ext.to_str());
-        if file_name == Some("CMakeLists.txt") || matches!(extension, Some("cu" | "cuh")) {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
+fn write_layout(out: &Path, name: &str, contents: &str) {
+    let path = out.join(name);
+    if fs::read(&path).as_deref().ok() != Some(contents.as_bytes()) {
+        fs::write(path, contents).expect("write witness layout");
     }
+}
+
+#[cfg(feature = "cuda")]
+fn generate_witness_layout(out: &Path) {
+    use rv64::{
+        byte::{BYTE_STRIDE, CHI_SLOTS},
+        witness::{BLAKE2F_MAX_ROUND_BLK, BLAKE2F_ROUNDS_PER_ROW},
+        ByteOpcode::*,
+    };
+    use rv64_air::numeric::blake2f::{round_widths, RoundRow};
+    use std::{fmt::Write, mem::offset_of};
+    let mut bytes = String::new();
+    for (name, op) in [
+        ("AndByte", AND),
+        ("OrByte", OR),
+        ("XorByte", XOR),
+        ("U8Range", U8Range),
+        ("ShrCarry", ShrCarry),
+        ("MSB", MSB),
+        ("BitRange", BitRange),
+        ("U16Range", U16Range),
+        ("XorSplit1", XorSplit1),
+        ("XorSplit7", XorSplit7),
+        ("KeccakChi", KeccakChi),
+    ] {
+        writeln!(bytes, "constexpr unsigned {name} = {};", op as u32).unwrap();
+    }
+    writeln!(bytes, "constexpr unsigned CHI_SLOTS = {CHI_SLOTS};").unwrap();
+    writeln!(bytes, "constexpr unsigned BYTE_STRIDE = {BYTE_STRIDE};").unwrap();
+    write_layout(out, "byte_layout.cuh", &bytes);
+
+    let mut header = String::new();
+    writeln!(header, "constexpr unsigned ROUNDS_PER_ROW = {BLAKE2F_ROUNDS_PER_ROW};").unwrap();
+    writeln!(header, "constexpr unsigned MAX_ROUND_BLK = {BLAKE2F_MAX_ROUND_BLK};").unwrap();
+    macro_rules! columns {
+        ($($field:ident),*) => {$(
+            let name = stringify!($field).to_ascii_uppercase();
+            let offset = offset_of!(RoundRow<u8>, $field);
+            writeln!(header, "constexpr unsigned COL_{name} = {offset};").unwrap();
+        )*};
+    }
+    columns!(active, step, round_blk, take, v_in_ac, v_in_bd, m, g_rounds, v_out);
+    write_layout(out, "blake2f_layout.cuh", &header);
+    write_layout(out, "blake2f_widths.rs", &format!("&{:?}", round_widths()));
 }

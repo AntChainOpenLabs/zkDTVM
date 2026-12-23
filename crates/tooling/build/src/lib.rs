@@ -1,4 +1,4 @@
-//! Build RV32IM guest ELFs with the pinned compiler and Cargo lockfile.
+//! Build RV64IM guest ELFs with the pinned compiler and Cargo lockfile.
 
 mod build;
 mod command;
@@ -17,7 +17,8 @@ pub fn setup(check: bool) -> anyhow::Result<()> {
     command::local::setup(check)
 }
 
-const BUILD_TARGET: &str = "riscv32im-risc0-zkvm-elf";
+const BUILD_TARGET: &str = "riscv64im-antchain-zkvm-elf";
+const TARGET_SPEC: &[u8] = include_bytes!("../targets/riscv64im-antchain-zkvm-elf.json");
 const HELPER_TARGET_SUBDIR: &str = "elf-compilation";
 
 /// Controls the warning message verbosity in the build process.
@@ -81,7 +82,8 @@ pub struct BuildArgs {
     /// Name used only for a copied ELF; requires output_directory and a single ELF.
     pub elf_name: Option<String>,
     #[arg(alias = "out-dir", long, action, help = "Copy the compiled ELF to this directory")]
-    /// Optional copy destination for ELFs and build manifests; existing files are replaced.
+    /// Copy ELFs and manifests here, replacing existing regular files. Use a dedicated
+    /// directory outside guest packages to keep exports out of compilation inputs.
     pub output_directory: Option<String>,
 
     /// Target root shared by the packages of a guest-only Cargo workspace.
@@ -94,34 +96,24 @@ pub struct BuildArgs {
     pub warning_level: WarningLevel,
 }
 
-/// Builds the program if the program at the specified path, or one of its dependencies, changes.
+/// Build a guest from a host build script. Tracks the workspace manifest and lock,
+/// selected local packages and resolved local dependencies (including build dependencies).
+/// Declare additional inputs such as embedded data or guest build-script resources explicitly.
 ///
-/// This function monitors the program and its dependencies for changes. If any changes are
-/// detected, it triggers a rebuild of the program.
+/// In the host's `build.rs` main function:
 ///
-/// # Arguments
+/// ```no_run
+/// println!("cargo::rerun-if-changed=guest/data");
+/// zkdtvm_build::build_program("guest");
+/// ```
 ///
-/// * `path` - A string slice that holds the path to the program directory.
-///
-/// This function is useful for automatically rebuilding the program during development
-/// when changes are made to the source code or its dependencies.
-///
-/// Set `ZKDTVM_PREBUILT_ELF_DIR` to explicitly consume existing validated ELF files instead of
-/// building.
+/// With `ZKDTVM_PREBUILT_ELF_DIR`, track that directory and use its ELF files by
+/// binary target name. The caller must authenticate these files independently.
 pub fn build_program(path: &str) {
     build_program_internal(path, &BuildArgs::default())
 }
 
-/// Builds the program with the given arguments if the program at path, or one of its dependencies,
-/// changes.
-///
-/// # Arguments
-///
-/// * `path` - A string slice that holds the path to the program directory.
-/// * `args` - A [`BuildArgs`] struct that contains various build configuration options.
-///
-/// Set `ZKDTVM_PREBUILT_ELF_DIR` to explicitly consume existing validated ELF files instead of
-/// building.
+/// Like [`build_program`], with explicit build options and the same input tracking rules.
 pub fn build_program_with_args(path: &str, args: BuildArgs) {
     build_program_internal(path, &args)
 }

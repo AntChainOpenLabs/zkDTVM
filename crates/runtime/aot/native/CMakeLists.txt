@@ -4,7 +4,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-project(rv2x86 LANGUAGES CXX)
+project(rv64tox86 LANGUAGES CXX)
 include(GNUInstallDirs)
 
 include(FetchContent)
@@ -19,12 +19,8 @@ FetchContent_MakeAvailable(fmt)
 
 file(GLOB_RECURSE SOURCE CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
 
-add_executable(rv2x86 ${SOURCE})
-
-target_include_directories(rv2x86 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-
-target_link_libraries(rv2x86 PUBLIC fmt::fmt)
-
-target_compile_options(rv2x86 PRIVATE -Wall -Wextra -Wpedantic)
-
-install(TARGETS rv2x86 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+add_executable(rv64tox86 ${SOURCE})
+target_include_directories(rv64tox86 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(rv64tox86 PRIVATE fmt::fmt)
+target_compile_options(rv64tox86 PRIVATE -Wall -Wextra -Wpedantic)
+install(TARGETS rv64tox86 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

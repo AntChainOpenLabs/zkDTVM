@@ -1,6 +1,7 @@
 //! Placement and storage of first-layer proof inputs.
 
 use super::*;
+use cuda_kernels::matrix::PackedBacking;
 
 impl CoreBackend for Device {
     fn worker(&self, index: usize) -> &Self {
@@ -10,10 +11,11 @@ impl CoreBackend for Device {
             _ => unreachable!(),
         }
     }
+
     fn original_owner(&self, source: &BackendTrace<crate::device::CudaResident>) -> Option<usize> {
         let BackendTrace::Resident(row) = source else { return None };
         let matrix = Terminal::original(row);
-        let cuda_kernels::matrix::PackedBacking::Device(allocation) = &matrix.backing else {
+        let PackedBacking::Device(allocation) = &matrix.backing else {
             return None;
         };
         Some(
@@ -22,8 +24,8 @@ impl CoreBackend for Device {
                 .expect("CUDA original belongs to a worker"),
         )
     }
+
     fn original_portable(&self, original: &CudaOriginal) -> bool {
-        use cuda_kernels::matrix::PackedBacking;
         !original.tree.merkle.has_device_storage()
             && original.compact().sources.iter().all(|source| match source {
                 CompactSource::Packed(matrix) => matches!(&matrix.backing, PackedBacking::Host(_)),
@@ -33,6 +35,7 @@ impl CoreBackend for Device {
                 CompactSource::Device(_) => false,
             })
     }
+
     fn record_ram_events(&self, additional: usize) {
         self.live_ram_events.fetch_add(additional, Ordering::Relaxed);
     }
@@ -46,7 +49,6 @@ impl CoreBackend for Device {
         originals: &mut [&mut CudaOriginal],
         headroom: usize,
     ) -> Result<bool, &'static str> {
-        use cuda_kernels::matrix::PackedBacking;
         if originals.iter().any(|original| !original.prefetched.is_empty()) {
             return Ok(true);
         }
@@ -57,53 +59,78 @@ impl CoreBackend for Device {
             },
             _ => None,
         };
-        let bytes = originals
-            .iter()
-            .flat_map(|original| &original.compact().sources)
-            .filter_map(parked)
-            .map(|bytes| bytes.len())
-            .sum::<usize>();
-        if bytes == 0 || bytes > headroom {
+        let mut selected = Vec::new();
+        for (index, original) in originals.iter().enumerate() {
+            for (rank, source) in original.compact().sources.iter().enumerate() {
+                if let Some(host) = parked(source) {
+                    selected.push((index, rank, host));
+                }
+            }
+        }
+        if selected.is_empty() {
             return Ok(false);
         }
         let _scope = CudaDeviceScope::new(self.session.device_id())
             .map_err(|_| "CUDA Main prefetch device")?;
         let pool = self.session.pool();
         let capacity = pool.fast_available_bytes().map_err(|_| "CUDA Main prefetch capacity")?;
-        // One group can wait on the copy engine while the current group holds
-        // the compute permit. Leave the row engine its normal working set.
-        let Some(reservation) = self.reserve_prefetch(bytes, capacity / PREFETCH_SHARE, true)
-        else {
+        let requested_bytes = selected.iter().map(|(_, _, host)| host.len()).sum::<usize>();
+        // Reserve whole matrices in consumer order. Leave oversized entries on
+        // the usual upload path, without blocking smaller ones later in the group.
+        let reservation = self.reserve_prefetch(capacity / PREFETCH_SHARE, true, |limit| {
+            let budget = limit.min(headroom);
+            let mut remaining = budget;
+            selected.retain(|(_, _, host)| {
+                if host.len() > remaining {
+                    return false;
+                }
+                remaining -= host.len();
+                true
+            });
+            budget - remaining
+        });
+        if prover_core::diag_enabled() {
+            let accepted = reservation.as_ref().map_or(0, |r| r.bytes);
+            tracing::debug!(target: "zkdtvm::diagnostics",
+                "ZKDTVM_CUDA_MAIN_PREFETCH_PLAN need={requested_bytes} accepted={accepted} free={capacity} headroom={headroom}");
+        }
+        let Some(reservation) = reservation else {
             return Ok(false);
         };
+        let reserved_bytes = reservation.bytes;
         let reservation = Arc::new(reservation);
         let stream = self.session.transfer_stream();
-        let mut prefetched = Vec::new();
-        for (index, original) in originals.iter().enumerate() {
-            for (rank, source) in original.tree.compact.as_ref().unwrap().sources.iter().enumerate()
-            {
-                let Some(bytes) = parked(source) else {
-                    continue;
-                };
-                let allocation =
-                    DeviceAllocation::alloc_async_from_pool(bytes.len(), stream.clone(), pool)
-                        .map_err(|_| "CUDA Main prefetch allocation")?;
-                let mut host = HostUpload::new(bytes, (), stream, pool);
-                unsafe { allocation.enqueue_copy_from_host(host.source.as_slice()) }
-                    .map_err(|_| "CUDA Main prefetch upload")?;
-                host.record_dma().map_err(|_| "CUDA Main prefetch event")?;
-                prefetched.push((
-                    index,
-                    rank,
-                    MainUpload { host, allocation, _reservation: reservation.clone() },
-                ));
-            }
+        let defer = originals.len() > 1 && !self.role.in_pair();
+        let mut prefetched = Vec::with_capacity(selected.len());
+        for (index, rank, bytes) in selected {
+            let allocation =
+                DeviceAllocation::alloc_async_from_pool(bytes.len(), stream.clone(), pool)
+                    .map_err(|_| "CUDA Main prefetch allocation")?;
+            let upload = Upload {
+                host: None,
+                allocation,
+                _reservation: reservation.clone(),
+                recorded: false,
+                source: Some((bytes, stream.clone(), pool.clone())),
+            };
+            prefetched.push((index, rank, Arc::new(Mutex::new(Some(upload)))));
         }
+        let queued = defer
+            && self.pending_main.queue.lock().unwrap().as_mut().is_some_and(|queue| {
+                queue.extend(prefetched.iter().map(|(_, _, upload)| Arc::downgrade(upload)));
+                true
+            });
         for (index, rank, upload) in prefetched {
+            if !queued {
+                upload.lock().unwrap().as_mut().unwrap().submit("direct")?;
+            }
             originals[index].prefetched.insert(rank, upload);
         }
         if prover_core::diag_enabled() {
-            tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_CUDA_MAIN_PREFETCH bytes={bytes} free_before={capacity}");
+            tracing::debug!(
+                target: "zkdtvm::diagnostics",
+                "ZKDTVM_CUDA_MAIN_PREFETCH bytes={reserved_bytes} free_before={capacity}",
+            );
         }
         Ok(true)
     }
@@ -221,19 +248,20 @@ impl CoreBackend for Device {
         original: &mut CudaOriginal,
         profile: Profile,
     ) -> Result<(), &'static str> {
+        // Radix sort holds two generations of effects and their address keys.
+        const SORT_EVENT_BYTES: usize =
+            2 * (size_of::<rv64::witness::RamRecord>() + size_of::<u64>());
+
         if !raw.iter().any(|t| matches!(t, BackendTrace::Resident(_))) {
             return Ok(());
         }
-        // Radix sort holds two generations of effects and their address keys.
-        const SORT_EVENT_BYTES: usize =
-            2 * (size_of::<rv32::witness::RamEffectRecord>() + size_of::<u32>());
         let staged = self.staged_ram_events.load(Ordering::Acquire);
         let sort_reserve = (1usize << 30)
             + self
                 .live_ram_events
                 .load(Ordering::Relaxed)
                 .saturating_mul(SORT_EVENT_BYTES)
-                .saturating_sub(staged * size_of::<rv32::witness::RamEffectRecord>());
+                .saturating_sub(staged.saturating_mul(size_of::<rv64::witness::RamRecord>()));
         // Keep most of the pool available for the simultaneous extension-field folds
         // of a shared group. Park originals while their transfer overlaps execution.
         // A height-23 CPU member holds its quarter-folded basis, inverse
@@ -242,9 +270,11 @@ impl CoreBackend for Device {
         let width = self.native_cpu_group_width.load(Ordering::Relaxed);
         let cpu_rows = width * (3 << 30);
         let late_ram = self.role.in_pair() && profile == Profile::SortedRam;
-        // Near the end of original commits, leave one GiB above the CPU row estimate
-        // for the next group's scratch. Earlier commits keep both GiB free.
-        let row_reserve = cpu_rows + if late_ram { 1 << 30 } else { 2 << 30 };
+        // A single GPU can retain another CPU packet while the row planner
+        // still sizes each group from actual free memory. Keep the separate
+        // prefetch margin, RAM sort floor and pair budgets intact.
+        let single_cpu = !self.role.in_pair() && profile == Profile::Cpu && width == 5;
+        let row_reserve = cpu_rows + if late_ram || single_cpu { 1 << 30 } else { 2 << 30 };
         let group_reserve = if !self.role.in_pair() {
             row_reserve + row_reserve / (PREFETCH_SHARE - 1)
         } else {
@@ -261,7 +291,6 @@ impl CoreBackend for Device {
             if free >= reserve {
                 return Ok(());
             }
-            use cuda_kernels::matrix::PackedBacking;
             use prover_core::engine::raw::{Packed, PackedBytes};
             // RAM replay and Main prefetch use the upload stream. Parking
             // reads the opposite PCIe direction and can overlap those copies.
@@ -271,6 +300,10 @@ impl CoreBackend for Device {
             transfer.wait_event(&committed).map_err(|_| "CUDA native Main park dependency")?;
             let mut parked_bytes = 0usize;
             for (trace, source) in raw.iter_mut().zip(&mut original.tree.compact.as_mut().unwrap().sources) {
+                // Retire only enough complete matrices to cover the shortfall.
+                if !self.role.in_pair() && parked_bytes >= reserve - free {
+                    break;
+                }
                 let BackendTrace::Resident(resident) = trace else { continue };
                 let CompactSource::Packed(matrix) = source else { continue };
                 // Program and Image packets can retain a separate trace handle.
@@ -285,7 +318,7 @@ impl CoreBackend for Device {
                 let bytes = PackedBytes::Parked(download.clone());
                 parked_bytes += dev.len();
                 let packed = Packed {
-                id: prover_core::engine::raw::MatrixId::fresh(),
+                    id: MatrixId::fresh(),
                     bytes: bytes.clone(),
                     widths: matrix.element_bytes.clone(),
                     offsets: matrix.offsets.clone(),
@@ -309,7 +342,10 @@ impl CoreBackend for Device {
                 done.record(transfer).map_err(|_| "native Main park retirement")?;
                 *self.park_completion.lock().unwrap() = Some(done);
                 if prover_core::diag_enabled() {
-                    tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_CUDA_ORIGINAL_HOST_PARK bytes={parked_bytes} free_before={free} profile={profile:?}");
+                    tracing::debug!(
+                        target: "zkdtvm::diagnostics",
+                        "ZKDTVM_CUDA_ORIGINAL_HOST_PARK bytes={parked_bytes} free_before={free} profile={profile:?}",
+                    );
                 }
             }
             Ok(())

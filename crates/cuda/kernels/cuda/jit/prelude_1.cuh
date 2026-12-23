@@ -19,8 +19,6 @@
     }
 };
 
-struct PackedColumnFormat { size_t offset; unsigned bytes, kind; };
-
 struct PackedKnots {
     const unsigned char *base;
     unsigned bytes, active_rows;
@@ -57,4 +55,8 @@ struct RawView {
     }
 
 };
-
+static_assert(sizeof(RawView) == 40 && alignof(RawView) == 8);
+// NVRTC has no stddef.h. Lock the order inside each aligned field group.
+constexpr RawView raw_layout{nullptr, nullptr, 16, 20, nullptr, 32, 36};
+static_assert(raw_layout.stride == 16 && raw_layout.active_rows == 20 &&
+              raw_layout.replay_pairs == 32 && raw_layout.replay_width == 36);

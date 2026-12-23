@@ -38,7 +38,7 @@ inline void CONCAT(_, op)(x86_format::X86MemoryAccess<M> access) { \
     fmt::format_to(out, FMT_COMPILE("\t" TOSTRING(op) " *{}\n"), access.width(X86Width::Q)); \
 }
 
-/// Streaming formatter for the subset of x86-64 AT&T assembly emitted by rv2x86.
+/// Streaming formatter for the subset of x86-64 AT&T assembly emitted by rv64tox86.
 template<typename OutputIt>
 struct X86Formator {
     OutputIt out;
@@ -90,10 +90,6 @@ struct X86Formator {
 
     inline void _ret() {
         fmt::format_to(out, FMT_COMPILE("\tret\n"));
-    }
-
-    inline void _cltd() {
-        fmt::format_to(out, FMT_COMPILE("\tcltd\n"));
     }
 
     inline void _align(size_t boundary, uint8_t fill) {

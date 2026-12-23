@@ -11,7 +11,7 @@ use crate::{
     matrix::{PackedBacking, PackedMatrix},
     KoalaBear as F,
 };
-use rv32::witness::{KeccakPermRecord, KeccakWitnessLayout};
+use rv64::witness::{KeccakPermRecord, KeccakWitnessLayout};
 use std::{ptr, sync::Arc};
 
 const _: () = assert!(size_of::<KeccakWitnessLayout>() == 512);

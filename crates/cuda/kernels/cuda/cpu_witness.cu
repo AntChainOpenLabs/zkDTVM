@@ -1,128 +1,31 @@
 #include "field.cuh"
 #include "native_byte_counts.cuh"
-#include <cub/block/block_scan.cuh>
 #include <cuda_runtime.h>
 #include <stdint.h>
 
 namespace
 {
 using U = uint32_t;
+using namespace native_byte;
+
 constexpr U BLOCK = 256;
 constexpr U P = field_config::P;
-using namespace native_byte;
-enum : U
-{
-    Micro = 1,
-    U256Head = 2
-};
-enum : U
-{
-    ImmB = 1u << 0,
-    ImmC = 1u << 1,
-    Add = 1u << 2,
-    Cmp = 1u << 3,
-    Mem = 1u << 4,
-    Branch = 1u << 5,
-    Static = 1u << 6,
-    Jalr = 1u << 7,
-    Ext = 1u << 8,
-    Ecall = 1u << 9,
-    Sub = 1u << 10,
-    Signed = 1u << 11,
-    Store = 1u << 12,
-    Byte = 1u << 13,
-    Half = 1u << 14,
-    Equal = 1u << 15,
-    Invert = 1u << 16,
-};
-struct Record
-{
-    U pc_idx, r0, r1, r2, mem_or_res, flags;
-};
-struct Rom
-{
-    U op_b, op_c, static_value, static_target, flags, opcode_and_rd, ext_bus;
-};
+
 struct Spec
 {
     U pc_base, end_pc, first_step, end_step, u256_code, full;
 };
-static_assert(sizeof(Record) == 24 && sizeof(Rom) == 28 && sizeof(Spec) == 24);
+static_assert(sizeof(Spec) == 24);
 
-struct Read
-{
-    U high[4], middle[3], low, word[2];
-};
-struct Registers
-{
-    Read reads[3];
-    U write, after[2];
-};
 struct ByteSlot
 {
     U active, a1, b, c;
 };
-struct CompareScratch
-{
-    U hi_inv, lo_inv, lhs_lo, rhs_lo, min_hi, max_hi, hi_eq, lo_eq, eq, lt, s_lo, s_hi, branch_choice;
-};
-struct MemoryScratch
-{
-    U carry[2], sel_half, store_half, unused_limb[2], addr_b0, addr_b1, unused_effect[5];
-};
-union Scratch
-{
-    CompareScratch cmp;
-    MemoryScratch mem;
-    U raw[13];
-};
-struct Row
-{
-    U fetch_pc, previous_active, is_micro, next_micro, pc, next_pc, step[2], next_step[2];
-    Registers registers;
-    U target_or_opcode, rom_op_b[2], rom_op_c[2];
-    U is_cmp, is_mem, is_branch, is_static, is_jalr, is_ext, is_ecall, sub_or_invert, is_signed, is_store,
-        is_byte, is_half, is_eq, ext_bus;
-    U cmp_u16_lo, cmp_signed_hi, is_sb_row, ecall_b1;
-    Scratch scratch;
-    U effect_tail[1];
-    ByteSlot byte_a, byte_b;
-};
-static_assert(sizeof(Row) == 88 * sizeof(U));
 
 __device__ void word(U (&dest)[2], U w)
 {
     dest[0] = uint16_t(w);
     dest[1] = w >> 16;
-}
-
-__device__ void effect(Row &row, const U (&values)[8])
-{
-    constexpr U columns[7] = {4, 5, 9, 10, 11, 12, 8};
-#pragma unroll
-    for (U i = 0; i < 7; ++i)
-        row.scratch.raw[columns[i]] = values[i];
-    row.effect_tail[0] = values[7];
-}
-
-__device__ void effect_words(Row &row, U a, U b, U c, U d)
-{
-    effect(row, {uint16_t(a), a >> 16, uint16_t(b), b >> 16, uint16_t(c), c >> 16, uint16_t(d), d >> 16});
-}
-
-__device__ Read read_register(U reg, U value, bool enabled)
-{
-    Read read{};
-    if (enabled)
-        read.high[reg >> 3] = 1;
-#pragma unroll
-    for (U i = 0; i < 3; ++i)
-    {
-        read.middle[i] = ((reg >> 1) & 3) == i + 1;
-    }
-    read.low = reg & 1;
-    word(read.word, value);
-    return read;
 }
 
 __device__ void count_hit(U *counts, U slot)
@@ -193,18 +96,46 @@ __device__ void invert_pair(U &a, U &b)
     b = b ? multiply(inv_pair, left_value) : 0;
 }
 
+__device__ void count_pair(U *counts, U opcode, U b, U c) { count_hit(counts, slot(b * 256 + c, opcode)); }
+
+// Match the compact column projection in rv64_air::cpu::row::full_source.
+__device__ constexpr U full_source(U col)
+{
+    switch (col)
+    {
+    case 0: return 96;
+    case 1: return 97;
+    case 2: return 101;
+    case 3: return 88;
+    case 6:
+    case 7:
+    case 8:
+    case 9: return col + 83;
+    case 10: return 80;
+    case 12: return 81;
+    case 13: return 82;
+    case 22: return 83;
+    case 24: return 84;
+    case 25: return 85;
+    case 36: return 86;
+    case 37: return 87;
+    case 54: return 93;
+    case 55: return 94;
+    case 57: return 95;
+    default: return col;
+    }
+}
+
 template <bool Full = false, bool Padding = false, typename Cells>
 __device__ void pack(U row, const Cells &value, const uint64_t *columns, uint8_t *output,
                      U active = 0xffffffffu)
 {
+    constexpr U width = Full ? 80 : sizeof(Cells) / sizeof(U);
     const U *values = reinterpret_cast<const U *>(&value);
-    constexpr U full_width = 80;
 #pragma unroll
-    for (U col = 0; col < (Full ? full_width : sizeof(Cells) / sizeof(U)); ++col)
+    for (U col = 0; col < width; ++col)
     {
-        // Full rows move the Byte slots into the old clock and lifecycle positions.
-        const U source =
-            Full && col < 10 && col != 4 && col != 5 ? col + full_width - (col >= 6 ? 2 : 0) : col;
+        const U source = Full ? full_source(col) : col;
         const uint64_t encoded = columns[col];
         uint8_t *base = output + (encoded >> 2);
         if ((encoded & 3) == 0)
@@ -234,674 +165,24 @@ __device__ void pack(U row, const Cells &value, const uint64_t *columns, uint8_t
     }
 }
 
-__device__ void rom_columns(Row &row, Rom rom)
-{
-    row.fetch_pc = row.pc;
-    row.is_cmp = (rom.flags & Cmp) != 0;
-    row.is_mem = (rom.flags & Mem) != 0;
-    row.is_branch = (rom.flags & Branch) != 0;
-    row.is_static = (rom.flags & Static) != 0;
-    row.is_jalr = (rom.flags & Jalr) != 0;
-    row.is_ext = (rom.flags & Ext) != 0;
-    row.is_ecall = (rom.flags & Ecall) != 0;
-    row.sub_or_invert = (rom.flags & (Sub | Invert)) != 0;
-    row.is_signed = (rom.flags & Signed) != 0;
-    row.is_store = (rom.flags & Store) != 0;
-    row.is_byte = (rom.flags & Byte) != 0;
-    row.is_half = (rom.flags & Half) != 0;
-    row.is_eq = (rom.flags & Equal) != 0;
-    row.ext_bus = rom.ext_bus;
-    row.target_or_opcode =
-        row.is_ext ? uint8_t(rom.opcode_and_rd) : (row.is_static || row.is_branch ? rom.static_target : 0);
-    word(row.rom_op_b, row.is_static || row.is_jalr ? rom.static_value : (rom.flags & ImmB ? rom.op_b : 0));
-    word(row.rom_op_c, rom.flags & ImmC ? rom.op_c : 0);
-}
-
-__device__ U memory(Row &row, U address, U saved, U dest)
-{
-    auto &mem = row.scratch.mem;
-    const U lo = uint16_t(address);
-    const U b0 = lo & 1, b1 = (lo >> 1) & 1;
-    mem.addr_b0 = b0;
-    mem.addr_b1 = b1;
-    const bool overwrite = row.is_store && !row.is_byte && !row.is_half;
-    const U before = overwrite ? 0 : saved;
-    const U shift = 8 * (address & 3);
-    U after = before;
-    U result = before;
-    if (row.is_store)
-    {
-        if (row.is_byte)
-            after = (before & ~(255u << shift)) | ((dest & 255) << shift);
-        else if (row.is_half)
-            after = (before & ~(65535u << shift)) | ((dest & 65535) << shift);
-        else
-            after = dest;
-        result = 0;
-    }
-    else if (row.is_byte)
-    {
-        const U w = before >> shift;
-        result = row.is_signed ? U(int8_t(w)) : uint8_t(w);
-    }
-    else if (row.is_half)
-    {
-        const U w = before >> shift;
-        result = row.is_signed ? U(int16_t(w)) : uint16_t(w);
-    }
-
-    const U half = uint16_t(before >> (b1 * 16));
-    const U sub_lo = uint8_t(half), sub_hi = half >> 8;
-    const U selected = b0 ? sub_hi : sub_lo;
-    mem.sel_half = half;
-    if (row.is_byte || (row.is_half && row.is_signed && !row.is_store))
-    {
-        row.byte_a = {1, 0, sub_lo, sub_hi};
-    }
-    if (row.is_store)
-    {
-        row.is_sb_row = row.is_byte;
-        if (row.is_byte)
-        {
-            const U s0 = uint8_t(dest), s1 = uint8_t(dest >> 8);
-            mem.store_half = b0 ? sub_lo | (s0 << 8) : s0 | (sub_hi << 8);
-            row.byte_b = {1, 0, s0, s1};
-        }
-        else if (row.is_half)
-        {
-            mem.store_half = uint16_t(dest);
-        }
-    }
-    else if (row.is_byte || row.is_half)
-    {
-        mem.store_half = half;
-        if (row.is_signed)
-        {
-            const U source = row.is_byte ? selected : sub_hi;
-            row.byte_b = {1, source >> 7, source, 0};
-        }
-        else if (row.is_byte)
-        {
-            row.byte_b.b = selected;
-        }
-    }
-    effect(row, {0, lo & ~3u, address >> 16, row.is_store + overwrite, uint16_t(before), before >> 16,
-                 uint16_t(after), after >> 16});
-    return result;
-}
-
-__device__ bool compare(Row &row, U lhs, U rhs)
-{
-    auto &cmp = row.scratch.cmp;
-    const U a0 = uint16_t(lhs), a1 = lhs >> 16, b0 = uint16_t(rhs), b1 = rhs >> 16;
-    cmp.lhs_lo = a0;
-    cmp.rhs_lo = b0;
-    cmp.hi_eq = a1 == b1;
-    cmp.lo_eq = a0 == b0;
-    cmp.hi_inv = difference(a1, b1);
-    cmp.lo_inv = difference(a0, b0);
-    cmp.eq = cmp.hi_eq && cmp.lo_eq;
-    const bool lt = row.is_signed ? int32_t(lhs) < int32_t(rhs) : lhs < rhs;
-    cmp.lt = lt;
-    const U min_hi = lt ? a1 : b1, max_hi = lt ? b1 : a1;
-    cmp.min_hi = min_hi;
-    cmp.max_hi = max_hi;
-    cmp.branch_choice = row.is_branch && ((row.is_eq ? cmp.eq : lt) ^ row.sub_or_invert);
-    if (row.is_cmp || (row.is_branch && !row.is_eq))
-    {
-        if (cmp.hi_eq)
-        {
-            row.cmp_u16_lo = 1;
-            row.byte_a = {1, lt ? b0 - a0 - 1 : a0 - b0, 0, 0};
-        }
-        else if (!row.is_signed)
-        {
-            row.byte_a = {1, max_hi - min_hi - 1, 0, 0};
-        }
-        else
-        {
-            row.cmp_signed_hi = 1;
-            cmp.s_lo = min_hi >> 15;
-            cmp.s_hi = max_hi >> 15;
-            row.byte_a = {1, cmp.s_lo ? min_hi - 32768 : max_hi, 15, 0};
-            row.byte_b = {1, cmp.s_lo != cmp.s_hi ? max_hi : max_hi - min_hi - 1, 15, 0};
-        }
-    }
-    return lt;
-}
-
-__device__ bool expand(Row &row, const Record &record, U step, U next_pc, const Rom *rom, Spec spec)
-{
-    row.previous_active = 1;
-    row.pc = spec.pc_base + 4 * record.pc_idx;
-    row.next_pc = next_pc;
-    word(row.step, step);
-    const bool micro = (record.flags & Micro) != 0;
-    row.is_micro = micro;
-    if (micro)
-    {
-        row.next_pc = row.pc + 4;
-        word(row.next_step, step + 1);
-        row.registers.reads[0] = read_register(12, record.r0, true);
-        row.registers.reads[1] = read_register(13, record.r1, true);
-        effect_words(row, record.r0, record.r1, 0, 0);
-        return false;
-    }
-
-    const Rom entry = rom[record.pc_idx];
-    rom_columns(row, entry);
-    const U rd = entry.opcode_and_rd >> 8;
-    const bool imm_b = (entry.flags & ImmB) != 0;
-    const bool imm_c = (entry.flags & ImmC) != 0;
-    const U left = imm_b ? (row.is_static ? entry.static_value : entry.op_b) : record.r0;
-    const U right = imm_c ? entry.op_c : record.r1;
-    const U dest = rd ? record.r2 : 0;
-    const U saved = record.mem_or_res;
-    U result = saved;
-    const bool is_add = (entry.flags & Add) != 0;
-    if (is_add || row.is_mem || row.is_jalr)
-    {
-        const bool subtract = (entry.flags & Sub) != 0;
-        const U left_lo = uint16_t(left), left_hi = left >> 16;
-        const U right_lo = uint16_t(right), right_hi = right >> 16;
-        const U carry_lo = subtract ? left_lo < right_lo : left_lo + right_lo >= 65536;
-        const U carry_hi = subtract ? left_hi < right_hi + carry_lo : left_hi + right_hi + carry_lo >= 65536;
-        row.scratch.mem.carry[0] = carry_lo;
-        row.scratch.mem.carry[1] = carry_hi;
-        const U out = subtract ? left - right : left + right;
-        if (is_add)
-        {
-            result = out;
-            row.byte_a = {1, uint16_t(out), 0, 0};
-            row.byte_b = {1, out >> 16, 0, 0};
-        }
-        else if (row.is_jalr)
-        {
-            result = entry.static_value;
-            row.scratch.mem.addr_b0 = out & 1;
-            row.byte_a = {1, U(uint16_t(out) >> 2), 14, 0};
-            row.byte_b = {1, out >> 16, 0, 0};
-        }
-        else
-        {
-            result = memory(row, out, saved, dest);
-        }
-    }
-    else if (row.is_cmp || row.is_branch)
-    {
-        const auto lt = compare(row, row.is_cmp ? left : dest, row.is_cmp ? right : left);
-        if (row.is_cmp)
-            result = lt;
-    }
-    else if (row.is_static)
-    {
-        result = entry.static_value;
-    }
-    else if (row.is_ext)
-    {
-        effect(row, {row.target_or_opcode, uint16_t(left), left >> 16, uint16_t(right), right >> 16,
-                     uint16_t(result), result >> 16, 0});
-    }
-    else if (row.is_ecall)
-    {
-        const U code_lo = uint16_t(dest);
-        row.ecall_b1 = code_lo >> 8;
-        row.scratch.raw[2] = dest == 0;
-        row.next_micro = dest == spec.u256_code;
-        row.scratch.raw[0] = code_lo;
-        row.scratch.raw[1] = difference(code_lo, uint16_t(spec.u256_code));
-        row.byte_a = {1, uint8_t(code_lo), 8, 0};
-        effect_words(row, dest, left, right, result);
-    }
-    row.registers.reads[0] = read_register(imm_b ? 0 : entry.op_b, left, !imm_b);
-    row.registers.reads[1] = read_register(imm_c ? 0 : entry.op_c, right, !imm_c);
-    row.registers.reads[2] = read_register(rd, dest, true);
-    row.registers.write = !row.is_store && !row.is_branch && rd;
-    word(row.registers.after, row.registers.write ? result : dest);
-    if (row.next_micro)
-        row.next_pc = row.pc;
-    word(row.next_step, step + !row.next_micro);
-    return is_add;
-}
-
-__global__ void tile_heads(const Record *records, U count, U *heads)
-{
-    using Scan = cub::BlockScan<U, BLOCK>;
-    __shared__ typename Scan::TempStorage temp;
-    const U i = blockIdx.x * BLOCK + threadIdx.x;
-    U unused, total;
-    const U is_head = i < count && (records[i].flags & U256Head);
-    Scan(temp).ExclusiveSum(is_head, unused, total);
-    if (!threadIdx.x)
-        heads[blockIdx.x] = total;
-}
-
-template <bool Full>
-__global__ void expand_rows(const Record *records, U count, const Rom *rom, Spec spec, const U *tile_prefix,
-                            const uint64_t *columns, uint8_t *output, U *program_counts, U *byte_counts)
-{
-    using Scan = cub::BlockScan<U, BLOCK>;
-    __shared__ typename Scan::TempStorage temp;
-    const U i = blockIdx.x * BLOCK + threadIdx.x;
-    const Record input = i < count ? records[i] : Record{};
-    U step = spec.first_step + i;
-    if constexpr (!Full)
-    {
-        const U is_head = (input.flags & U256Head) != 0;
-        U previous_heads;
-        Scan(temp).ExclusiveSum(is_head, previous_heads);
-        step -= tile_prefix[blockIdx.x] + previous_heads;
-    }
-    Row row{};
-    if (i < count)
-    {
-        const U next_pc = i + 1 < count ? spec.pc_base + 4 * records[i + 1].pc_idx : spec.end_pc;
-        const bool add = expand(row, input, step, next_pc, rom, spec);
-        const auto &high = row.registers.reads[2].high;
-        if (program_counts && (high[0] | high[1] | high[2] | high[3]))
-            count_hit(program_counts, input.pc_idx);
-        if (byte_counts)
-        {
-            const U opcode_a = (row.is_jalr || row.is_ecall || row.cmp_signed_hi) ? BitRange
-                               : (add || row.is_cmp || row.is_branch)             ? U16Range
-                                                                                  : U8Range;
-            const U opcode_b = (add || row.is_jalr) ? U16Range
-                               : row.cmp_signed_hi  ? BitRange
-                               : row.is_sb_row      ? U8Range
-                                                    : MSB;
-            count_byte(byte_counts, row.byte_a, opcode_a);
-            count_byte(byte_counts, row.byte_b, opcode_b);
-            if constexpr (!Full)
-                count_hit(byte_counts, slot(uint16_t(step), U16Range));
-        }
-    }
-    invert_pair(row.scratch.raw[0], row.scratch.raw[1]);
-    const U active = __ballot_sync(0xffffffffu, i < count);
-    if (i < count)
-        pack<Full>(i, row, columns, output, active);
-}
-
-__global__ void padding(U count, Spec spec, const uint64_t *columns, uint8_t *output)
-{
-    Row row{};
-    row.pc = row.next_pc = spec.end_pc;
-    word(row.step, spec.end_step);
-    word(row.next_step, spec.end_step);
-    row.previous_active = 1;
-    pack<false, true>(count, row, columns, output);
-    row.previous_active = 0;
-    pack<false, true>(count + 1, row, columns, output);
-}
-
-struct AluRecord
-{
-    U step, a, b, op;
-};
-struct BitwiseRow
-{
-    U active, step[2], byte_opcode, a[4], b[4], c[4];
-};
-struct ShiftHead
-{
-    U is_sll, is_sra, bit_onehot[8], byte_onehot[4], carry_shift;
-};
-struct ShiftLane
-{
-    U active, step[2], b[4], right_hi, right_q_lo, right_q_hi, msb, sra_neg, shifted[4], quotient[4],
-        remainder[4], result[2];
-};
-struct MulRow
-{
-    U step[2], op[4], left[4], right[4], result[2], other[2], carry[4], left_msb, right_msb;
-};
-static_assert(sizeof(AluRecord) == 16);
-static_assert(sizeof(BitwiseRow) == 16 * sizeof(U));
-static_assert(sizeof(ShiftHead) == 15 * sizeof(U));
-static_assert(sizeof(ShiftLane) == 26 * sizeof(U));
-static_assert(sizeof(MulRow) == 24 * sizeof(U));
-
-__device__ void byte_word(U (&bytes)[4], U word)
-{
-#pragma unroll
-    for (U i = 0; i < 4; ++i)
-        bytes[i] = uint8_t(word >> (8 * i));
-}
-
-__device__ void count_pair(U *counts, U opcode, U b, U c) { count_hit(counts, slot(b * 256 + c, opcode)); }
-
-__device__ BitwiseRow bitwise_row(AluRecord record, U *counts)
-{
-    BitwiseRow row{};
-    row.active = 1;
-    const bool is_xor = record.op == 2;
-    const bool is_or = record.op == 3;
-    const U result = is_xor ? record.a ^ record.b : is_or ? record.a | record.b : record.a & record.b;
-    row.byte_opcode = is_xor ? XorByte : is_or ? OrByte : AndByte;
-    byte_word(row.a, result);
-    byte_word(row.b, record.a);
-    byte_word(row.c, record.b);
-    if (counts)
-    {
-#pragma unroll
-        for (U i = 0; i < 4; ++i)
-            count_pair(counts, row.byte_opcode, row.b[i], row.c[i]);
-    }
-    return row;
-}
-
-__device__ ShiftLane shift_lane(AluRecord record, U bit_shift, U carry_shift, U *counts)
-{
-    ShiftLane row{};
-    row.active = 1;
-    word(row.step, record.step);
-    const bool is_sll = record.op == 5;
-    const bool is_sra = record.op == 7;
-    byte_word(row.b, record.a);
-    row.right_hi = record.b >> 16;
-    row.right_q_lo = (record.b >> 5) & 255;
-    row.right_q_hi = (record.b >> 13) & 7;
-    row.msb = row.b[3] >> 7;
-    row.sra_neg = is_sra * row.msb;
-    const U shifted = is_sll   ? record.a << bit_shift
-                      : is_sra ? U(int32_t(record.a) >> bit_shift)
-                               : record.a >> bit_shift;
-    byte_word(row.shifted, shifted);
-    const U shamt = record.b & 31;
-    const U result = is_sll ? record.a << shamt : is_sra ? U(int32_t(record.a) >> shamt) : record.a >> shamt;
-    row.result[0] = result & 65535;
-    row.result[1] = result >> 16;
-    if (counts)
-    {
-        count_pair(counts, U8Range, row.right_q_lo, (row.b[3] & 127) << 1);
-        count_hit(counts, slot(8 + row.right_q_hi, BitRange));
-    }
-    const U low_mask = (1u << carry_shift) - 1;
-#pragma unroll
-    for (U i = 0; i < 4; ++i)
-    {
-        row.quotient[i] = row.b[i] >> carry_shift;
-        row.remainder[i] = row.b[i] & low_mask;
-        if (counts)
-            count_pair(counts, ShrCarry, row.b[i], carry_shift);
-    }
-    return row;
-}
-
-__global__ void expand_alu_shared(const AluRecord *records, U rows, U lanes, const uint64_t *columns,
-                                  uint8_t *output, U *counts)
-{
-    const U i = blockIdx.x * blockDim.x + threadIdx.x;
-    const U row = i / lanes, lane = i % lanes;
-    const auto *lane_columns = columns + 15 + lane * 26;
-    if (row == rows)
-    {
-        if (lane == 0)
-            pack(row, ShiftHead{}, columns, output);
-        pack(row, ShiftLane{}, lane_columns, output);
-        return;
-    }
-    if (row > rows)
-        return;
-
-    const AluRecord record = records[i];
-    const U shamt = record.b & 31;
-    const U bit_shift = shamt & 7;
-    const U carry_shift = record.op == 5 ? (8 - bit_shift) & 7 : bit_shift;
-    if (lane == 0)
-    {
-        ShiftHead head{};
-        head.is_sll = record.op == 5;
-        head.is_sra = record.op == 7;
-        head.bit_onehot[bit_shift] = 1;
-        head.byte_onehot[shamt >> 3] = 1;
-        head.carry_shift = carry_shift;
-        pack(row, head, columns, output);
-    }
-    const ShiftLane witness =
-        record.op == 0 ? ShiftLane{} : shift_lane(record, bit_shift, carry_shift, counts);
-    pack(row, witness, lane_columns, output);
-}
-
-__device__ MulRow mul_row(AluRecord record, U *counts)
-{
-    MulRow row{};
-    const U op = record.op - 10;
-    row.op[op] = 1;
-    byte_word(row.left, record.a);
-    byte_word(row.right, record.b);
-    const bool signed_left = op == 1 || op == 3;
-    row.left_msb = record.a >> 31;
-    row.right_msb = record.b >> 31;
-    const U left_sign = signed_left && row.left_msb;
-    const U right_sign = op == 1 && row.right_msb;
-    U coefficients[8]{};
-#pragma unroll
-    for (U i = 0; i < 4; ++i)
-    {
-#pragma unroll
-        for (U j = 0; j < 4; ++j)
-            coefficients[i + j] += row.left[i] * row.right[j];
-    }
-    U a_prefix = 0, b_prefix = 0, carry = 0;
-#pragma unroll
-    for (U i = 0; i < 4; ++i)
-    {
-        a_prefix += row.left[i];
-        b_prefix += row.right[i];
-        coefficients[4 + i] += 255 * (left_sign * b_prefix + right_sign * a_prefix);
-    }
-#pragma unroll
-    for (U i = 0; i < 4; ++i)
-    {
-        const U sum = coefficients[2 * i] + 256 * coefficients[2 * i + 1] + carry;
-        carry = sum >> 16;
-        row.carry[i] = carry;
-        U *half = (i < 2) == (op == 0) ? row.result : row.other;
-        const U value = sum & 65535;
-        half[i % 2] = value;
-        if (counts)
-        {
-            count_hit(counts, slot((1u << 11) + carry, BitRange));
-            count_hit(counts, slot(value, U16Range));
-        }
-    }
-    if (counts)
-    {
-        count_pair(counts, U8Range, row.left[0], row.left[1]);
-        count_pair(counts, U8Range, row.left[2], row.left[3]);
-        count_pair(counts, U8Range, row.right[0], row.right[1]);
-        count_pair(counts, U8Range, row.right[2], row.right[3]);
-        if (signed_left)
-        {
-            count_pair(counts, U8Range, (row.left[3] & 127) << 1, (row.right[3] & 127) << 1);
-        }
-    }
-    return row;
-}
-
-template <auto MakeRow>
-__global__ void expand_alu(const AluRecord *records, U count, U lanes, const uint64_t *columns,
-                           uint8_t *output, U *counts)
-{
-    const U i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= ((count + lanes - 1) / lanes + 1) * lanes)
-        return;
-    using Cells = decltype(MakeRow(AluRecord{}, nullptr));
-    Cells row{};
-    if (i < count)
-    {
-        row = MakeRow(records[i], counts);
-        word(row.step, records[i].step);
-    }
-    pack(i / lanes, row, columns + (i % lanes) * (sizeof(Cells) / sizeof(U)), output);
-}
-
-struct Fixed256Record
-{
-    U step, dst, src, code, words[17];
-};
-struct DivRem256Record
-{
-    U step, dst, src, code, words[5][8];
-};
-template <U N> struct FixedAddress
-{
-    U arg_high, aligned_low, high[N];
-};
-template <U N> struct FixedHeader
-{
-    U active, step[2];
-    FixedAddress<N> dst, src;
-};
-struct ReverseCopyRow
-{
-    FixedHeader<8> header;
-    U src_align[3], dst_align[3], source[36], before[2][4], alignment_pairs[15], after[36];
-};
-struct MultiplyLowRow
-{
-    FixedHeader<7> header;
-    U rhs[32], lhs[32], product[16], carry[16];
-};
-static_assert(sizeof(Fixed256Record) == 84);
-static_assert(sizeof(DivRem256Record) == 176);
-static_assert(sizeof(ReverseCopyRow) == 124 * sizeof(U));
-static_assert(sizeof(MultiplyLowRow) == 117 * sizeof(U));
-
-template <U N> __device__ void fixed_address(FixedAddress<N> &out, U address, U *counts)
-{
-    out.arg_high = address >> 16;
-    out.aligned_low = (address & 0xffff) >> 2;
-#pragma unroll
-    for (U i = 0; i < N; ++i)
-        out.high[i] = ((address & ~3u) + 4 * (i + 1)) >> 16;
-    if (counts)
-    {
-        count_hit(counts, slot((1u << 14) + out.aligned_low, BitRange));
-        count_hit(counts, slot((1u << 15) + out.arg_high, BitRange));
-    }
-}
-
-template <U N> __device__ void fixed_header(FixedHeader<N> &out, const Fixed256Record &record, U *counts)
-{
-    out.active = 1;
-    word(out.step, record.step);
-    fixed_address(out.dst, record.dst, counts);
-    fixed_address(out.src, record.src, counts);
-}
-
-template <U N> __device__ void fixed_bytes(U (&out)[N], const U *words, U *counts)
-{
-#pragma unroll
-    for (U i = 0; i < N; ++i)
-        out[i] = uint8_t(words[i / 4] >> (8 * (i % 4)));
-    if (counts)
-    {
-#pragma unroll
-        for (U i = 0; i < N; i += 2)
-            count_pair(counts, U8Range, out[i], out[i + 1]);
-    }
-}
-
-__device__ ReverseCopyRow reverse_copy_row(const Fixed256Record &record, U *counts)
-{
-    ReverseCopyRow row{};
-    fixed_header(row.header, record, counts);
-    const U src_align = record.src & 3, dst_align = record.dst & 3;
-    if (src_align != 0)
-        row.src_align[src_align - 1] = 1;
-    if (dst_align != 0)
-        row.dst_align[dst_align - 1] = 1;
-    fixed_bytes(row.source, record.words, counts);
-    fixed_bytes(row.before[0], record.words + 9, counts);
-    fixed_bytes(row.before[1], record.words + 10, counts);
-    const U pair = 4 * src_align + dst_align;
-    if (pair)
-        row.alignment_pairs[pair - 1] = 1;
-#pragma unroll
-    for (U i = 0; i < 36; ++i)
-    {
-        row.after[i] = i < dst_align        ? row.before[0][i & 3]
-                       : i < 32 + dst_align ? row.source[src_align + 31 - (i - dst_align)]
-                                            : row.before[1][i & 3];
-    }
-    return row;
-}
-
-__device__ MultiplyLowRow multiply_low_row(const Fixed256Record &record, U *counts)
-{
-    MultiplyLowRow row{};
-    fixed_header(row.header, record, counts);
-    fixed_bytes(row.rhs, record.words, counts);
-    fixed_bytes(row.lhs, record.words + 9, counts);
-    U previous = 0;
-#pragma unroll 1
-    for (U i = 0; i < 16; ++i)
-    {
-        U even = 0, odd = row.lhs[2 * i + 1] * row.rhs[0];
-#pragma unroll 1
-        for (U j = 0; j <= 2 * i; ++j)
-        {
-            even += row.lhs[j] * row.rhs[2 * i - j];
-            odd += row.lhs[j] * row.rhs[2 * i + 1 - j];
-        }
-        const U total = even + 256 * odd + previous;
-        row.product[i] = uint16_t(total);
-        row.carry[i] = previous = total >> 16;
-        if (counts)
-        {
-            count_hit(counts, slot(uint16_t(total), U16Range));
-            count_hit(counts, slot((1u << 13) + previous, BitRange));
-        }
-    }
-    return row;
-}
-
 enum : U
 {
-    FixedCopy = 0x131,
-    FixedMul = 0x132,
-    FixedSwap = 0x136,
     FixedAdd = 0x137,
     FixedReverseSub = 0x138,
-    FixedLt = 0x139,
     FixedGt = 0x13a,
     FixedSlt = 0x13b,
     FixedSgt = 0x13c,
-    FixedEq = 0x13d,
     FixedIsZero = 0x13e,
-    FixedDivRem = 0x13f,
     FixedAddMod = 0x144,
     FixedShl = 0x145,
-    FixedShr = 0x146,
     FixedSar = 0x147,
     FixedShlImm = 0x148,
-    FixedShrImm = 0x149,
 };
 
 struct AlignedAddress
 {
-    U quotient, high, inverse;
+    U block, mid, high;
 };
-struct DivRem256Row
-{
-    U active, step[2];
-    AlignedAddress dst, src;
-    U disjoint, dst_slot, disjoint_second, addmod, second_quotient, second_high, src_page_carry;
-    U x[32], y[32], modulus[32], quotient[32], remainder[32];
-    U second_after[16], carry[31], difference[16], borrow[16];
-};
-static_assert(sizeof(DivRem256Row) == 255 * sizeof(U));
-struct Shift256Row
-{
-    U active, step[2];
-    AlignedAddress dst, src;
-    U disjoint, argument[2], modes[5], large, high_inverse, low, high;
-    U words[8], bytes[4], bits[8], carry_shift, msb, negative;
-    U shift_input[16], input[32], quotient[32], remainder[32];
-    U bit_shifted[32], word_shifted[32], output[32];
-};
-static_assert(sizeof(Shift256Row) == 252 * sizeof(U));
 struct AlignedOperands
 {
     U active, step[2];
@@ -922,268 +203,10 @@ static_assert(sizeof(AlignedOperands) == 42 * sizeof(U));
 static_assert(sizeof(AddSubCmpRow) == 96 * sizeof(U));
 static_assert(sizeof(EqIsZeroRow) == 62 * sizeof(U));
 
-__device__ AlignedAddress aligned_address(U address, U *counts)
-{
-    const U quotient = uint16_t(address) >> 5, high = address >> 16;
-    if (counts)
-    {
-        count_hit(counts, slot((1u << 11) + quotient, BitRange));
-        count_hit(counts, slot((1u << 15) + high, BitRange));
-        count_hit(counts, slot((1u << 15) + high + 256, BitRange));
-    }
-    return {quotient, high, 0};
-}
-
-__device__ DivRem256Row divrem256_row(const DivRem256Record &record, U *counts)
-{
-    DivRem256Row row{};
-    row.active = 1;
-    word(row.step, record.step);
-    row.dst = aligned_address(record.dst, counts);
-    row.src = aligned_address(record.src, counts);
-    const U dst = record.dst >> 5, src = record.src >> 5;
-    const bool add = record.code == FixedAddMod;
-    const U distance = difference(src, dst);
-    const U second_distance = difference(add ? difference(dst, src) : distance, 1u);
-    const U addresses = multiply(dst, src);
-    const U disjoint = multiply(distance, second_distance);
-    const U inverse = invert(multiply(addresses, disjoint));
-    const U address_inverse = multiply(inverse, disjoint);
-    const U disjoint_inverse = multiply(inverse, addresses);
-    row.dst.inverse = multiply(address_inverse, src);
-    row.src.inverse = multiply(address_inverse, dst);
-    row.disjoint = multiply(disjoint_inverse, second_distance);
-    row.disjoint_second = multiply(disjoint_inverse, distance);
-    row.addmod = add;
-    const U second = add ? record.src + 32 : record.dst;
-    const auto middle = aligned_address(second, counts);
-    row.second_quotient = middle.quotient;
-    row.second_high = middle.high;
-    row.src_page_carry = add && row.second_high != row.src.high;
-    fixed_bytes(row.x, record.words[0], counts);
-    fixed_bytes(row.y, record.words[1], counts);
-    fixed_bytes(row.modulus, record.words[2], counts);
-    fixed_bytes(row.quotient, record.words[3], counts);
-    fixed_bytes(row.remainder, record.words[4], counts);
-    if (add)
-    {
-        U upper = 0;
-        for (U i = 1; i < 32; ++i)
-            upper += row.modulus[i];
-        row.dst_slot = row.modulus[0] + 2 * upper - 2;
-    }
-    else
-    {
-        row.dst_slot = uint16_t(record.dst) >> 6;
-    }
-    if (counts)
-        count_hit(counts, slot((1u << 14) + row.dst_slot, BitRange));
-    const U *modulus = add ? row.modulus : row.y;
-    const U *after = add ? row.x : row.quotient;
-    const auto limb = [](const U *v, int i) { return int(v[2 * i] + 256 * v[2 * i + 1]); };
-    const auto diagonal = [&](int i)
-    {
-        int product = 0;
-#pragma unroll 1
-        for (int j = max(0, i - 31); j <= min(i, 31); ++j)
-            product += row.quotient[j] * modulus[i - j];
-        return product;
-    };
-    int carry = 0;
-#pragma unroll 1
-    for (int i = 0; i < 31; ++i)
-    {
-        const int product = diagonal(2 * i) + 256 * diagonal(2 * i + 1);
-        const int expected = i < 16 ? limb(row.x, i) + (add ? limb(row.y, i) : 0) : 0;
-        const int addend = i < 16 ? limb(row.remainder, i) : 0;
-        carry = (product + addend + carry - expected) / 65536;
-        row.carry[i] = carry + 1;
-        if (counts)
-            count_hit(counts, slot((1u << 13) + row.carry[i], BitRange));
-    }
-    int borrow = 0;
-#pragma unroll 1
-    for (U i = 0; i < 16; ++i)
-    {
-        const int difference = limb(row.remainder, i) - limb(modulus, i) - borrow;
-        borrow = difference < 0;
-        row.difference[i] = uint16_t(difference);
-        row.borrow[i] = borrow;
-        row.second_after[i] = limb(after, i);
-        if (counts)
-            count_hit(counts, slot(row.difference[i], U16Range));
-    }
-    return row;
-}
-
-__device__ Shift256Row shift256_row(const Fixed256Record &record, U *counts)
-{
-    Shift256Row row{};
-    row.active = 1;
-    word(row.step, record.step);
-    word(row.argument, record.src);
-    row.modes[record.code - FixedShl] = 1;
-    const bool scalar = record.code >= FixedShlImm;
-    const bool left = record.code == FixedShl || record.code == FixedShlImm;
-    row.dst = aligned_address(record.dst, counts);
-    const U dst = record.dst >> 5;
-    if (scalar)
-    {
-        row.dst.inverse = invert(dst);
-    }
-    else
-    {
-        row.src = aligned_address(record.src, counts);
-        const U src = record.src >> 5;
-        const U distance = difference(src, dst);
-        const U addresses = multiply(dst, src);
-        const U inverse = invert(multiply(addresses, distance));
-        const U address_inverse = multiply(inverse, distance);
-        row.dst.inverse = multiply(address_inverse, src);
-        row.src.inverse = multiply(address_inverse, dst);
-        row.disjoint = multiply(inverse, addresses);
-    }
-    const U low = scalar ? record.src : record.words[0];
-    row.low = low & 255;
-    row.high = (low >> 8) & 255;
-    U high = row.high + (scalar ? record.src >> 16 : 0);
-    if (!scalar)
-    {
-#pragma unroll
-        for (U i = 0; i < 16; ++i)
-        {
-            const U limb = uint16_t(record.words[i / 2] >> (16 * (i & 1)));
-            row.shift_input[i] = limb;
-            if (i)
-                high += limb;
-            if (counts)
-                count_hit(counts, slot(limb, U16Range));
-        }
-    }
-    row.large = high != 0;
-    if (high)
-        row.high_inverse = invert(high);
-    const U amount = row.large ? 0 : row.low;
-    const U bits = amount & 7, bytes = (amount >> 3) & 3, words = amount >> 5;
-    if (!row.large)
-    {
-        row.words[words] = 1;
-        row.bytes[bytes] = 1;
-    }
-    row.bits[bits] = 1;
-    row.carry_shift = left ? (8 - bits) & 7 : bits;
-    const U top = record.words[16] >> 24;
-    row.msb = top >> 7;
-    row.negative = record.code == FixedSar && row.msb;
-    const U fill = 255 * row.negative;
-    if (counts)
-    {
-        count_pair(counts, U8Range, row.low, (top & 127) << 1);
-        count_pair(counts, U8Range, row.high, 0);
-    }
-    const U carry_mask = (1u << row.carry_shift) - 1;
-#pragma unroll
-    for (U i = 0; i < 32; ++i)
-    {
-        const U input = uint8_t(record.words[9 + i / 4] >> (8 * (i & 3)));
-        row.input[i] = input;
-        row.quotient[i] = input >> row.carry_shift;
-        row.remainder[i] = input & carry_mask;
-        if (counts)
-            count_pair(counts, ShrCarry, input, row.carry_shift);
-    }
-#pragma unroll
-    for (U i = 0; i < 32; ++i)
-    {
-        if (left)
-        {
-            row.bit_shifted[i] =
-                bits == 0 ? row.quotient[i] : (row.remainder[i] << bits) + (i == 0 ? 0 : row.quotient[i - 1]);
-        }
-        else
-        {
-            const U high_bits =
-                i == 31 ? row.negative * (256 - (1u << (8 - bits))) : row.remainder[i + 1] << (8 - bits);
-            row.bit_shifted[i] = row.quotient[i] + high_bits;
-        }
-    }
-    if (row.large)
-    {
-#pragma unroll
-        for (U i = 0; i < 32; ++i)
-            row.output[i] = fill;
-    }
-    else
-    {
-#pragma unroll
-        for (U i = 0; i < 32; ++i)
-        {
-            row.word_shifted[i] = left ? (i >= 4 * words ? row.bit_shifted[i - 4 * words] : 0)
-                                       : (i + 4 * words < 32 ? row.bit_shifted[i + 4 * words] : fill);
-        }
-#pragma unroll
-        for (U i = 0; i < 32; ++i)
-        {
-            row.output[i] = left ? (i >= bytes ? row.word_shifted[i - bytes] : 0)
-                                 : (i + bytes < 32 ? row.word_shifted[i + bytes] : fill);
-        }
-    }
-    return row;
-}
-
-template <bool Range>
-__device__ AlignedOperands aligned_operands(const Fixed256Record &record, U *counts, bool unary)
-{
-    AlignedOperands out{};
-    out.active = 1;
-    word(out.step, record.step);
-    out.dst = aligned_address(record.dst, counts);
-    const U dst = record.dst >> 5;
-    if (unary)
-    {
-        out.dst.inverse = invert(dst);
-    }
-    else
-    {
-        out.src = aligned_address(record.src, counts);
-        const U src = record.src >> 5;
-        const U disjoint = difference(dst, src);
-        const U pair = multiply(dst, src);
-        const U inverse = invert(multiply(pair, disjoint));
-        const U pair_inverse = multiply(inverse, disjoint);
-        out.dst.inverse = multiply(pair_inverse, src);
-        out.src.inverse = multiply(pair_inverse, dst);
-        out.disjoint = multiply(inverse, pair);
-    }
-#pragma unroll
-    for (U i = 0; i < 16; ++i)
-    {
-        const U shift = 16 * (i & 1);
-        out.x[i] = uint16_t(record.words[9 + i / 2] >> shift);
-        out.y[i] = uint16_t(record.words[i / 2] >> shift);
-        if constexpr (Range)
-        {
-            if (counts)
-            {
-                count_hit(counts, slot(out.x[i], U16Range));
-                if (!unary)
-                    count_hit(counts, slot(out.y[i], U16Range));
-            }
-        }
-    }
-    return out;
-}
-
-__device__ AlignedOperands swap_row(const Fixed256Record &record, U *counts)
-{
-    return aligned_operands<false>(record, counts, false);
-}
-
-__device__ AddSubCmpRow add_sub_cmp_row(const Fixed256Record &record, U *counts)
+__device__ AddSubCmpRow add_sub_cmp_body(U op, AlignedOperands operands, U *counts)
 {
     AddSubCmpRow row{};
-    row.operands = aligned_operands<true>(record, counts, false);
-    const U op = record.code;
+    row.operands = operands;
     const bool signed_cmp = op == FixedSlt || op == FixedSgt;
     const bool forward = op == FixedGt || op == FixedSgt;
     const bool arithmetic = op == FixedAdd || op == FixedReverseSub;
@@ -1211,7 +234,8 @@ __device__ AddSubCmpRow add_sub_cmp_row(const Fixed256Record &record, U *counts)
         const int a = row.operands.x[i] ^ mask, b = row.operands.y[i] ^ mask;
         const int total = op == FixedAdd ? a + b + carry : (forward ? a - b : b - a) - carry;
         row.difference[i] = uint16_t(total);
-        row.carry[i] = carry = total < 0 || total >= 65536;
+        carry = total < 0 || total >= 65536;
+        row.carry[i] = carry;
         if (arithmetic)
             row.output[i] = row.difference[i];
         if (counts)
@@ -1222,11 +246,11 @@ __device__ AddSubCmpRow add_sub_cmp_row(const Fixed256Record &record, U *counts)
     return row;
 }
 
-__device__ EqIsZeroRow eq_is_zero_row(const Fixed256Record &record, U *counts)
+__device__ EqIsZeroRow eq_is_zero_body(U code, AlignedOperands operands)
 {
     EqIsZeroRow row{};
-    row.unary = record.code == FixedIsZero;
-    row.operands = aligned_operands<true>(record, counts, row.unary);
+    row.unary = code == FixedIsZero;
+    row.operands = operands;
 #pragma unroll
     for (U i = 0; i < 16; ++i)
     {
@@ -1284,79 +308,878 @@ extern "C" cudaError_t native_static_column(const U *counts, U length, bool imag
     return cudaGetLastError();
 }
 
-extern "C" cudaError_t native_cpu_heads(const Record *records, U count, U *heads, cudaStream_t stream)
+// Column order follows the Cpu and CpuFull layouts in rv64-air/src/cpu/row.rs.
+namespace packet64
 {
-    tile_heads<<<tiles(count), BLOCK, 0, stream>>>(records, count, heads);
-    return cudaGetLastError();
+using D = uint64_t;
+struct Step
+{
+    U pc_and_micro, step;
+    D lhs, rhs_or_before, old;
+};
+struct Instruction
+{
+    D b, c;
+    U target, ports, flags, bus;
+};
+struct Port
+{
+    U high[4], middle[3], low, value[4];
+};
+struct Cpu
+{
+    U fetch, previous, micro, more, pc, next_pc, step[2], next_step[2];
+    Port reads[3];
+    U write, after[4], target, b[2], c[2], fill_b, fill_c;
+    U cmp, branch, fixed, jalr, ext, ecall, sub, sign, eq, bus, narrow;
+    U mem, store, byte, half, dbl, sign_cmp, numeric;
+    U effect[13], scratch[7];
+    ByteSlot a, z;
+};
+static_assert(sizeof(Step) == 32 && sizeof(Instruction) == 32);
+static_assert(sizeof(Cpu) == 104 * sizeof(U) && offsetof(Cpu, a) == 96 * sizeof(U));
+static_assert(offsetof(Cpu, effect) == 76 * sizeof(U) && offsetof(Cpu, scratch) == 89 * sizeof(U));
+
+__device__ U limb(D value, U index) { return uint16_t(value >> (16 * index)); }
+
+__device__ void limbs(U *out, D value)
+{
+#pragma unroll
+    for (U j = 0; j < 4; ++j)
+        out[j] = limb(value, j);
 }
 
-extern "C" cudaError_t native_cpu_expand(const Record *records, U count, const Rom *rom, Spec spec,
-                                         const U *tile_prefix, const uint64_t *columns, uint8_t *output,
-                                         U *program_counts, U *byte_counts, bool has_padding,
-                                         cudaStream_t stream)
+__device__ void port(Port &read, U packed, D value)
+{
+    const U id = packed & 31;
+    read.high[0] = (packed & 32) && id < 16;
+    read.high[1] = (packed & 32) && id >= 16;
+#pragma unroll
+    for (U j = 0; j < 3; ++j)
+        read.middle[j] = (id >> (3 - j)) & 1;
+    read.low = id & 1;
+    limbs(read.value, value);
+}
+
+__device__ void decode(Cpu &r, Instruction ins)
+{
+    r.fetch = r.pc;
+    r.target = ins.target;
+    word(r.b, U(ins.b));
+    word(r.c, U(ins.c));
+    r.fill_b = (ins.b >> 32) != 0;
+    r.fill_c = (ins.c >> 32) != 0;
+    r.bus = ins.bus;
+    const U flags = ins.flags;
+    r.cmp = flags & 1;
+    r.branch = flags >> 1 & 1;
+    r.fixed = flags >> 2 & 1;
+    r.jalr = flags >> 3 & 1;
+    r.ext = flags >> 4 & 1;
+    r.ecall = flags >> 5 & 1;
+    r.sub = flags >> 6 & 1;
+    r.sign = flags >> 7 & 1;
+    r.eq = flags >> 8 & 1;
+    r.narrow = flags >> 9 & 1;
+    r.mem = flags >> 10 & 1;
+    r.store = flags >> 11 & 1;
+    r.byte = flags >> 12 & 1;
+    r.half = flags >> 13 & 1;
+    r.dbl = flags >> 14 & 1;
+    r.write = flags >> 15 & 1;
+}
+
+__device__ void compare_words(Cpu &r, D lhs, D rhs, U *bytes)
+{
+    U x = limb(lhs, 0), y = limb(rhs, 0);
+#pragma unroll
+    for (U i = 0; i < 4; ++i)
+    {
+        const U a = limb(lhs, i), b = limb(rhs, i);
+        r.scratch[i] = difference(a, b);
+        if (i == 0)
+            r.effect[0] = a == b;
+        else
+            r.scratch[3 + i] = a == b;
+        if (a != b)
+        {
+            x = a;
+            y = b;
+        }
+    }
+    r.effect[2] = x;
+    r.effect[3] = y;
+    r.effect[5] = (lhs >> 32) == (rhs >> 32);
+    r.effect[6] = (lhs >> 16) == (rhs >> 16);
+    r.effect[11] = lhs == rhs;
+    const bool lt = r.sign ? int64_t(lhs) < int64_t(rhs) : lhs < rhs;
+    r.effect[12] = r.branch && ((r.eq ? lhs == rhs : lt) ^ r.sub);
+    if (r.eq)
+        return;
+    r.effect[4] = lt;
+    if (r.sign && (lhs >> 48) != (rhs >> 48))
+    {
+        const U lo = lt ? x : y, hi = lt ? y : x;
+        r.sign_cmp = 1;
+        r.effect[7] = lo >> 15;
+        r.effect[8] = hi >> 15;
+        r.effect[9] = lo;
+        r.effect[10] = hi;
+        r.a = {1, lo >= 32768 ? lo - 32768 : hi, 15, 0};
+        r.z = {1, (lo ^ hi) & 32768 ? hi : hi - lo - 1, 15, 0};
+        if (bytes)
+        {
+            count_byte(bytes, r.a, BitRange);
+            count_byte(bytes, r.z, BitRange);
+        }
+    }
+    else
+    {
+        r.a = {1, lt ? y - x - 1 : x - y, 0, 0};
+        if (bytes)
+            count_byte(bytes, r.a, U16Range);
+    }
+}
+
+__device__ void cell(Cpu &r, D address, D saved, D source, U *bytes)
+{
+    const U offset = U(address) & 7, shift = 8 * offset;
+    const D before = r.store && r.dbl ? 0 : saved;
+    D after = before;
+    if (r.store)
+    {
+        const D mask = r.dbl ? ~D(0) : r.byte ? 255u : r.half ? 65535u : 0xffffffffu;
+        after = (before & ~(mask << shift)) | ((source & mask) << shift);
+    }
+    r.scratch[4] = offset >> 1 & 1;
+    r.scratch[5] = offset >> 2;
+    r.effect[1] = uint16_t(address) & ~7u;
+    r.effect[2] = limb(address, 1);
+    r.effect[3] = limb(address, 2);
+    r.effect[4] = r.store * (1 + r.dbl);
+    limbs(r.effect + 5, before);
+    limbs(r.effect + 9, after);
+    if (r.dbl)
+        return;
+    if (r.byte || r.half)
+        r.scratch[6] = offset >= 6;
+    if (r.byte)
+    {
+        r.a = {1, uint8_t(before >> shift), 8, 0};
+        r.z = {1, uint8_t(before >> (8 * (offset ^ 1))), 8, 0};
+        if (bytes)
+        {
+            count_byte(bytes, r.a, BitRange);
+            count_byte(bytes, r.z, BitRange);
+        }
+    }
+    else
+    {
+        if (!r.half)
+            r.scratch[6] = limb(after, offset / 2);
+        const U high = limb(after, offset / 2 + !r.half);
+        if (r.sign && !r.store)
+        {
+            r.a = {1, high & 32767, 15, 0};
+            r.z.a1 = high >> 15;
+            if (bytes)
+                count_byte(bytes, r.a, BitRange);
+        }
+        else
+            r.a.a1 = high;
+    }
+}
+
+__device__ D sext32(U x) { return D(int64_t(int32_t(x))); }
+
+// Unsigned magnitudes keep MIN / -1 well-defined, including the W forms.
+template <class T> __device__ T quotient_or_remainder(T x, T y, bool signed_op, bool rem)
+{
+    if (!y)
+        return rem ? x : ~T(0);
+    const bool nx = signed_op && (x >> (8 * sizeof(T) - 1));
+    const bool ny = signed_op && (y >> (8 * sizeof(T) - 1));
+    const T a = nx ? -x : x, b = ny ? -y : y;
+    const T q = a / b;
+    const T magnitude = rem ? a - q * b : q;
+    return (rem ? nx : nx != ny) ? -magnitude : magnitude;
+}
+
+// The external bus carries the RV64 opcode. The ALU writer counts the byte lookups.
+__device__ D external_result(U op, D x, D y)
+{
+    switch (op)
+    {
+    case 2: return x ^ y;
+    case 3: return x | y;
+    case 4: return x & y;
+    case 5: return x << (y & 63);
+    case 6: return x >> (y & 63);
+    case 7: return D(int64_t(x) >> (y & 63));
+    case 10: return x * y;
+    case 11: return D(__mul64hi(int64_t(x), int64_t(y)));
+    case 12: return __umul64hi(x, y);
+    case 13: return __umul64hi(x, y) - ((x >> 63) ? y : 0);
+    case 14:
+    case 15:
+    case 16:
+    case 17: return quotient_or_remainder(x, y, !(op & 1), op >= 16);
+    case 41: return sext32(U(x) << (y & 31));
+    case 42: return sext32(U(x) >> (y & 31));
+    case 43: return sext32(U(int32_t(x) >> (y & 31)));
+    case 44: return sext32(U(x) * U(y));
+    case 47:
+    case 48:
+    case 49:
+    case 50: return sext32(quotient_or_remainder(U(x), U(y), op & 1, op >= 49));
+    default: __trap(); return 0;
+    }
+}
+
+template <bool Full> __device__ D arithmetic(Cpu &r, D lhs, D rhs, const Step &input, U *bytes)
+{
+    const D out = r.sub ? lhs - rhs : lhs + rhs;
+    U carry = 0;
+#pragma unroll
+    for (U j = 0; j < 4; ++j)
+    {
+        const U x = limb(lhs, j), y = limb(rhs, j);
+        carry = r.sub ? x < y + carry : x + y + carry >= 65536;
+        if (!r.narrow || j < 2)
+            r.scratch[j] = carry;
+    }
+    if (r.mem)
+    {
+        const D saved = input.rhs_or_before;
+        cell(r, out, saved, input.old, bytes);
+        if (r.store)
+            return input.old;
+        const D v = saved >> (8 * (U(out) & 7));
+        if (r.dbl)
+            return v;
+        if (r.byte)
+            return r.sign ? D(int8_t(v)) : uint8_t(v);
+        if (r.half)
+            return r.sign ? D(int16_t(v)) : uint16_t(v);
+        return r.sign ? sext32(U(v)) : U(v);
+    }
+    const U low = limb(out, 0), high = limb(out, 1);
+    r.a = {1, low, 0, 0};
+    r.z = {1, high, 0, 0};
+    if (r.jalr)
+    {
+        r.scratch[4] = low & 1;
+        r.a = {1, low >> 2, 14, 0};
+    }
+    else if (r.narrow)
+    {
+        r.scratch[4] = high >> 15;
+        r.z = {1, high & 32767, 15, 0};
+    }
+    else
+    {
+        r.effect[0] = limb(out, 2);
+        r.effect[1] = limb(out, 3);
+        if (!Full && bytes)
+        {
+            count_hit(bytes, slot(r.effect[0], U16Range));
+            count_hit(bytes, slot(r.effect[1], U16Range));
+        }
+    }
+    if (bytes)
+    {
+        count_byte(bytes, r.a, r.jalr ? BitRange : U16Range);
+        count_byte(bytes, r.z, r.narrow ? BitRange : U16Range);
+    }
+    if (r.jalr)
+        return (D(r.pc) + 1) * 4;
+    return r.narrow ? sext32(U(out)) : out;
+}
+
+template <bool Full>
+__global__ void cpu_rows(const Step *records, U n, const Instruction *rom, Spec spec,
+                         const D *columns, uint8_t *data, U *program, U *bytes)
+{
+    const U i = blockIdx.x * BLOCK + threadIdx.x;
+    Cpu r{};
+    if (i < n)
+    {
+        const Step input = records[i];
+        r.pc = input.pc_and_micro >> 2;
+        r.previous = 1;
+        if constexpr (!Full)
+        {
+            r.micro = input.pc_and_micro & 1;
+            word(r.step, input.step);
+            if (bytes)
+                count_hit(bytes, slot(uint16_t(input.step), U16Range));
+        }
+        if (r.micro)
+        {
+            r.next_pc = r.pc + 1;
+            port(r.reads[0], 32 + 12, input.lhs);
+            port(r.reads[1], 32 + 13, input.rhs_or_before);
+            limbs(r.effect, input.lhs);
+            limbs(r.effect + 4, input.rhs_or_before);
+        }
+        else
+        {
+            const U index = r.pc - (spec.pc_base >> 2);
+            const Instruction ins = rom[index];
+            decode(r, ins);
+            if (program)
+                count_hit(program, index);
+            const D x = ins.ports & 32 ? input.lhs : ins.b;
+            const D y = ins.ports & (32 << 6) ? input.rhs_or_before : ins.c;
+            const D old = r.ecall ? U(input.old) : input.old;
+            port(r.reads[0], ins.ports | 32, ins.ports & 32 ? x : 0);
+            port(r.reads[1], (ins.ports >> 6) | 32, ins.ports & (32 << 6) ? y : 0);
+            port(r.reads[2], ins.ports >> 12, old);
+            D result;
+            r.next_pc = i + 1 < n ? records[i + 1].pc_and_micro >> 2 : spec.end_pc >> 2;
+            if (r.cmp || r.branch)
+            {
+                compare_words(r, r.branch ? old : x, r.branch ? x : y, bytes);
+                result = r.branch ? old : r.effect[4];
+            }
+            else if (r.ext || r.ecall)
+            {
+                const U code = r.ecall ? uint16_t(old) : ins.target;
+                // HINT_LEN (0xf0) is the only ECALL that changes x5.
+                result =
+                    r.ecall
+                        ? (old == 0xf0 ? sext32(U(input.old >> 32)) : old)
+                        : (ins.bus == 23
+                               ? (code == 1 ? D(int8_t(input.rhs_or_before >> (8 * (U(x + y) & 7))))
+                                            : old)
+                               : external_result(code, x, y));
+                r.effect[0] = code;
+                limbs(r.effect + 1, x);
+                limbs(r.effect + 5, y);
+                limbs(r.effect + 9, result);
+                if (r.ecall)
+                {
+                    r.numeric = code >> 8;
+                    r.more = code == spec.u256_code;
+                    r.scratch[0] = code;
+                    r.scratch[1] = difference(code, spec.u256_code);
+                    r.scratch[4] = code == 0;
+                    r.a = {1, uint8_t(code), 8, 0};
+                    if (bytes)
+                        count_byte(bytes, r.a, BitRange);
+                }
+            }
+            else if (r.fixed)
+            {
+                // A copy reads its real left register. Static constants
+                // have either an immediate left operand or an x0 read.
+                result = ins.b + (ins.ports & 32 ? input.lhs : 0) + (D(r.sign) << 32);
+            }
+            else
+            {
+                result = arithmetic<Full>(r, x, y, input, bytes);
+            }
+            // Branch/store rows carry their old register even without a write.
+            // x0 is always zero, including on discarded ALU, load and jump results.
+            limbs(r.after, r.write ? result : old);
+        }
+        if constexpr (!Full)
+            word(r.next_step, input.step + !r.more);
+    }
+    // Non-comparison rows put only 0/1 carries or ECALL denominators here.
+    invert_pair(r.scratch[0], r.scratch[1]);
+    invert_pair(r.scratch[2], r.scratch[3]);
+    if constexpr (Full)
+    {
+        // Only real primary rows enter this layout. Transform after using
+        // the original selectors for the instruction and Byte counts.
+        r.ext = r.ext + r.mem + r.ecall;
+        r.fixed = 1 - r.fixed - r.cmp - r.branch - r.jalr - r.ext;
+    }
+    else
+    {
+        // Ordinary column 60 stores the add family after executing the
+        // instruction. Micro rows have no old port. Padding stays zero.
+        const U primary = r.reads[2].high[0] + r.reads[2].high[1];
+        r.fixed = primary - r.fixed - r.cmp - r.branch - r.jalr - r.ext - r.mem - r.ecall;
+    }
+    const U active = __ballot_sync(0xffffffffu, i < n);
+    if (i < n)
+        pack<Full>(i, r, columns, data, active);
+}
+
+__global__ void cpu_tail(U n, Spec spec, const D *columns, uint8_t *data)
+{
+    Cpu r{};
+    r.pc = r.next_pc = spec.end_pc >> 2;
+    word(r.step, spec.end_step);
+    word(r.next_step, spec.end_step);
+    r.previous = 1;
+    pack<false, true>(n, r, columns, data);
+    r.previous = 0;
+    pack<false, true>(n + 1, r, columns, data);
+}
+} // namespace packet64
+
+extern "C" cudaError_t native_cpu_expand64(const packet64::Step *records, U n,
+                                           const packet64::Instruction *rom, Spec spec,
+                                           const uint64_t *columns, uint8_t *data, U *program,
+                                           U *bytes, bool padded, cudaStream_t stream)
 {
     if (spec.full)
     {
-        expand_rows<true><<<tiles(count), BLOCK, 0, stream>>>(records, count, rom, spec, nullptr, columns,
-                                                              output, program_counts, byte_counts);
+        packet64::cpu_rows<true>
+            <<<tiles(n), BLOCK, 0, stream>>>(records, n, rom, spec, columns, data, program, bytes);
         return cudaGetLastError();
     }
-    expand_rows<false><<<tiles(count), BLOCK, 0, stream>>>(records, count, rom, spec, tile_prefix, columns,
-                                                           output, program_counts, byte_counts);
+    packet64::cpu_rows<false>
+        <<<tiles(n), BLOCK, 0, stream>>>(records, n, rom, spec, columns, data, program, bytes);
     const auto status = cudaGetLastError();
-    if (status != cudaSuccess || !has_padding)
+    if (status != cudaSuccess || !padded)
         return status;
-    padding<<<1, 1, 0, stream>>>(count, spec, columns, output);
+    packet64::cpu_tail<<<1, 1, 0, stream>>>(n, spec, columns, data);
     return cudaGetLastError();
 }
 
-extern "C" cudaError_t native_alu_expand(const AluRecord *records, U count, U family, U lanes,
-                                         const uint64_t *columns, uint8_t *output, U *counts,
-                                         cudaStream_t stream)
+// Each AluFamily writes the column layout of its matching AIR in rv64-air/src/alu.
+namespace packet64
 {
-    const U grid = tiles(((count + lanes - 1) / lanes + 1) * lanes);
-    if (family == 0)
-        expand_alu<bitwise_row><<<grid, BLOCK, 0, stream>>>(records, count, lanes, columns, output, counts);
-    else if (family == 1)
-        expand_alu_shared<<<grid, BLOCK, 0, stream>>>(records, count / lanes, lanes, columns, output, counts);
-    else
-        expand_alu<mul_row><<<grid, BLOCK, 0, stream>>>(records, count, lanes, columns, output, counts);
-    return cudaGetLastError();
+struct Operation
+{
+    U step, op;
+    D lhs, rhs;
+};
+struct Logic
+{
+    U active, step[2], opcode, a[8], b[8], c[8];
+};
+struct Direction
+{
+    U split[17], left[4], right[4], left_w[2], right_w[2], sra, sra_w;
+};
+struct Shift
+{
+    U active, step[2], b[4], right[4], q, sign_low, neg, result_sign;
+    U quotient[4], remainder[4], result[4];
+};
+struct Product
+{
+    U step[2], op[5], x[8], y[8], result[4], other[4], carry[8], x_msb, y_msb;
+};
+struct Division
+{
+    U active, step[2], op[8], x[4], y[4], x_msb[2], y_msb[2], x_neg, y_neg;
+    U dividend[4], divisor[8], abs_carry[2][3], quotient[8], remainder[4], carry[7];
+    U inverse, zero, nonzero, div_zero, negative, result[4], result_carry[4], delta, flags[3], sign;
+};
+static_assert(sizeof(Operation) == 24);
+static_assert(sizeof(Logic) == 28 * sizeof(U) && sizeof(Product) == 41 * sizeof(U));
+static_assert(sizeof(Direction) == 31 * sizeof(U) && sizeof(Shift) == 27 * sizeof(U));
+static_assert(sizeof(Division) == 80 * sizeof(U) && offsetof(Division, inverse) == 62 * sizeof(U));
+
+__device__ void range(U *counts, U value, U bits = 16)
+{
+    if (counts)
+        count_hit(counts,
+                  bits == 16 ? slot(value, U16Range) : slot((1u << bits) + value, BitRange));
 }
 
-extern "C" cudaError_t native_fixed256_expand(const void *input, U count, U code, const uint64_t *columns,
-                                              uint8_t *output, U *counts, cudaStream_t stream)
+__device__ void octets(U *out, D value, U *counts)
 {
-    const U grid = tiles(count + 1);
-    const auto *records = static_cast<const Fixed256Record *>(input);
-    switch (code)
+#pragma unroll
+    for (U i = 0; i < 8; ++i)
+        out[i] = uint8_t(value >> (8 * i));
+    if (counts)
     {
-    case FixedCopy:
-        expand_fixed256<reverse_copy_row>
-            <<<grid, BLOCK, 0, stream>>>(records, count, columns, output, counts);
-        break;
-    case FixedMul:
-        expand_fixed256<multiply_low_row>
-            <<<grid, BLOCK, 0, stream>>>(records, count, columns, output, counts);
-        break;
-    case FixedSwap:
-        expand_fixed256<swap_row><<<grid, BLOCK, 0, stream>>>(records, count, columns, output, counts);
-        break;
-    case FixedAdd:
-        expand_fixed256<add_sub_cmp_row><<<grid, BLOCK, 0, stream>>>(records, count, columns, output, counts);
-        break;
-    case FixedEq:
-        expand_fixed256<eq_is_zero_row><<<grid, BLOCK, 0, stream>>>(records, count, columns, output, counts);
-        break;
-    case FixedDivRem:
-        expand_fixed256<divrem256_row><<<grid, BLOCK, 0, stream>>>(
-            static_cast<const DivRem256Record *>(input), count, columns, output, counts);
-        break;
-    case FixedShl:
-        expand_fixed256<shift256_row><<<grid, BLOCK, 0, stream>>>(records, count, columns, output, counts);
-        break;
-    default:
+#pragma unroll
+        for (U i = 0; i < 8; i += 2)
+            count_pair(counts, U8Range, out[i], out[i + 1]);
+    }
+}
+
+__device__ Logic logic(Operation input, U *counts)
+{
+    Logic row{};
+    row.active = 1;
+    row.opcode = input.op;
+    const D result = input.op == XorByte  ? input.lhs ^ input.rhs
+                     : input.op == OrByte ? input.lhs | input.rhs
+                                          : input.lhs & input.rhs;
+    octets(row.a, result, nullptr);
+    octets(row.b, input.lhs, nullptr);
+    octets(row.c, input.rhs, nullptr);
+    if (counts)
+    {
+#pragma unroll
+        for (U k = 0; k < 8; ++k)
+            count_pair(counts, input.op, row.b[k], row.c[k]);
+    }
+    return row;
+}
+
+__global__ void shifts(const Operation *records, U n, const D *columns, uint8_t *out, U *counts)
+{
+    const U i = blockIdx.x * BLOCK + threadIdx.x;
+    const U row = i / 4, lane = i % 4;
+    if (row > n / 4)
+        return;
+    Shift value{};
+    Direction head{};
+    if (i < n)
+    {
+        const Operation input = records[i];
+        // The replay bucket writer fills only the suffix of a partial row with PADDING.
+        if (input.op != 0xffffffffu)
+        {
+            const bool narrow = input.op >= 3, left = input.op % 3 == 0, sign = input.op % 3 == 2;
+            const U amount = U(input.rhs) & (narrow ? 31 : 63);
+            const U whole = amount / 16, split = left ? 16 - amount % 16 : amount % 16;
+            if (!lane)
+            {
+                head.split[split] = 1;
+                if (narrow)
+                {
+                    if (left)
+                        head.left_w[whole] = 1;
+                    else
+                        head.right_w[whole] = 1;
+                    head.sra_w = sign;
+                }
+                else
+                {
+                    if (left)
+                        head.left[whole] = 1;
+                    else
+                        head.right[whole] = 1;
+                    head.sra = sign;
+                }
+            }
+            value.active = 1;
+            word(value.step, input.step);
+            limbs(value.b, input.lhs);
+            limbs(value.right, input.rhs);
+            value.q = uint16_t(input.rhs) >> (narrow ? 5 : 6);
+            range(counts, value.q, narrow ? 11 : 10);
+            const U top = sign ? limb(input.lhs, narrow ? 1 : 3) : 0;
+            value.sign_low = top & 32767;
+            value.neg = top >> 15;
+            range(counts, value.sign_low, 15);
+#pragma unroll
+            for (U k = 0; k < 4; ++k)
+            {
+                value.quotient[k] = value.b[k] >> split;
+                value.remainder[k] = value.b[k] & ((1u << split) - 1);
+                range(counts, value.quotient[k], 16 - split);
+                range(counts, value.remainder[k], split);
+            }
+            const D x = !narrow ? input.lhs : sign ? D(int32_t(input.lhs)) : D(U(input.lhs));
+            const D shifted = left ? x << amount : sign ? D(int64_t(x) >> amount) : x >> amount;
+            const D result = narrow ? D(int32_t(shifted)) : shifted;
+            limbs(value.result, result);
+            value.result_sign = value.result[1] >> 15;
+            range(counts, value.result[1] & 32767, 15);
+        }
+    }
+    if (!lane)
+        pack(row, head, columns, out);
+    pack(row, value, columns + 31 + lane * 27, out);
+}
+
+// Both multiplication and unsigned magnitude division constrain the full
+// product with radix-256 diagonals and radix-65536 carries.
+__device__ void diagonals(U *coeff, const U *x, const U *y)
+{
+#pragma unroll
+    for (U i = 0; i < 8; ++i)
+    {
+#pragma unroll
+        for (U j = 0; j < 8; ++j)
+            coeff[i + j] += x[i] * y[j];
+    }
+}
+
+__device__ Product product(Operation input, U *counts)
+{
+    Product r{};
+    r.op[input.op] = 1;
+    const bool narrow = input.op == 4, signed_x = input.op == 1 || input.op == 3;
+    octets(r.x, input.lhs, counts);
+    octets(r.y, input.rhs, counts);
+    r.x_msb = r.x[7] >> 7;
+    r.y_msb = r.y[7] >> 7;
+    if (signed_x && counts)
+        count_pair(counts, U8Range, (r.x[7] & 127) << 1, (r.y[7] & 127) << 1);
+    U coeff[16]{};
+    diagonals(coeff, r.x, r.y);
+    U x_sum = 0, y_sum = 0, carry = 0;
+#pragma unroll
+    for (U i = 0; i < 8; ++i)
+    {
+        x_sum += r.x[i];
+        y_sum += r.y[i];
+        coeff[8 + i] += 255 * ((signed_x && r.x_msb) * y_sum + (input.op == 1 && r.y_msb) * x_sum);
+    }
+#pragma unroll
+    for (U i = 0; i < 8; ++i)
+    {
+        if (narrow && i > 1)
+            continue;
+        const U sum = coeff[2 * i] + 256 * coeff[2 * i + 1] + carry;
+        r.carry[i] = carry = sum >> 16;
+        range(counts, carry, 12);
+        const U part = uint16_t(sum);
+        if (narrow || ((i < 4) == (input.op == 0)))
+            r.result[i % 4] = part;
+        else
+            r.other[i % 4] = part;
+        if (narrow && i == 1)
+        {
+            r.x_msb = part >> 15;
+            r.result[2] = r.result[3] = r.x_msb * 65535;
+            range(counts, part & 32767, 15);
+        }
+        else
+            range(counts, part);
+    }
+    return r;
+}
+
+__device__ D magnitude(D bits, bool narrow, bool sign, U *raw, U *high, U &negative, U *carries,
+                       U *counts)
+{
+    const D value = narrow ? U(bits) : bits;
+    negative = sign && ((value >> (narrow ? 31 : 63)) != 0);
+    U prefix = 0;
+#pragma unroll
+    for (U i = 0; i < 4; ++i)
+    {
+        const U part = limb(bits, i);
+        raw[i] = (i & 1) ? part & 32767 : part;
+        if (i & 1)
+            high[i / 2] = part >> 15;
+        range(counts, raw[i], (i & 1) ? 15 : 16);
+        prefix |= part;
+        if (i < 3)
+            carries[i] = negative && prefix && (!narrow || i < 2);
+    }
+    const D absolute = negative ? D(0) - value : value;
+    return narrow ? U(absolute) : absolute;
+}
+
+__device__ Division divide(Operation input, U *counts)
+{
+    Division r{};
+    r.active = 1;
+    r.op[input.op] = 1;
+    const bool narrow = input.op >= 4, sign = !(input.op & 1), div = !(input.op & 2);
+    const D x = magnitude(input.lhs, narrow, sign, r.x, r.x_msb, r.x_neg, r.abs_carry[0], counts);
+    const D y = magnitude(input.rhs, narrow, sign, r.y, r.y_msb, r.y_neg, r.abs_carry[1], counts);
+    const D q = y ? x / y : 0, rem = x - q * y;
+    r.zero = !y;
+    r.nonzero = y != 0;
+    r.div_zero = div && !y;
+    limbs(r.dividend, x);
+    limbs(r.remainder, rem);
+    octets(r.divisor, y, counts);
+    octets(r.quotient, q, counts);
+    U sum = 0, index = 0;
+#pragma unroll
+    for (U j = 0; j < 4; ++j)
+    {
+        sum += limb(y, j);
+        if (r.remainder[j] != limb(y, j))
+            index = j;
+        range(counts, r.dividend[j]);
+        range(counts, r.remainder[j]);
+    }
+    if (y)
+    {
+        r.inverse = invert(sum);
+        r.delta = limb(y, index) - limb(rem, index) - 1;
+#pragma unroll
+        for (U j = 0; j < 3; ++j)
+            r.flags[j] = index == j + 1;
+        // FieldLtU16<3> supplies a little-endian BitVec event (opcode 8).
+        if (counts)
+            count_pair(counts, 8, (1u << index) >> 1, 0);
+        range(counts, r.delta);
+    }
+    r.negative = div ? y && r.x_neg != r.y_neg : r.x_neg;
+    const D absolute = div ? q : rem;
+    const D result = r.div_zero ? ~D(0) : r.negative ? D(0) - absolute : absolute;
+    limbs(r.result, narrow ? D(int32_t(result)) : result);
+    r.sign = r.result[1] >> 15;
+    U prefix = 0;
+#pragma unroll
+    for (U j = 0; j < 4; ++j)
+    {
+        prefix |= r.result[j];
+        r.result_carry[j] = prefix != 0;
+        if (j == 1)
+            range(counts, r.result[j] & 32767, 15);
+        else
+            range(counts, r.result[j]);
+    }
+    U coeff[16]{};
+    diagonals(coeff, r.quotient, r.divisor);
+    U carry = 0;
+#pragma unroll
+    for (U j = 0; j < 7; ++j)
+    {
+        carry =
+            (coeff[2 * j] + 256 * coeff[2 * j + 1] + carry + (j < 4 ? r.remainder[j] : 0)) >> 16;
+        r.carry[j] = carry;
+        range(counts, carry, 11);
+    }
+    return r;
+}
+
+template <auto Make>
+__global__ void lanes(const Operation *records, U n, U width, const D *columns, uint8_t *out,
+                      U *counts)
+{
+    const U i = blockIdx.x * BLOCK + threadIdx.x;
+    if (i >= ((n + width - 1) / width + 1) * width)
+        return;
+    using Cells = decltype(Make(Operation{}, nullptr));
+    Cells value{};
+    if (i < n)
+    {
+        value = Make(records[i], counts);
+        word(value.step, records[i].step);
+    }
+    pack(i / width, value, columns + (i % width) * (sizeof(Cells) / sizeof(U)), out);
+}
+
+// Each ByteMem event contains four words: a packed step/tag/offset, the base address,
+// the register after execution, and the cell before the access.
+struct ByteMemory
+{
+    U v[36];
+};
+__global__ void byte_mem_lanes(const D *events, U n, const D *columns, uint8_t *out, U *counts)
+{
+    const U i = blockIdx.x * BLOCK + threadIdx.x;
+    if (i >= ((n + 1) / 2 + 1) * 2)
+        return;
+    ByteMemory row{};
+    U *r = row.v;
+    if (i < n)
+    {
+        const D *ev = events + 4 * i;
+        const D header = ev[0], base = ev[1], reg = ev[2], before = ev[3];
+        const U op = uint16_t(header >> 32);
+        const bool store = op == 3;
+        const D imm = D(int16_t(header >> 48)), addr = base + imm;
+        const U offset = U(addr) & 7, shift = offset * 8;
+        const D after = store ? (before & ~(D(255) << shift)) | (D(uint8_t(reg)) << shift) : before;
+        r[0] = op == 1;
+        r[1] = op == 2;
+        r[2] = store;
+        r[3] = uint16_t(header);
+        r[4] = uint16_t(header >> 16);
+        limbs(r + 5, base);
+        r[9] = uint16_t(imm);
+        r[10] = imm >> 63;
+        limbs(r + 11, reg);
+        U carry = 0;
+#pragma unroll
+        for (U j = 0; j < 4; ++j)
+        {
+            carry = (r[5 + j] + limb(imm, j) + carry) >> 16;
+            r[15 + j] = carry;
+        }
+        r[19] = offset & 1;
+        r[20] = (offset >> 1) & 1;
+        r[21] = offset >> 2;
+        r[22] = offset >= 6;
+        limbs(r + 23, before);
+        limbs(r + 27, after);
+        const U pair = limb(before, offset / 2), old = uint8_t(before >> shift);
+        r[31] = uint8_t(pair);
+        r[32] = pair >> 8;
+        r[33] = store ? 0 : old >> 7;
+        r[34] = store ? uint8_t(reg) : old;
+        r[35] = store ? uint8_t(reg >> 8) : 0;
+        if (counts)
+        {
+            count_pair(counts, U8Range, r[31], r[32]);
+            count_pair(counts, store ? U8Range : MSB, r[34], r[35]);
+        }
+    }
+    pack(i / 2, row, columns + (i % 2) * 36, out);
+}
+
+struct HighLane
+{
+    U active, step[2], high[2];
+};
+static_assert(sizeof(HighLane) == 5 * sizeof(U));
+__global__ void high_lanes(const D *events, U n, const D *columns, uint8_t *out, U *counts)
+{
+    const U i = blockIdx.x * BLOCK + threadIdx.x;
+    if (i >= ((n + 7) / 8 + 1) * 8)
+        return;
+    HighLane r{};
+    if (i < n)
+    {
+        const D e = events[i];
+        r.active = 1;
+        word(r.step, U(e));
+        word(r.high, U(e >> 32));
+        range(counts, r.high[0]);
+        range(counts, r.high[1]);
+    }
+    pack(i / 8, r, columns + (i % 8) * 5, out);
+}
+} // namespace packet64
+
+extern "C" cudaError_t native_byte_mem_expand64(const uint64_t *events, U n,
+                                                const uint64_t *columns, uint8_t *out, U *counts,
+                                                cudaStream_t stream)
+{
+    if (!n || n > (2u << 21))
         return cudaErrorInvalidValue;
+    packet64::byte_mem_lanes<<<tiles(((n + 1) / 2 + 1) * 2), BLOCK, 0, stream>>>(events, n, columns,
+                                                                                 out, counts);
+    return cudaGetLastError();
+}
+
+extern "C" cudaError_t native_high_expand64(const uint64_t *events, U n, const uint64_t *columns,
+                                            uint8_t *out, U *counts, cudaStream_t stream)
+{
+    if (!n || n > (8u << 21))
+        return cudaErrorInvalidValue;
+    packet64::high_lanes<<<tiles(((n + 7) / 8 + 1) * 8), BLOCK, 0, stream>>>(events, n, columns,
+                                                                             out, counts);
+    return cudaGetLastError();
+}
+
+extern "C" cudaError_t native_alu_expand64(const packet64::Operation *records, U n, U family,
+                                           U width, const uint64_t *columns, uint8_t *out,
+                                           U *counts, cudaStream_t stream)
+{
+    if (width != (family == 3 ? 1 : 4))
+        return cudaErrorInvalidValue;
+    const U grid = tiles(((n + width - 1) / width + 1) * width);
+    switch (family)
+    {
+    case 0:
+        packet64::lanes<packet64::logic>
+            <<<grid, BLOCK, 0, stream>>>(records, n, width, columns, out, counts);
+        break;
+    case 1: packet64::shifts<<<grid, BLOCK, 0, stream>>>(records, n, columns, out, counts); break;
+    case 2:
+        packet64::lanes<packet64::product>
+            <<<grid, BLOCK, 0, stream>>>(records, n, width, columns, out, counts);
+        break;
+    case 3:
+        packet64::lanes<packet64::divide>
+            <<<grid, BLOCK, 0, stream>>>(records, n, width, columns, out, counts);
+        break;
+    default: return cudaErrorInvalidValue;
     }
     return cudaGetLastError();
 }
+
+#include "calls.cuh"

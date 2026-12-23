@@ -16,9 +16,9 @@ use prover_core::{
         hart_rows,
         proof::ProvingKey,
         raw::{BackendTrace, HostTrace, RowBacking},
-        rows::{PrepRows, RowSources},
+        rows::{self, PrepRows, RowSources},
         twist,
-        working_set::{Lease, LocalWorkspace, NativeAllocation, PhaseInventory, SourceWork},
+        working_set::{Lease, LocalWorkspace, NativeAllocation},
     },
     ir::{
         air::{AirSchema, ChipIdentity},
@@ -34,6 +34,8 @@ use prover_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Instant};
+
+const PACKED_COMMIT_HEADROOM_BYTES: usize = 128 << 20;
 
 #[derive(Default)]
 pub(super) struct LookupInventory {
@@ -76,7 +78,7 @@ pub struct Unit {
     pub ordinal: u64,
     pub facts: NativeCommitFacts,
     pub members: Vec<TailMember>,
-    pub registers: Option<rv32_air::cpu::RegistersProof>,
+    pub registers: Option<rv64_air::cpu::RegistersProof>,
     pub algebra: hart_rows::Proof,
     pub main: Vec<Vec<E>>,
     pub prep: Vec<Vec<E>>,
@@ -127,13 +129,13 @@ impl NativeCommitFacts {
 pub(super) struct GroupMember {
     pub ordinal: u64,
     pub facts: NativeCommitFacts,
-    pub registers: Option<rv32_air::cpu::RegistersProof>,
+    pub registers: Option<rv64_air::cpu::RegistersProof>,
     pub algebra: hart_rows::Proof,
     pub main: Vec<Vec<E>>,
 }
 
 pub(super) struct Cohort {
-    pub profile: Profile,
+    pub role: GroupRole,
     pub members: Vec<GroupMember>,
     pub auxiliary_strides: Vec<Vec<E>>,
     pub opening: Arc<OpeningProof<S>>,
@@ -162,9 +164,50 @@ pub(super) fn physical_root<T: Sync>(
     )
 }
 
-/// A shared reader has a statically ordered profile at every port.
-pub(super) fn shared_profiles(profile: Profile, members: usize) -> Option<Vec<Profile>> {
-    (2..=max_shared_members(profile)).contains(&members).then(|| vec![profile; members])
+/// The prepared reader fixes each port's profile. A WideHigh/ByteMem pair
+/// therefore needs its own role even when a uniform group also has two ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum GroupRole {
+    Uniform(Profile),
+    HighByte,
+}
+
+impl GroupRole {
+    pub fn profiles(self, count: usize) -> Option<Vec<Profile>> {
+        match self {
+            Self::Uniform(profile) if (2..=max_shared_members(profile)).contains(&count) => {
+                Some(vec![profile; count])
+            }
+            Self::HighByte if count == 2 => Some(vec![Profile::WideHigh, Profile::ByteMem]),
+            _ => None,
+        }
+    }
+
+    pub fn catalog_tag(self) -> u8 {
+        // SharedFragment reserves a tag outside the range of individual leaf profiles.
+        const HIGH_BYTE_TAG: u8 = u8::MAX;
+        const _: () =
+            assert!(prover_core::schema::manifest::profile::COUNT < HIGH_BYTE_TAG as usize);
+        match self {
+            Self::Uniform(profile) => profile as u8,
+            Self::HighByte => HIGH_BYTE_TAG,
+        }
+    }
+
+    fn from_order(first: Profile, last: Profile) -> Option<Self> {
+        match (first, last) {
+            (Profile::WideHigh, Profile::ByteMem) => Some(Self::HighByte),
+            _ if first == last => Some(Self::Uniform(first)),
+            _ => None,
+        }
+    }
+
+    fn consecutive(self, left: u64, right: u64) -> bool {
+        match self {
+            Self::Uniform(_) => left.checked_add(1) == Some(right),
+            Self::HighByte => left.is_multiple_of(2) && right == 0,
+        }
+    }
 }
 
 pub(super) fn max_shared_members(profile: Profile) -> usize {
@@ -172,7 +215,9 @@ pub(super) fn max_shared_members(profile: Profile) -> usize {
         Profile::Cpu => 6,
         Profile::SortedRam => 2,
         Profile::RamOrigin | Profile::KeccakRounds => 4,
-        Profile::Shift | Profile::Bitwise | Profile::Mul => 2,
+        Profile::Shift | Profile::WideHigh | Profile::ByteMem | Profile::Bitwise | Profile::Mul => {
+            2
+        }
         Profile::ReverseCopy32 | Profile::Uint256MulLo => 2,
         _ => 1,
     }
@@ -182,7 +227,7 @@ pub(crate) struct Pending<B: CoreBackend> {
     pub facts: NativeCommitFacts,
     pub members: Vec<TailMember>,
     pub committed_at: Instant,
-    pub byte_counts: Vec<(u8, rv32::byte::ByteCounts)>,
+    pub byte_counts: Vec<(u8, rv64::byte::ByteCounts)>,
     pub profile: Profile,
     pub ordinal: u64,
     pub(super) register_cuts: Option<[twist::Cut<F>; 2]>,
@@ -201,10 +246,21 @@ pub(super) struct MainRows<B: CoreBackend> {
     traces: Vec<(String, BackendTrace<B::Resident>)>,
     public: Vec<F>,
     preprocessing: Vec<(ChipIdentity, prover_core::engine::backend::OriginalMatrix)>,
-    byte_counts: Option<rv32::byte::ByteCounts>,
+    byte_counts: Option<rv64::byte::ByteCounts>,
     byte_scope: u8,
     allocation: Option<NativeAllocation>,
     raw_owner: Option<Arc<Lease>>,
+}
+
+fn log_main_cost(profile: Profile, ordinal: u64, commit_start: Instant, park_start: Instant) {
+    if prover_core::diag_enabled() {
+        tracing::debug!(
+            target: "zkdtvm::diagnostics",
+            "MAIN_COST profile={profile:?} ordinal={ordinal} commit_ns={} park_ns={}",
+            park_start.duration_since(commit_start).as_nanos(),
+            park_start.elapsed().as_nanos(),
+        );
+    }
 }
 
 fn compact_geometry(profile: Profile) -> CompactGeometry {
@@ -263,33 +319,33 @@ impl<B: CoreBackend> MainRows<B> {
         materialize: impl FnOnce(
             Option<&Arc<Lease>>,
         ) -> Result<
-            (Vec<(String, BackendTrace<B::Resident>)>, Vec<F>, Option<rv32::byte::ByteCounts>),
+            (Vec<(String, BackendTrace<B::Resident>)>, Vec<F>, Option<rv64::byte::ByteCounts>),
             &'static str,
         >,
     ) -> Result<Self, &'static str> {
-        let (names, heights): (Vec<_>, Vec<_>) = shapes.iter().cloned().unzip();
+        let reserve_start = Instant::now();
         let allocation = machine
-            .reserve_native(&names, &heights, key, external_preprocessing, |_| false, packed)
+            .reserve_native(shapes, key, external_preprocessing, packed)
             .map_err(|error| {
                 tracing::error!("{error}");
                 "native Main workspace capacity"
             })?;
-        let raw_owner = allocation
-            .as_ref()
-            .map(|w| {
-                let bytes = shapes
-                    .iter()
-                    .map(|(name, height)| {
-                        let chip = machine.chips.iter().find(|chip| chip.name() == *name).unwrap();
-                        chip.terminal_program().main_width
-                            * ((1 << height) + 2 * usize::from(packed))
-                            * size_of::<F>()
-                    })
-                    .sum();
-                w.lease.split(bytes).map_err(|_| "native Main raw ownership")
-            })
-            .transpose()?;
+        let (allocation, raw_owner) = if let Some((allocation, bytes)) = allocation {
+            let raw = allocation.lease.split(bytes).map_err(|_| "native Main raw ownership")?;
+            (Some(allocation), Some(raw))
+        } else {
+            (None, None)
+        };
+        let write_start = Instant::now();
         let (mut traces, public, byte_counts) = materialize(raw_owner.as_ref().filter(|_| packed))?;
+        if prover_core::diag_enabled() {
+            tracing::debug!(
+                target: "zkdtvm::diagnostics",
+                "MAIN_ROWS profile={profile:?} ordinal={ordinal} reserve_ns={} witness_ns={}",
+                write_start.duration_since(reserve_start).as_nanos(),
+                write_start.elapsed().as_nanos(),
+            );
+        }
         traces.sort_unstable_by(|a, b| {
             b.1.rows().height().cmp(&a.1.rows().height()).then(a.0.cmp(&b.0))
         });
@@ -328,6 +384,7 @@ impl<B: CoreBackend> MainRows<B> {
             workspace: w.early_bytes.max(w.row_bytes).max(w.opening_bytes) - w.base_bytes,
         });
         let host = allocation.as_ref().map(|w| w.lease.cuda_backing(0));
+        let commit_start = Instant::now();
         let (root, mut original) = backend.commit_original_traces(
             suite,
             &raw,
@@ -335,9 +392,11 @@ impl<B: CoreBackend> MainRows<B> {
             pass.storage(usage),
             Some(CompactGeometry::CORE),
         )?;
+        let park_start = Instant::now();
         if pass.keeps_commitment() {
             backend.park_original_traces(&mut raw, &mut original, profile)?;
         }
+        log_main_cost(profile, ordinal, commit_start, park_start);
         let traces = names.into_iter().zip(raw.iter().cloned()).collect::<Vec<_>>();
         let committed_at = Instant::now();
         let mut facts = NativeCommitFacts::from_rows(root, &public, &traces);
@@ -455,7 +514,7 @@ impl<B: CoreBackend> MainRows<B> {
         let options = MlCommitOptions::paired_with_geometry(PairedBatchKind::Main, geometry);
         let parked = backend.parked_bytes(suite, &dims, geometry)?;
         let peak = if backend.uses_packed_originals() {
-            parked + (128 << 20)
+            parked + PACKED_COMMIT_HEADROOM_BYTES
         } else {
             suite.pcs().cpu_commit_memory_need(&dims, options)?
         };
@@ -471,6 +530,7 @@ impl<B: CoreBackend> MainRows<B> {
             })
             .transpose()?;
         let host = lease.as_ref().map(|lease| lease.cuda_backing(0));
+        let commit_start = Instant::now();
         let (root, mut original) = backend.commit_original_traces(
             suite,
             &raw,
@@ -478,9 +538,11 @@ impl<B: CoreBackend> MainRows<B> {
             pass.storage(OriginalUse::Late),
             Some(geometry),
         )?;
+        let park_start = Instant::now();
         if pass.keeps_commitment() {
             backend.park_original_traces(&mut raw, &mut original, Profile::TailBundle)?;
         }
+        log_main_cost(Profile::TailBundle, ordinal, commit_start, park_start);
         for (index, device, owner) in member_owners {
             if pass.keeps_commitment() && device {
                 let bytes = match &raw[index] {
@@ -628,7 +690,7 @@ impl<B: CoreBackend> Pending<B> {
             .collect::<Vec<_>>();
         let parked = backend.parked_bytes(suite, &dims, geometry)?;
         let peak = if backend.uses_packed_originals() {
-            parked + (128 << 20)
+            parked + PACKED_COMMIT_HEADROOM_BYTES
         } else {
             suite.pcs().cpu_commit_memory_need(
                 &dims,
@@ -647,6 +709,7 @@ impl<B: CoreBackend> Pending<B> {
             })
             .transpose()?;
         let host = lease.as_ref().map(|lease| lease.cuda_backing(0));
+        let commit_start = Instant::now();
         let (root, mut original) = backend.commit_original_traces(
             suite,
             &raw,
@@ -654,7 +717,9 @@ impl<B: CoreBackend> Pending<B> {
             OriginalUse::Late,
             Some(geometry),
         )?;
+        let park_start = Instant::now();
         backend.park_original_traces(&mut raw, &mut original, Profile::SortedRam)?;
+        log_main_cost(Profile::SortedRam, packets[0].ordinal, commit_start, park_start);
         let committed = Instant::now();
         for ((packet, name), trace) in packets.iter_mut().zip(names).zip(&raw) {
             packet.facts.root = root;
@@ -670,21 +735,25 @@ impl<B: CoreBackend> Pending<B> {
         Ok(())
     }
 
-    pub(super) fn shared_inventory(group: &[&Self]) -> bool {
-        let Some(first) = group.first() else {
-            return false;
-        };
-        let Some(profiles) = shared_profiles(first.profile, group.len()) else {
-            return false;
-        };
+    pub(super) fn shared_role(group: &[&Self]) -> Option<GroupRole> {
+        let role = GroupRole::from_order(group.first()?.profile, group.last()?.profile)?;
+        let profiles = role.profiles(group.len())?;
         if group.iter().zip(profiles).any(|(p, profile)| {
             p.profile != profile || p.traces.len() != 1 || !p.selected.is_empty()
         }) {
-            return false;
+            return None;
         }
-        group.windows(2).all(|pair| {
-            pair[1].ordinal == pair[0].ordinal + 1 && pair[0].facts.heights >= pair[1].facts.heights
-        })
+        group
+            .windows(2)
+            .all(|pair| {
+                role.consecutive(pair[0].ordinal, pair[1].ordinal)
+                    && pair[0].facts.heights >= pair[1].facts.heights
+            })
+            .then_some(role)
+    }
+
+    pub(super) fn shared_inventory(group: &[&Self]) -> bool {
+        Self::shared_role(group).is_some()
     }
 
     pub(super) fn shared_bytes(
@@ -705,7 +774,7 @@ impl<B: CoreBackend> Pending<B> {
             .iter()
             .map(|(logical, programs)| {
                 let facts = &logical[0].facts;
-                let adjacency = rv32_air::row_adjacency(&facts.names);
+                let adjacency = rv64_air::row_adjacency(&facts.names);
                 let linear_points =
                     adjacency.len() + if logical[0].profile == Profile::Cpu { 2 } else { 0 };
                 let scope = hart_rows::Scope::new(
@@ -737,7 +806,10 @@ impl<B: CoreBackend> Pending<B> {
                     hart_rows::stride_dimensions(
                         source.layout.dimensions(),
                         5,
-                        CompactGeometry::CORE,
+                        hart_rows::NativePacking::auxiliary(
+                            CompactGeometry::CORE,
+                            group[0].profile,
+                        ),
                     )
                 })
             })
@@ -765,11 +837,11 @@ impl<B: CoreBackend> Pending<B> {
         context: &Digest<E>,
         challenges: &GlobalChallenges<E>,
     ) -> Result<(Cohort, Vec<Lease>), String> {
-        if !Self::shared_inventory(&packets.iter().collect::<Vec<_>>()) {
-            return Err("native group inventory".into());
-        }
+        let role = Self::shared_role(&packets.iter().collect::<Vec<_>>())
+            .ok_or("native group inventory")?;
         let profile = packets[0].profile;
         let shared_main = profile == Profile::SortedRam;
+        let packing = hart_rows::NativePacking::auxiliary(CompactGeometry::CORE, profile);
         let geometry = CompactGeometry::CORE;
         let suite = registry.cpu.machine.config();
         let plans = packets
@@ -789,7 +861,9 @@ impl<B: CoreBackend> Pending<B> {
             .collect::<Vec<_>>();
         let main_shapes = plans
             .iter()
-            .map(|(_, programs, _, facts)| original_dimensions(facts, programs))
+            .map(|(_, programs, _, facts)| {
+                original_dimensions(facts.heights.iter().copied(), programs)
+            })
             .collect::<Vec<_>>();
         let members_rows = plans
             .iter()
@@ -805,7 +879,7 @@ impl<B: CoreBackend> Pending<B> {
                     &facts.heights,
                     members,
                     &[],
-                    rv32_air::row_adjacency(&facts.names),
+                    rv64_air::row_adjacency(&facts.names),
                     geometry,
                 )
             })
@@ -835,10 +909,12 @@ impl<B: CoreBackend> Pending<B> {
             workspace.admit_shard_rows(budget, scratch, output)?;
         }
         workspace.before_early()?;
+        let requested = Instant::now();
         backend.prefetch_originals(
             &mut packets.iter_mut().filter_map(Self::request_original).collect::<Vec<_>>(),
             usize::MAX,
         )?;
+        let queued = Instant::now();
         let group = backend.with_auxiliary_phase(Some(&workspace), Some(profile), |ready| {
             let staged = Instant::now();
             let mut main_upload_bytes = 0;
@@ -854,6 +930,7 @@ impl<B: CoreBackend> Pending<B> {
                     *target = trace;
                 }
             }
+            let bound_main = Instant::now();
             let rows = packets.iter().zip(&scopes).map(|(packet, scope)| {
                 let mut rows = packet.traces.iter().map(|(_, trace)| RowSources::with_main(trace.rows(), None))
                     .collect::<Vec<_>>();
@@ -864,9 +941,23 @@ impl<B: CoreBackend> Pending<B> {
                 .collect::<Result<Vec<_>, _>>()?;
             let columns = witnesses.iter().flat_map(|witness| witness.columns.iter().map(|c| &c.witness))
                 .collect::<Vec<_>>();
-            let (p_root, auxiliary) = ready.commit_auxiliary(suite, &columns, Some(geometry))?;
+            let written = Instant::now();
+            let (p_root, auxiliary) = ready.commit_auxiliary(suite, &columns, Some(packing))?;
             let p_digest = prover_core::protocol::hash::digest_limbs::<F>(p_root.as_ref()).map(E::from_base);
             let committed = Instant::now();
+            if prover_core::diag_enabled() {
+                tracing::debug!(
+                    target: "zkdtvm::diagnostics",
+                    "GROUP_READY profile={profile:?} ordinal={} n={} upload={main_upload_bytes} pre_us={} queue_us={} stage_us={} write_us={} commit_us={}",
+                    packets[0].ordinal,
+                    packets.len(),
+                    (queued - requested).as_micros(),
+                    (staged - queued).as_micros(),
+                    (bound_main - staged).as_micros(),
+                    (written - bound_main).as_micros(),
+                    (committed - written).as_micros(),
+                );
+            }
             let mut member_tapes = packets.iter().zip(&plans).map(|(packet, plan)| {
                 let mut tape = hart_rows::shard_tape(suite, context, packet.profile, packet.ordinal, &plan.2);
                 hart_rows::observe_group(&mut tape, &descriptors, &p_digest);
@@ -875,14 +966,14 @@ impl<B: CoreBackend> Pending<B> {
             let (registers, linear): (Vec<_>, Vec<Vec<_>>) = if profile == Profile::Cpu {
                 let cuts = packets.iter().map(|packet| {
                     let cut = packet.register_cuts.as_ref().ok_or("group Cpu Twist cuts")?;
-                    rv32_air::cpu::RegistersProof::check_cuts(&packet.facts.public, &cut[0], &cut[1])?;
+                    rv64_air::cpu::RegistersProof::check_cuts(&packet.facts.public, &cut[0], &cut[1])?;
                     Ok::<_, &'static str>(cut)
                 }).collect::<Result<Vec<_>, _>>()?;
                 let inputs = cuts.iter().zip(&rows).map(|(cut, member)| prover_core::engine::backend::TwistInput {
                     rows: member[0].main(), initial: &cut[0].words, final_: &cut[1].words,
                 }).collect::<Vec<_>>();
-                cuts.into_iter().zip(ready.prove_twists(&inputs, rv32_air::cpu::REGISTERS, &mut member_tapes)?)
-                    .map(|(cut, (polynomial, claims))| (Some(rv32_air::cpu::RegistersProof {
+                cuts.into_iter().zip(ready.prove_twists(&inputs, rv64_air::cpu::REGISTERS, &mut member_tapes)?)
+                    .map(|(cut, (polynomial, claims))| (Some(rv64_air::cpu::RegistersProof {
                         initial: cut[0].clone(), final_: cut[1].clone(), polynomial,
                     }), Vec::from(claims))).unzip()
             } else {
@@ -891,7 +982,7 @@ impl<B: CoreBackend> Pending<B> {
             let bound = plans.iter().zip(&members_rows).zip(&linear)
                 .map(|(((_, programs, _, facts), members), claims)| {
                     hart_rows::Scope::new(challenges, programs, &facts.heights, members, claims,
-                        rv32_air::row_adjacency(&facts.names), geometry)
+                        rv64_air::row_adjacency(&facts.names), geometry)
                 }).collect::<Result<Vec<_>, _>>()?;
             let mut tape = hart_rows::shard_tape(suite, context, profile, packets[0].ordinal, &plans[0].2);
             hart_rows::observe_group(&mut tape, &descriptors, &p_digest);
@@ -906,7 +997,7 @@ impl<B: CoreBackend> Pending<B> {
             let paired_dims = main_shapes.iter().flatten().copied().collect::<Vec<_>>();
             let mut paired_strides = if shared_main {
                 ready.native_stride_claims(main_batches[0].as_ref().ok_or("shared RAM Main")?,
-                    &paired_dims, 1, &point, geometry)?.into_iter()
+                    &paired_dims, 1, &point, geometry.into())?.into_iter()
             } else {
                 Vec::new().into_iter()
             };
@@ -919,7 +1010,7 @@ impl<B: CoreBackend> Pending<B> {
                     let count = dims.iter().filter(|&&d| hart_rows::stride_dimensions(d, 1, geometry).width != d.width).count();
                     paired_strides.by_ref().take(count).collect()
                 } else {
-                    ready.native_stride_claims(original.as_ref().ok_or("group Main")?, dims, 1, &point, geometry)?
+                    ready.native_stride_claims(original.as_ref().ok_or("group Main")?, dims, 1, &point, geometry.into())?
                 };
                 let columns = hart_rows::opening_columns(&endpoint.main, dims, &endpoint.proof.main_strides,
                     1, &point, geometry)?;
@@ -929,15 +1020,15 @@ impl<B: CoreBackend> Pending<B> {
                     registers, algebra: endpoint.proof, main: endpoint.main });
             }
             if shared_main { values.push(paired_values); }
-            let auxiliary_strides = ready.native_stride_claims(&auxiliary, &auxiliary_dims, 5, &point, geometry)?;
+            let auxiliary_strides = ready.native_stride_claims(&auxiliary, &auxiliary_dims, 5, &point, packing)?;
             values.push(hart_rows::opening_columns(&auxiliary_values, &auxiliary_dims, &auxiliary_strides,
-                5, &point, geometry)?);
+                5, &point, packing)?);
             let mains = if shared_main {
                 vec![(members[0].facts.root, paired_dims)]
             } else {
                 members.iter().zip(main_shapes).map(|(member, dims)| (member.facts.root, dims)).collect()
             };
-            let originals = hart_rows::Originals::grouped(mains, p_root, &auxiliary_layout)?;
+            let originals = hart_rows::Originals::grouped(mains, p_root, &auxiliary_layout, packing)?;
             let _ownership = packets
                 .into_iter()
                 .map(|packet| (packet.allocations, packet.workspace))
@@ -949,7 +1040,7 @@ impl<B: CoreBackend> Pending<B> {
                 point.len(), committed.duration_since(staged).as_millis(),
                 endpoint_start.duration_since(committed).as_millis(),
                 open_start.duration_since(endpoint_start).as_millis(), open_start.elapsed().as_millis());
-            Ok(Cohort { profile, members, auxiliary_strides, opening: Arc::new(opening) })
+            Ok(Cohort { role, members, auxiliary_strides, opening: Arc::new(opening) })
         })?;
         let bytes = prover_core::protocol::compact_opening_owned_bytes(&group.opening)
             + group.members.len() * (256 << 10);
@@ -972,7 +1063,7 @@ impl<B: CoreBackend> Pending<B> {
         materialize: impl FnOnce(
             Option<&Arc<Lease>>,
         ) -> Result<
-            (Vec<(String, BackendTrace<B::Resident>)>, Vec<F>, Option<rv32::byte::ByteCounts>),
+            (Vec<(String, BackendTrace<B::Resident>)>, Vec<F>, Option<rv64::byte::ByteCounts>),
             &'static str,
         >,
     ) -> Result<Self, &'static str> {
@@ -1028,13 +1119,13 @@ impl<B: CoreBackend> Pending<B> {
         let (logical, programs) =
             registry.logical_shards(profile, ordinal, &facts, &members, challenges)?;
         let members_rows = logical.iter().map(LogicalUnit::rows).collect::<Vec<_>>();
-        let adjacency = rv32_air::row_adjacency(&facts.names);
+        let adjacency = rv64_air::row_adjacency(&facts.names);
         let geometry = compact_geometry(profile);
         let prep_roots = selected
             .iter()
             .map(|source| (source.root, source.dimensions.clone()))
             .collect::<Vec<_>>();
-        let main = original_dimensions(&facts, &programs);
+        let main = original_dimensions(facts.heights.iter().copied(), &programs);
         {
             let probe = hart_rows::Scope::new(
                 challenges,
@@ -1088,7 +1179,7 @@ impl<B: CoreBackend> Pending<B> {
                 let mut twist_ms = 0u128;
                 let registers = if profile == Profile::Cpu {
                     let [initial, final_] = register_cuts.ok_or("Cpu Twist cuts missing")?;
-                    rv32_air::cpu::RegistersProof::check_cuts(
+                    rv64_air::cpu::RegistersProof::check_cuts(
                         &facts.public,
                         &initial,
                         &final_,
@@ -1096,14 +1187,14 @@ impl<B: CoreBackend> Pending<B> {
                     let tt = Instant::now();
                     let (polynomial, claims) = ready.prove_twist(
                         traces[0].1.rows(),
-                        rv32_air::cpu::REGISTERS,
+                        rv64_air::cpu::REGISTERS,
                         &initial.words,
                         &final_.words,
                         &mut tape,
                     )?;
                     twist_ms = tt.elapsed().as_millis();
                     linear.extend(claims);
-                    Some(rv32_air::cpu::RegistersProof { initial, final_, polynomial })
+                    Some(rv64_air::cpu::RegistersProof { initial, final_, polynomial })
                 } else {
                     None
                 };
@@ -1129,7 +1220,7 @@ impl<B: CoreBackend> Pending<B> {
                     main.clone(),
                     root,
                     &scope.layout.sources,
-                    geometry,
+                    scope.packing,
                 )?;
                 let prep = preprocessing[preprocessing.len() - selected.len()..]
                     .iter()
@@ -1143,7 +1234,7 @@ impl<B: CoreBackend> Pending<B> {
                     })
                     .collect::<Result<Vec<_>, &'static str>>()?;
                 let values = opening_values(
-                    &endpoint.main, &prep, &endpoint.proof, &main, &scope.layout.sources, &endpoint.point, geometry,
+                    &endpoint.main, &prep, &endpoint.proof, &main, &scope.layout.sources, &endpoint.point, scope.packing,
                 )?;
                 let mut batches = selected
                     .iter()
@@ -1197,7 +1288,7 @@ impl Unit {
         let twist_bytes = self
             .registers
             .as_ref()
-            .map_or(0, |r| size_of::<rv32_air::cpu::RegistersProof>() + r.polynomial.owned_bytes());
+            .map_or(0, |r| size_of::<rv64_air::cpu::RegistersProof>() + r.polynomial.owned_bytes());
         std::mem::size_of::<Self>()
             + twist_bytes
             + vector_owned_bytes(&self.facts.names, String::capacity)
@@ -1216,12 +1307,22 @@ impl Unit {
     }
 }
 
-fn original_dimensions(facts: &NativeCommitFacts, programs: &[Program<E>]) -> Vec<Dimensions> {
+fn original_dimensions<'a>(
+    heights: impl IntoIterator<Item = usize>,
+    programs: impl IntoIterator<Item = &'a Program<E>>,
+) -> Vec<Dimensions> {
     programs
-        .iter()
-        .zip(&facts.heights)
-        .map(|(program, &height)| Dimensions { width: program.main_width, height: 1 << height })
+        .into_iter()
+        .zip(heights)
+        .map(|(program, height)| Dimensions { width: program.main_width, height: 1 << height })
         .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Forecast {
+    Dimensions,
+    Reader,
+    Schedule,
 }
 
 pub(super) struct NativeGeometry {
@@ -1239,7 +1340,7 @@ fn opening_values(
     main_dimensions: &[Dimensions],
     aux_layout: &[prover_core::engine::auxiliary::SourceLayout],
     point: &[E],
-    geometry: CompactGeometry,
+    packing: hart_rows::NativePacking,
 ) -> Result<Vec<Vec<Vec<E>>>, &'static str> {
     let mut values = prep.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
     values.push(hart_rows::opening_columns(
@@ -1248,7 +1349,7 @@ fn opening_values(
         &proof.main_strides,
         1,
         point,
-        geometry,
+        packing,
     )?);
     if let Some(aux) = &proof.auxiliary {
         let dims = aux_layout.iter().map(|layout| layout.dimensions()).collect::<Vec<_>>();
@@ -1258,7 +1359,7 @@ fn opening_values(
             &proof.auxiliary_strides,
             5,
             point,
-            geometry,
+            packing,
         )?);
     } else if !proof.auxiliary_strides.is_empty() {
         return Err("extra native auxiliary stride claims");
@@ -1266,28 +1367,37 @@ fn opening_values(
     Ok(values)
 }
 
-fn geometry<A: AirSchema<F>>(
-    machine: &AirSet<S, A>,
-    facts: &NativeCommitFacts,
-    profile: impl Fn(&A) -> rv32_air::SourceProfile,
-) -> Result<Vec<Program<E>>, &'static str> {
-    facts.validate_shape(machine.num_pv_elts())?;
-    let mut programs = vec![None; facts.names.len()];
+fn geometry<'a, 's, A: AirSchema<F>>(
+    machine: &'a AirSet<S, A>,
+    shape: impl ExactSizeIterator<Item = (&'s str, usize)> + Clone,
+    profile: impl Fn(&A) -> rv64_air::SourceProfile,
+) -> Result<(usize, Vec<&'a Program<E>>), &'static str> {
+    if shape.len() == 0 {
+        return Err("native Main shard geometry");
+    }
+    let mut programs = vec![None; shape.len()];
     for chip in &machine.chips {
         let source = profile(&chip.air);
-        let Some(rank) = facts.names.iter().position(|name| *name == chip.name()) else {
+        let name = chip.name();
+        let Some((rank, (_, height))) = shape.clone().enumerate().find(|(_, (n, _))| *n == name)
+        else {
             if source.mandatory {
                 return Err("native mandatory source");
             }
             continue;
         };
-        let height = facts.heights[rank];
         if height > source.maximum_height || source.exact_height.is_some_and(|h| height != h) {
             return Err("native source height");
         }
-        programs[rank] = Some(chip.terminal_program().clone());
+        programs[rank] = Some(chip.terminal_program());
     }
-    programs.into_iter().map(|p| p.ok_or("unknown native source")).collect()
+    let programs =
+        programs.into_iter().map(|p| p.ok_or("unknown native source")).collect::<Result<_, _>>()?;
+    Ok((machine.num_pv_elts(), programs))
+}
+
+fn sort_shape(shape: &mut [(&str, usize)]) {
+    shape.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
 }
 
 impl<P, Facts> Registry<P, Facts> {
@@ -1313,17 +1423,21 @@ impl<P, Facts> Registry<P, Facts> {
         let mut programs = Vec::new();
         let mut logical = Vec::new();
         for (profile, ordinal, facts) in facts {
-            let shard_programs = self.shard_geometry(profile, &facts)?;
+            let (width, shard_programs) = self.shard_geometry(
+                profile,
+                facts.names.iter().zip(&facts.heights).map(|(name, &h)| (name.as_str(), h)),
+            )?;
+            facts.validate_shape(width)?;
             if profile == Profile::Cpu {
                 self.cpu.check_layout(&facts.names, &facts.heights, &facts.public)?;
             }
             let description = self.global_description_for(profile, &facts)?;
             let sites = prover_core::engine::global_rows::request_sites(
                 &description,
-                |rank| shard_programs.get(rank),
+                |rank| shard_programs.get(rank).copied(),
                 challenges,
             );
-            programs.extend(shard_programs);
+            programs.extend(shard_programs.into_iter().cloned());
             logical.push(LogicalUnit { profile, ordinal, facts, description, sites });
         }
         Ok((logical, programs))
@@ -1371,6 +1485,8 @@ impl<P, Facts> Registry<P, Facts> {
         }
         let mut inventory = match profile {
             Profile::Cpu => padded(&self.cpu.machine, names, heights, true),
+            Profile::WideHigh => padded(&self.alu.wide_high.machine, names, heights, true),
+            Profile::ByteMem => padded(&self.alu.byte_mem.machine, names, heights, true),
             Profile::Bitwise => padded(&self.alu.bitwise.machine, names, heights, true),
             Profile::Shift => padded(&self.alu.shift.machine, names, heights, true),
             Profile::Mul => padded(&self.alu.mul.machine, names, heights, true),
@@ -1423,33 +1539,84 @@ impl<P, Facts> Registry<P, Facts> {
     pub(super) fn forecast_shard(
         &self,
         profile: Profile,
-        shape: &[(String, usize)],
+        shape: &mut [(&str, usize)],
         geometry: CompactGeometry,
+        usage: Forecast,
     ) -> Result<NativeGeometry, &'static str> {
-        let facts = self.forecast_facts(profile, shape);
-        let programs = self.shard_geometry(profile, &facts)?;
-        self.forecast_geometry(profile, facts, programs, geometry)
-    }
-
-    fn forecast_facts(&self, profile: Profile, shape: &[(String, usize)]) -> NativeCommitFacts {
-        let mut shape = shape.to_vec();
-        shape.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        let (names, heights) = shape.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
-        let public = match profile {
-            Profile::Cpu => rv32_air::cpu::PUBLIC_WIDTH,
-            Profile::SortedRam => rv32_air::ram::access::PUBLIC_WIDTH,
-            Profile::RamOrigin => rv32_air::ram::PUBLIC_WIDTH,
-            p if p.input().is_some() => self.input[p.input().unwrap()].machine.num_pv_elts(),
-            Profile::Program | Profile::Image => rv32_air::static_provider::PUBLIC_WIDTH,
-            _ => 0,
-        };
-        NativeCommitFacts {
-            names,
-            heights,
-            public: vec![F::zero(); public],
-            root: [0; 32].into(),
-            byte_scope: 0,
+        sort_shape(shape);
+        let (_, programs) = self.shard_geometry(profile, shape.iter().copied())?;
+        let (names, heights): (Vec<_>, Vec<_>) =
+            shape.iter().map(|&(name, h)| (name.to_owned(), h)).unzip();
+        let desc = self.global_description_geometry(profile, &names, &heights)?;
+        let challenges = GlobalChallenges { fingerprints: [(E::zero(), E::one()); 3] };
+        let sites = prover_core::engine::global_rows::request_sites(
+            &desc,
+            |rank| programs.get(rank).copied(),
+            &challenges,
+        );
+        let dims = desc.sources.iter().map(|s| (s.log_height, s.width)).collect::<Vec<_>>();
+        let typed = prover_core::engine::auxiliary::late_layout(&sites, &dims)?;
+        let mut by_rank = vec![0..0; programs.len()];
+        for s in typed {
+            if let Some(rank) =
+                names.iter().position(|n| n == desc.sources[s.rank].identity.name().as_ref())
+            {
+                by_rank[rank] = s.sites();
+            }
         }
+        let mut batches = Vec::new();
+        if let Some(slot) = profile.dictionary() {
+            batches.push((
+                PairedBatchKind::Preprocessed,
+                vec![Dimensions {
+                    width: self.providers[slot].authority.kind.width(),
+                    height: 1 << heights[0],
+                }],
+            ));
+        }
+        let originals = original_dimensions(heights.iter().copied(), programs.iter().copied());
+        let main =
+            originals.into_iter().map(|d| hart_rows::stride_dimensions(d, 1, geometry)).collect();
+        batches.push((PairedBatchKind::Main, main));
+        let mut aux = Vec::new();
+        let mut degree = 2;
+        let mut row_ops = 0;
+        let need_degree = usage != Forecast::Dimensions;
+        for (i, program) in programs.into_iter().enumerate() {
+            if need_degree {
+                let gate_degree = program.gate_degree();
+                degree = degree.max(gate_degree + 1);
+                if usage == Forecast::Schedule {
+                    row_ops += rows::row_ops(program, gate_degree, 1 << heights[i]);
+                }
+            }
+            if let Some(layout) = prover_core::engine::auxiliary::SourceLayout::native(
+                i,
+                heights[i],
+                program,
+                &sites[by_rank[i].clone()],
+            ) {
+                if need_degree {
+                    degree =
+                        degree.max(layout.batches.iter().map(|b| b.row_degree()).max().unwrap());
+                }
+                aux.push(hart_rows::stride_dimensions(
+                    layout.dimensions(),
+                    5,
+                    hart_rows::NativePacking::auxiliary(geometry, profile),
+                ));
+            }
+        }
+        if !aux.is_empty() {
+            batches.push((PairedBatchKind::P, aux));
+        }
+        Ok(NativeGeometry {
+            batches,
+            degree,
+            log_height: heights[0],
+            counted: usage != Forecast::Dimensions && prover_core::engine::counts::needed(&sites),
+            row_ops: row_ops as u64,
+        })
     }
 
     pub(super) fn original_geometry(
@@ -1457,9 +1624,10 @@ impl<P, Facts> Registry<P, Facts> {
         profile: Profile,
         shape: &[(String, usize)],
     ) -> Result<Vec<Dimensions>, &'static str> {
-        let facts = self.forecast_facts(profile, shape);
-        let programs = self.shard_geometry(profile, &facts)?;
-        Ok(original_dimensions(&facts, &programs))
+        let mut shape = shape.iter().map(|(name, h)| (name.as_str(), *h)).collect::<Vec<_>>();
+        sort_shape(&mut shape);
+        let (_, programs) = self.shard_geometry(profile, shape.iter().copied())?;
+        Ok(original_dimensions(shape.into_iter().map(|(_, h)| h), programs))
     }
 
     pub(super) fn main_commit_ops(
@@ -1480,109 +1648,49 @@ impl<P, Facts> Registry<P, Facts> {
         Ok(ops)
     }
 
-    fn forecast_geometry(
+    fn shard_geometry<'s>(
         &self,
         profile: Profile,
-        facts: NativeCommitFacts,
-        programs: Vec<Program<E>>,
-        geometry: CompactGeometry,
-    ) -> Result<NativeGeometry, &'static str> {
-        let desc = self.global_description_for(profile, &facts)?;
-        let challenges = GlobalChallenges { fingerprints: [(E::zero(), E::one()); 3] };
-        let sites = prover_core::engine::global_rows::request_sites(
-            &desc,
-            |rank| programs.get(rank),
-            &challenges,
-        );
-        let dims = desc.sources.iter().map(|s| (s.log_height, s.width)).collect::<Vec<_>>();
-        let typed = prover_core::engine::auxiliary::late_layout(&sites, &dims)?;
-        let mut by_rank = vec![0..0; programs.len()];
-        for s in typed {
-            if let Some(rank) =
-                facts.names.iter().position(|n| n == desc.sources[s.rank].identity.name().as_ref())
-            {
-                by_rank[rank] = s.sites();
-            }
-        }
-        let mut batches = Vec::new();
-        if let Some(slot) = profile.dictionary() {
-            batches.push((
-                PairedBatchKind::Preprocessed,
-                vec![Dimensions {
-                    width: self.providers[slot].authority.kind.width(),
-                    height: 1 << facts.heights[0],
-                }],
-            ));
-        }
-        let originals = original_dimensions(&facts, &programs);
-        let main =
-            originals.into_iter().map(|d| hart_rows::stride_dimensions(d, 1, geometry)).collect();
-        batches.push((PairedBatchKind::Main, main));
-        let mut aux = Vec::new();
-        let mut degree = 2;
-        let mut phase = PhaseInventory::default();
-        for (i, program) in programs.iter().enumerate() {
-            SourceWork::new::<F, E>(program).add::<F, E>(&mut phase, 1 << facts.heights[i]);
-            degree = degree.max(program.gate_degree() + 1);
-            if let Some(layout) = prover_core::engine::auxiliary::SourceLayout::native(
-                i,
-                facts.heights[i],
-                program,
-                &sites[by_rank[i].clone()],
-            ) {
-                degree = degree.max(layout.batches.iter().map(|b| b.row_degree()).max().unwrap());
-                aux.push(hart_rows::stride_dimensions(layout.dimensions(), 5, geometry));
-            }
-        }
-        if !aux.is_empty() {
-            batches.push((PairedBatchKind::P, aux));
-        }
-        Ok(NativeGeometry {
-            batches,
-            degree,
-            log_height: *facts.heights.iter().max().unwrap(),
-            counted: prover_core::engine::counts::needed(&sites),
-            row_ops: phase.row_ops as u64,
-        })
-    }
-
-    fn shard_geometry(
-        &self,
-        profile: Profile,
-        facts: &NativeCommitFacts,
-    ) -> Result<Vec<Program<E>>, &'static str> {
+        shape: impl ExactSizeIterator<Item = (&'s str, usize)> + Clone,
+    ) -> Result<(usize, Vec<&Program<E>>), &'static str> {
         match profile {
-            Profile::Cpu => geometry(&self.cpu.machine, facts, |air| air.source_profile()),
+            Profile::Cpu => geometry(&self.cpu.machine, shape, |air| air.source_profile()),
+            Profile::WideHigh => geometry(&self.alu.wide_high.machine, shape, |_| {
+                self.alu.wide_high.source_profile()
+            }),
+            Profile::ByteMem => {
+                geometry(&self.alu.byte_mem.machine, shape, |_| self.alu.byte_mem.source_profile())
+            }
             Profile::Bitwise => {
-                geometry(&self.alu.bitwise.machine, facts, |_| self.alu.bitwise.source_profile())
+                geometry(&self.alu.bitwise.machine, shape, |_| self.alu.bitwise.source_profile())
             }
             Profile::Shift => {
-                geometry(&self.alu.shift.machine, facts, |_| self.alu.shift.source_profile())
+                geometry(&self.alu.shift.machine, shape, |_| self.alu.shift.source_profile())
             }
             Profile::Mul => {
-                geometry(&self.alu.mul.machine, facts, |_| self.alu.mul.source_profile())
+                geometry(&self.alu.mul.machine, shape, |_| self.alu.mul.source_profile())
             }
             Profile::DivRem => {
-                geometry(&self.alu.divrem.machine, facts, |_| self.alu.divrem.source_profile())
+                geometry(&self.alu.divrem.machine, shape, |_| self.alu.divrem.source_profile())
             }
             p @ (Profile::SortedRam | Profile::RamOrigin) => {
                 let keys = self.ram(p);
-                geometry(&keys.machine, facts, |_| keys.source_profile())
+                geometry(&keys.machine, shape, |_| keys.source_profile())
             }
             p if p.input().is_some() => {
-                geometry(&self.input[p.input().unwrap()].machine, facts, |air| air.source_profile())
+                geometry(&self.input[p.input().unwrap()].machine, shape, |air| air.source_profile())
             }
             p @ (Profile::Program | Profile::Image) => {
-                geometry(&self.providers[p.dictionary().unwrap()].machine, facts, |air| {
+                geometry(&self.providers[p.dictionary().unwrap()].machine, shape, |air| {
                     air.source_profile()
                 })
             }
-            Profile::Byte => geometry(&self.byte.machine, facts, |air| air.source_profile()),
+            Profile::Byte => geometry(&self.byte.machine, shape, |air| air.source_profile()),
             profile => match self.computation.get(&profile).ok_or("native computation profile")? {
                 ComputationKeys::Numeric(k) => {
-                    geometry(&k.machine, facts, |air| air.source_profile())
+                    geometry(&k.machine, shape, |air| air.source_profile())
                 }
-                ComputationKeys::Hash(k) => geometry(&k.machine, facts, |air| air.source_profile()),
+                ComputationKeys::Hash(k) => geometry(&k.machine, shape, |air| air.source_profile()),
             },
         }
     }
@@ -1629,7 +1737,7 @@ impl<P, Facts> Registry<P, Facts> {
         let selected_dims = selected
             .iter()
             .map(|p| {
-                use rv32_air::static_provider as air;
+                use rv64_air::static_provider as air;
                 (
                     air::StaticAir { slot: p.slot }.identity(),
                     Dimensions { width: air::kind(p.slot).width(), height: 1 << p.height },
@@ -1654,7 +1762,7 @@ impl<P, Facts> Registry<P, Facts> {
             .flat_map(|member| &self.key(member.profile).chip_information)
             .cloned()
             .collect::<Vec<_>>();
-        let adjacency = rv32_air::row_adjacency(&facts.names);
+        let adjacency = rv64_air::row_adjacency(&facts.names);
         let suite = self.cpu.machine.config();
         let mut tape = hart_rows::shard_tape(suite, context, profile, ordinal, &descriptor);
         let mut linear = Vec::new();
@@ -1712,7 +1820,7 @@ impl<P, Facts> Registry<P, Facts> {
         {
             return Err("missing fixed Prep source");
         }
-        let native_geometry = original_dimensions(facts, &programs);
+        let native_geometry = original_dimensions(facts.heights.iter().copied(), &programs);
         let values = opening_values(
             main,
             prep,
@@ -1720,7 +1828,7 @@ impl<P, Facts> Registry<P, Facts> {
             &native_geometry,
             &scope.layout.sources,
             &point,
-            geometry,
+            scope.packing,
         )?;
         let directory = hart_rows::Originals::new(
             &prep_roots,
@@ -1728,7 +1836,7 @@ impl<P, Facts> Registry<P, Facts> {
             native_geometry,
             algebra.auxiliary.as_ref().map(|a| a.root),
             &scope.layout.sources,
-            geometry,
+            scope.packing,
         )?;
         directory.verify(suite, &mut tape, &point, &values, opening)
     }

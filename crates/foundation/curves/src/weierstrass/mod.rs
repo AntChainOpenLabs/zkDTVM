@@ -109,53 +109,6 @@ impl<E: WeierstrassParameters> AffinePoint<SwCurve<E>> {
         }
         try_affine_finish::<E>(numerator, denominator, m, px, py, px)
     }
-
-    pub fn sw_add(&self, other: &AffinePoint<SwCurve<E>>) -> AffinePoint<SwCurve<E>> {
-        if self.x == other.x && self.y == other.y {
-            panic!("Error: Points are the same. Use sw_double instead.");
-        }
-
-        let modulus = E::BaseField::modulus();
-        let (m, px, py, qx, qy) = (&modulus, &self.x, &self.y, &other.x, &other.y);
-
-        let mut numerator = m.clone();
-        numerator += qy;
-        numerator -= py;
-        numerator %= m;
-        let mut denominator = m.clone();
-        denominator += qx;
-        denominator -= px;
-        denominator %= m;
-        affine_finish::<E>(numerator, denominator, m, px, py, qx)
-    }
-
-    pub fn sw_double(&self) -> AffinePoint<SwCurve<E>> {
-        let modulus = E::BaseField::modulus();
-        let a = E::a_int();
-        let (m, a, px, py) = (&modulus, &a, &self.x, &self.y);
-
-        let mut numerator = px.clone();
-        numerator *= px;
-        numerator *= 3u32;
-        numerator += a;
-        numerator %= m;
-        let mut denominator = py.clone();
-        denominator *= 2u32;
-        denominator %= m;
-        affine_finish::<E>(numerator, denominator, m, px, py, px)
-    }
-}
-
-fn affine_finish<E: WeierstrassParameters>(
-    slope: BigUint,
-    denominator: BigUint,
-    m: &BigUint,
-    px: &BigUint,
-    py: &BigUint,
-    other_x: &BigUint,
-) -> AffinePoint<SwCurve<E>> {
-    try_affine_finish::<E>(slope, denominator, m, px, py, other_x)
-        .expect("nonnegative affine intermediates")
 }
 
 fn try_affine_finish<E: WeierstrassParameters>(

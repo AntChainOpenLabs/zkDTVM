@@ -2,8 +2,10 @@
 #![allow(clippy::print_stdout)]
 
 use std::{
+    collections::{BTreeSet, HashSet},
     ffi::OsStr,
     io::Read,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -15,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     command::{
         local::{
-            create_local_command, pinned_metadata, remapped_rustflags, resolve_toolchain_paths,
+            create_local_command, guest_compilation, pinned_metadata, resolve_toolchain_paths,
             PinnedRust, ToolchainPaths,
         },
         utils::{command_output, execute_command, get_program_build_args},
@@ -27,7 +29,8 @@ use crate::{
 /// Builds selected guest binaries using the pinned toolchain and current lock policy.
 /// Resolves metadata, may install missing Rust components, runs Cargo and tool identity
 /// subprocesses, and writes build-manifest sidecars. An output directory receives copies
-/// that replace existing ELF/sidecar files; returned paths still refer to Cargo artifacts.
+/// that replace existing regular files. In-place exports reuse the Cargo files.
+/// Conflicting paths and file aliases are rejected. Returns the original Cargo paths.
 /// `program_dir = None` uses the current directory. Failures can leave build outputs.
 pub fn execute_build_program(
     args: &BuildArgs,
@@ -45,7 +48,7 @@ pub fn execute_build_program(
     // Get the program metadata.
     let program_metadata_file = program_dir.join("Cargo.toml");
     let (metadata, rust) = pinned_metadata(&program_metadata_file, args)?;
-    execute_build_with_metadata(args, &program_dir, &metadata, rust)
+    execute_build_with_metadata(args, &program_dir, &metadata, rust, false)
 }
 
 fn execute_build_with_metadata(
@@ -53,29 +56,28 @@ fn execute_build_with_metadata(
     program_dir: &Utf8PathBuf,
     program_metadata: &cargo_metadata::Metadata,
     rust: PinnedRust,
+    build_script: bool,
 ) -> Result<Vec<(String, Utf8PathBuf)>> {
     let tools = resolve_toolchain_paths(rust)?;
-    if std::env::var_os("OUT_DIR").is_some() {
+    let compilation = guest_compilation(args, program_metadata, &tools.sysroot)?;
+    let rustflags = &compilation.rustflags;
+    if build_script {
         println!("cargo:rerun-if-changed={}", tools.clang.path.display());
+        for path in guest_inputs(program_metadata, &compilation.reachable) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+        if matches!(args.warning_level, WarningLevel::All) {
+            let version = tools.rustc_verbose.lines().next().unwrap_or_default();
+            println!("cargo:warning=rustc +{TOOLCHAIN_NAME} --version: {version}");
+        }
     }
-    let rustflags = remapped_rustflags(args, program_metadata, &tools.sysroot)?;
-    let cargo_args = get_program_build_args(args);
-    let cmd =
-        create_local_command(args, program_dir, program_metadata, &tools, &rustflags, &cargo_args)?;
-
-    let packages = selected_packages(program_metadata, args)?;
-    let artifacts = execute_command(cmd)?;
-    let mut target_elf_paths = artifacts
-        .into_iter()
-        .filter_map(|artifact| {
-            if !packages.iter().any(|package| package.id == artifact.package_id)
-                || !artifact.target.kind.iter().any(|kind| kind == "bin")
-            {
-                return None;
-            }
-            artifact.executable.map(|path| (artifact.target.name, path))
-        })
-        .collect::<Vec<_>>();
+    let spec_dir = tempfile::tempdir()?;
+    let target_spec = spec_dir.path().join(format!("{BUILD_TARGET}.json"));
+    std::fs::write(&target_spec, crate::TARGET_SPEC)?;
+    let cargo_args =
+        get_program_build_args(args, target_spec.to_str().context("non-UTF-8 target path")?);
+    let cmd = create_local_command(program_dir, program_metadata, &tools, rustflags, &cargo_args)?;
+    let mut target_elf_paths = execute_command(cmd, &compilation.packages)?;
     target_elf_paths.sort_unstable();
     target_elf_paths.dedup();
     anyhow::ensure!(!target_elf_paths.is_empty(), "build produced no guest ELF binaries");
@@ -84,59 +86,90 @@ fn execute_build_with_metadata(
         anyhow::bail!("--elf-name is not supported when --output-directory is used and multiple ELFs are built.");
     }
 
-    write_build_manifests(program_metadata, &target_elf_paths, &tools, &rustflags, &cargo_args)?;
-
-    if let Some(output_directory) = &args.output_directory {
-        // The path to the output directory, maybe relative or absolute.
-        let output_directory = PathBuf::from(output_directory);
-
-        // Ensure the output directory is a directory. If it doesnt exist, this is false.
-        if output_directory.is_file() {
-            anyhow::bail!("--output-directory is a file.");
-        }
-
-        // Ensure the output directory exists.
-        std::fs::create_dir_all(&output_directory)?;
-
-        // Copy the ELF files to the output directory.
-        for (_, elf_path) in target_elf_paths.iter() {
-            let elf_name = elf_path
-                .file_name()
-                .ok_or_else(|| anyhow::anyhow!("ELF path has no file name: {elf_path}"))?;
-            let output_path = output_directory.join(args.elf_name.as_deref().unwrap_or(elf_name));
-
-            std::fs::copy(elf_path, &output_path)?;
-            let manifest_path = build_manifest_path(elf_path)?;
-            let output_path = Utf8PathBuf::from_path_buf(output_path)
-                .map_err(|path| anyhow::anyhow!("output path is not valid UTF-8: {path:?}"))?;
-            let output_manifest_path = build_manifest_path(&output_path)?;
-            std::fs::copy(manifest_path, output_manifest_path)?;
-        }
-    }
-
-    print_elf_paths_cargo_directives(&target_elf_paths);
-
+    let exports = export_paths(args, &target_elf_paths)?;
+    write_build_manifests(
+        program_metadata,
+        &target_elf_paths,
+        &exports,
+        &tools,
+        rustflags,
+        &cargo_args,
+    )?;
     Ok(target_elf_paths)
 }
 
-fn sha256(path: &Path) -> Result<String> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+pub(crate) fn hash_file(hash: &mut Sha256, path: &Path) -> Result<()> {
+    let context = || format!("failed to read {}", path.display());
+    let mut file = std::fs::File::open(path).with_context(context)?;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => hash.update(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).with_context(context),
+        }
+    }
 }
 
-fn build_manifest_path(elf_path: &Utf8PathBuf) -> Result<PathBuf> {
-    let elf_path = elf_path.as_std_path();
-    let file_name = elf_path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("ELF path has no file name: {}", elf_path.display()))?
-        .to_string_lossy();
-    Ok(elf_path.with_file_name(format!("{file_name}.zkdtvm-build.toml")))
+pub(crate) fn sha256(path: &Path) -> Result<sha2::digest::Output<Sha256>> {
+    let mut hash = Sha256::new();
+    hash_file(&mut hash, path)?;
+    Ok(hash.finalize())
+}
+
+fn build_manifest_path(elf: &Path) -> PathBuf {
+    let mut name = elf.file_name().expect("ELF file name").to_owned();
+    name.push(".zkdtvm-build.toml");
+    elf.with_file_name(name)
+}
+
+// Check the whole set before copying. A renamed ELF can also collide with a sidecar.
+fn export_paths(
+    args: &BuildArgs,
+    artifacts: &[(String, Utf8PathBuf)],
+) -> Result<Vec<Option<PathBuf>>> {
+    let output = args.output_directory.as_ref().map(Path::new);
+    if let Some(dir) = output {
+        std::fs::create_dir_all(dir)?;
+    }
+    let output = output.map(Path::canonicalize).transpose()?;
+    let mut paths = HashSet::new();
+    let mut files = HashSet::new();
+    let mut register = |elf: &Path| -> Result<()> {
+        for path in [elf.to_owned(), build_manifest_path(elf)] {
+            anyhow::ensure!(paths.insert(path.clone()), "conflicting path {}", path.display());
+            match path.symlink_metadata() {
+                Ok(meta) => anyhow::ensure!(
+                    meta.is_file() && files.insert((meta.dev(), meta.ino())),
+                    "ambiguous build output {}",
+                    path.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    };
+    let mut exports = Vec::with_capacity(artifacts.len());
+    for (_, elf) in artifacts {
+        let name = elf.file_name().context("missing Cargo ELF file name")?;
+        let source =
+            elf.as_std_path().parent().context("missing ELF directory")?.canonicalize()?.join(name);
+        register(&source)?;
+        let export = output.as_ref().map(|dir| dir.join(args.elf_name.as_deref().unwrap_or(name)));
+        let export = export.filter(|path| path != &source);
+        if let Some(path) = &export {
+            register(path)?;
+        }
+        exports.push(export);
+    }
+    Ok(exports)
 }
 
 fn optional_file_identity(label: &str, path: &Path, output: &mut String) -> Result<()> {
     if path.is_file() {
-        output.push_str(&format!("{label}_sha256 = {:?}\n", sha256(path)?));
+        output.push_str(&format!("{label}_sha256 = \"{:x}\"\n", sha256(path)?));
     }
     Ok(())
 }
@@ -173,6 +206,7 @@ fn sanitize_rustflags_for_manifest(rustflags: &str) -> Vec<String> {
 fn write_build_manifests(
     metadata: &cargo_metadata::Metadata,
     target_elf_paths: &[(String, Utf8PathBuf)],
+    exports: &[Option<PathBuf>],
     tools: &ToolchainPaths,
     rustflags: &str,
     cargo_args: &[String],
@@ -194,6 +228,8 @@ fn write_build_manifests(
     let mut common = String::new();
     common.push_str("profile = \"production\"\n");
     common.push_str(&format!("target = {BUILD_TARGET:?}\n"));
+    common
+        .push_str(&format!("target_spec_sha256 = \"{:x}\"\n", Sha256::digest(crate::TARGET_SPEC)));
     common.push_str(&format!("toolchain = {TOOLCHAIN_NAME:?}\n"));
     common.push_str("capabilities = [\"zkdtvm_syscalls\"]\n");
     common.push_str("locked = true\n");
@@ -215,22 +251,30 @@ fn write_build_manifests(
         flags.push_str(&format!("  {flag:?},\n"));
     }
     flags.push_str("]\nprogram_build_args = [\n");
+    let target_spec_suffix = format!("/{BUILD_TARGET}.json");
     for arg in cargo_args {
+        let arg = if arg.ends_with(&target_spec_suffix) { BUILD_TARGET } else { arg };
         flags.push_str(&format!("  {arg:?},\n"));
     }
     flags.push_str("]\n");
-    for (target_name, elf_path) in target_elf_paths {
-        let mut manifest = String::from("manifest_version = 2\n");
-        manifest.push_str(&format!("target_name = {target_name:?}\n"));
-        manifest.push_str(&common);
-        manifest.push_str(&format!(
-            "elf_file = {:?}\n",
-            elf_path.file_name().unwrap_or(elf_path.as_str())
-        ));
-        manifest.push_str(&format!("elf_sha256 = {:?}\n", sha256(elf_path.as_std_path())?));
-        manifest.push_str(&format!("elf_bytes = {}\n", std::fs::metadata(elf_path)?.len()));
-        manifest.push_str(&flags);
-        std::fs::write(build_manifest_path(elf_path)?, manifest)?;
+    for ((target_name, elf_path), export) in target_elf_paths.iter().zip(exports) {
+        let source = elf_path.as_std_path();
+        let digest = sha256(source)?;
+        let bytes = source.metadata()?.len();
+        let write_manifest = |path: &Path| -> Result<()> {
+            let name = path.file_name().and_then(OsStr::to_str).context("invalid ELF name")?;
+            let manifest = format!(
+                "manifest_version = 2\ntarget_name = {target_name:?}\n{common}elf_file = {name:?}\n\
+                 elf_sha256 = \"{digest:x}\"\nelf_bytes = {bytes}\n{flags}"
+            );
+            std::fs::write(build_manifest_path(path), manifest)?;
+            Ok(())
+        };
+        write_manifest(source)?;
+        if let Some(path) = export {
+            std::fs::copy(source, path)?;
+            write_manifest(path)?;
+        }
     }
     Ok(())
 }
@@ -271,15 +315,11 @@ fn build_program_from_script(path: &str, args: &BuildArgs) -> Result<()> {
     let root_package = metadata.root_package();
     let root_package_name = root_package.as_ref().map(|p| p.name.as_str()).unwrap_or("Program");
 
-    // Activate the build command if the dependencies change.
-    if in_build_script {
-        cargo_rerun_if_changed(&metadata, program_dir, args)?;
-    }
-
     // Build the program with the given arguments.
     let program_dir = Utf8PathBuf::from_path_buf(program_dir.to_path_buf())
         .map_err(|path| anyhow::anyhow!("program directory is not valid UTF-8: {path:?}"))?;
-    execute_build_with_metadata(args, &program_dir, &metadata, rust)?;
+    let paths = execute_build_with_metadata(args, &program_dir, &metadata, rust, in_build_script)?;
+    print_elf_paths_cargo_directives(&paths);
 
     if in_build_script && matches!(args.warning_level, WarningLevel::All) {
         println!("cargo:warning={} built", root_package_name);
@@ -342,36 +382,6 @@ fn prebuilt_elf_paths(directory: &Path) -> Result<Vec<(String, Utf8PathBuf)>> {
     Ok(paths)
 }
 
-fn selected_packages<'a>(
-    metadata: &'a Metadata,
-    args: &BuildArgs,
-) -> Result<Vec<&'a cargo_metadata::Package>> {
-    if args.packages.is_empty() {
-        metadata
-            .workspace_default_members
-            .iter()
-            .map(|id| {
-                metadata
-                    .packages
-                    .iter()
-                    .find(|p| p.id == *id)
-                    .ok_or_else(|| anyhow::anyhow!("cannot find package for {}", id))
-            })
-            .collect::<Result<Vec<_>>>()
-    } else {
-        args.packages
-            .iter()
-            .map(|name| {
-                metadata
-                    .packages
-                    .iter()
-                    .find(|p| p.name == *name)
-                    .ok_or_else(|| anyhow::anyhow!("cannot find package named {}", name))
-            })
-            .collect::<Result<Vec<_>>>()
-    }
-}
-
 /// Prints cargo directives setting relevant `ZKDTVM_ELF_` environment variables.
 fn print_elf_paths_cargo_directives(target_elf_paths: &[(String, Utf8PathBuf)]) {
     if std::env::var_os("OUT_DIR").is_none() {
@@ -382,69 +392,63 @@ fn print_elf_paths_cargo_directives(target_elf_paths: &[(String, Utf8PathBuf)]) 
     }
 }
 
-/// Track the selected guest sources, manifests, workspace lock, and local dependencies.
-fn cargo_rerun_if_changed(metadata: &Metadata, program_dir: &Path, args: &BuildArgs) -> Result<()> {
-    if std::env::var_os("OUT_DIR").is_none() {
-        return Ok(());
-    }
-    // Retain conventional root inputs as well as the selected workspace members below.
-    // Ref: https://doc.rust-lang.org/nightly/cargo/reference/build-scripts.html#rerun-if-changed
-    let dirs = [
-        program_dir.join("src"),
-        program_dir.join("bin"),
-        program_dir.join("build.rs"),
-        program_dir.join("Cargo.toml"),
-    ];
-    for dir in dirs {
-        if dir.exists() {
-            let canonical = dir
-                .canonicalize()
-                .with_context(|| format!("failed to canonicalize {}", dir.display()))?;
-            println!("cargo::rerun-if-changed={}", canonical.display());
+/// Use the same resolved, non-dev closure as the guest's compiler flags.
+pub(crate) fn guest_inputs(
+    metadata: &Metadata,
+    reachable: &HashSet<&cargo_metadata::PackageId>,
+) -> BTreeSet<Utf8PathBuf> {
+    let mut paths = BTreeSet::from([
+        metadata.workspace_root.join("Cargo.toml"),
+        metadata.workspace_root.join("Cargo.lock"),
+    ]);
+    for package in &metadata.packages {
+        if package.source.is_some() || !reachable.contains(&package.id) {
+            continue;
         }
-    }
-
-    // Re-run the build script if the workspace root's Cargo.lock changes. If the program is its own
-    // workspace, this will be the program's Cargo.lock.
-    println!("cargo:rerun-if-changed={}", metadata.workspace_root.join("Cargo.lock").as_str());
-
-    // A virtual workspace root has no src directory. Track the selected members themselves,
-    // including targets whose source lives outside the conventional src tree.
-    for package in selected_packages(metadata, args)? {
-        let root = package.manifest_path.parent().ok_or_else(|| {
-            anyhow::anyhow!("package manifest has no directory: {}", package.manifest_path)
-        })?;
-        println!("cargo:rerun-if-changed={}", package.manifest_path);
-        for name in ["src", "build.rs"] {
+        paths.insert(package.manifest_path.clone());
+        let root = package.manifest_path.parent().expect("Cargo manifest directory");
+        for name in ["src", "bin", "build.rs"] {
             let path = root.join(name);
             if path.exists() {
-                println!("cargo:rerun-if-changed={path}");
+                paths.insert(path);
             }
         }
         for target in &package.targets {
-            if target.kind.iter().any(|kind| kind == "custom-build")
-                || args.binaries.is_empty()
-                || args.binaries.contains(&target.name)
-            {
-                println!("cargo:rerun-if-changed={}", target.src_path);
+            let auxiliary = target
+                .kind
+                .iter()
+                .any(|kind| matches!(kind.as_str(), "test" | "bench" | "example"));
+            if !auxiliary && !target.src_path.ancestors().any(|path| paths.contains(path)) {
+                paths.insert(target.src_path.clone());
             }
         }
     }
-
-    // Re-run if any local dependency changes.
-    for package in &metadata.packages {
-        for dependency in &package.dependencies {
-            if let Some(path) = &dependency.path {
-                println!("cargo:rerun-if-changed={}", path.as_str());
-            }
-        }
-    }
-    Ok(())
+    paths
 }
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_rustflags_for_manifest;
+    use super::*;
+
+    #[test]
+    fn exports_distinguish_in_place_files_from_aliases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let elf = dir.path().join("invoice");
+        std::fs::write(&elf, b"ELF")?;
+        let artifacts = [("invoice".into(), Utf8PathBuf::from_path_buf(elf.clone()).unwrap())];
+        let mut args = BuildArgs {
+            output_directory: Some(dir.path().display().to_string()),
+            ..Default::default()
+        };
+        assert_eq!(export_paths(&args, &artifacts)?, [None]);
+        args.elf_name = Some("invoice.elf".into());
+        let copy = dir.path().canonicalize()?.join("invoice.elf");
+        assert_eq!(export_paths(&args, &artifacts)?, [Some(copy.clone())]);
+        std::fs::hard_link(&elf, copy)?;
+        assert!(export_paths(&args, &artifacts).is_err());
+        assert_eq!(std::fs::read(elf)?, b"ELF");
+        Ok(())
+    }
 
     #[test]
     fn manifest_rustflags_redact_host_remap_prefixes() {

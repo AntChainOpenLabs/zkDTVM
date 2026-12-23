@@ -29,27 +29,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::from_slice(include_bytes!("../../../fixtures/checkpoint.json"))?;
     let expected: UpdateOutput =
         serde_json::from_slice(include_bytes!("../../../fixtures/expected.json"))?;
+    assert_eq!(expected.checkpoint, checkpoint);
+    assert_eq!(expected.policy, POLICY);
+    let public = bincode::serialize(&expected)?;
     let mut input = Input::new();
     input.write_frame(INPUT);
     let execution = execute(&elf, input.clone())?;
+    assert_eq!(execution.public_output, public);
     println!("Executed {} instructions", execution.cycles);
+    let key = zkdtvm::derive_seal_key(&elf, OutputHash::Sha256)?;
     let app = Prover::cpu(Default::default())?.prepare(&elf, OutputHash::Sha256)?;
+    drop(elf);
+    assert_eq!(app.seal_key(), key);
     let receipt = app.prove(input)?;
-    // Self-check only: a real verifier must use a SealKey derived independently
-    // from the trusted ELF (`zkdtvm key` or `derive_seal_key`), never one taken from the prover.
-    Verifier::new()?.verify_receipt(&app.seal_key(), &receipt)?;
-    let output: UpdateOutput = bincode::deserialize(receipt.public_bytes())?;
-    // These are application expectations, independent of the receipt's claims.
-    assert_eq!(output.checkpoint, checkpoint);
-    assert_eq!(output.policy, POLICY);
-    assert_eq!(output, expected);
+    Verifier::new()?.verify_receipt(&key, &receipt)?;
+    assert_eq!(receipt.public_bytes(), public);
     println!(
         "Verified {}: height {} -> {}, target {}, time {}",
-        output.checkpoint.chain_id,
-        output.checkpoint.height,
-        output.target_height,
-        output.target_hash,
-        output.verification_time
+        expected.checkpoint.chain_id,
+        expected.checkpoint.height,
+        expected.target_height,
+        expected.target_hash,
+        expected.verification_time
     );
     Ok(())
 }

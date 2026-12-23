@@ -1,7 +1,8 @@
 //! Complete fixed-profile native readers and physical first-layer batches.
+
 use super::{
     packet::{ComputationKeys, Registry},
-    unit::{shared_profiles, NativeCommitFacts, Unit},
+    unit::{GroupRole, NativeCommitFacts, Unit},
 };
 use p3_field::{AbstractExtensionField, AbstractField, Field, PrimeField32};
 use prover_core::{
@@ -70,7 +71,7 @@ fn ram_member_ends(
     request: &MemberContext,
     integers: &mut IntegerRecorder,
 ) -> Result<Ends<V>, &'static str> {
-    use rv32_air::ram::{access, CUT_WIDTH, ORIGIN_IN_GAP};
+    use rv64_air::ram::{access, CUT_WIDTH, ORIGIN_IN_GAP};
     let cut = if profile == Profile::RamOrigin { CUT_WIDTH } else { access::CUT };
     let mut memory = Ends { before: public[..cut].to_vec(), after: public[cut..2 * cut].to_vec() };
     if profile == Profile::RamOrigin {
@@ -86,7 +87,8 @@ fn ram_member_ends(
     } else {
         let is_first = is_zero(ordinal.limbs.into_iter().sum());
         let sentinel = V::constant(E::from_canonical_u16(u16::MAX));
-        for field in &mut memory.before[2..=4] {
+        // SortedRam starts with an all-ones clock. Coverage expects a zero initial clock.
+        for field in &mut memory.before[access::CLOCK] {
             (is_first * (*field - sentinel)).assert_zero();
             *field = *field * (V::one() - is_first);
         }
@@ -112,7 +114,7 @@ impl<P, Facts> Registry<P, Facts> {
 fn inventory<A: AirSchema<F>>(
     machine: &AirSet<HartSuite, A>,
     facts: &NativeCommitFacts,
-    profile: impl Fn(&A) -> rv32_air::SourceProfile,
+    profile: impl Fn(&A) -> rv64_air::SourceProfile,
 ) -> Result<native::Inventory, &'static str> {
     facts.validate_shape(machine.num_pv_elts())?;
     let profiles = machine.chips.iter().map(|chip| profile(&chip.air)).collect::<Vec<_>>();
@@ -132,6 +134,12 @@ fn main_inventory<P, Facts>(
 ) -> Result<native::Inventory, &'static str> {
     let result = match profile {
         Profile::Cpu => inventory(&registry.cpu.machine, facts, |air| air.source_profile())?,
+        Profile::WideHigh => inventory(&registry.alu.wide_high.machine, facts, |_| {
+            registry.alu.wide_high.source_profile()
+        })?,
+        Profile::ByteMem => inventory(&registry.alu.byte_mem.machine, facts, |_| {
+            registry.alu.byte_mem.source_profile()
+        })?,
         Profile::Bitwise => inventory(&registry.alu.bitwise.machine, facts, |_| {
             registry.alu.bitwise.source_profile()
         })?,
@@ -177,7 +185,7 @@ fn cpu_execution(
     inventory: &native::Inventory,
     integers: &mut IntegerRecorder,
 ) -> Result<prover_core::schema::range::Execution<Counter, V>, &'static str> {
-    use rv32_air::cpu;
+    use rv64_air::cpu;
     let bind_u32 = |v: V, integers: &mut IntegerRecorder| -> Result<Counter, &'static str> {
         let literal = v.value();
         let actual: &[F] = literal.as_base_slice();
@@ -244,7 +252,7 @@ fn cpu_sigma(
 ) -> V {
     // The row proof binds the positive ROM send at every physical row.
     // Only main fetches are charged to the Program dictionary.
-    use rv32_air::cpu;
+    use rv64_air::cpu;
     let span = height.enabled.iter().map(|&bit| V::one() + bit).product::<V>();
     let sentinels = span - public[cpu::POPULATION];
     let (alpha, beta) = fingerprint;
@@ -256,6 +264,65 @@ fn cpu_sigma(
     (denominator * correction - sentinels).assert_zero();
     (recursion::dsl::bounded::is_zero(sentinels) * correction).assert_zero();
     sigma - correction
+}
+
+struct Leaf {
+    inventory: native::Inventory,
+    ordinal: Counter,
+    byte_scope: V,
+    public: Vec<V>,
+    root: [V; 16],
+    descriptor: Vec<V>,
+    position: Counter,
+    digest: [V; 16],
+}
+
+fn record_leaf<P, Facts>(
+    registry: &Registry<P, Facts>,
+    profile: Profile,
+    ordinal: u64,
+    facts: &NativeCommitFacts,
+    request: &MemberContext,
+    integers: &mut IntegerRecorder,
+    hash: &mut HashRecorder,
+    grouped: bool,
+) -> Result<Leaf, &'static str> {
+    // Private inputs and constants must keep the original order on each compiled tape.
+    let authority = || {
+        super::application::native_profile(registry.key(profile))
+            .map(|x| V::constant(E::from_base(x)))
+    };
+    let mut ordinal_inputs = || {
+        let ordinal = integers.input(ordinal);
+        let scope = request.byte_scope(profile, &ordinal, facts.byte_scope, V::one(), integers)?;
+        Ok::<_, &'static str>((ordinal, scope))
+    };
+    let (key, inventory, (ordinal, byte_scope)) = if grouped {
+        (Some(authority()), main_inventory(registry, profile, facts)?, ordinal_inputs()?)
+    } else {
+        let inputs = ordinal_inputs()?;
+        (None, main_inventory(registry, profile, facts)?, inputs)
+    };
+    let public = facts.public.iter().copied().map(input).collect::<Vec<_>>();
+    let root = || recursion::readers::local::digest_variables(facts.root);
+    let mut encode =
+        || public.iter().map(|&value| integers.encode_field(value)).collect::<Result<Vec<_>, _>>();
+    let (root, encoded) = if grouped {
+        let encoded = encode()?;
+        (root(), encoded)
+    } else {
+        (root(), encode()?)
+    };
+    let key = key.unwrap_or_else(authority);
+    let sources = inventory
+        .active
+        .iter()
+        .enumerate()
+        .map(|(i, &active)| [active, inventory.heights[i].length, inventory.ranks[i]])
+        .collect::<Vec<_>>();
+    let descriptor = wire::descriptor(&key, &[root], &encoded, &sources, byte_scope);
+    let (position, digest) = request.record_leaf(profile, &ordinal, &descriptor, integers, hash)?;
+    Ok(Leaf { inventory, ordinal, byte_scope, public, root, descriptor, position, digest })
 }
 
 fn record_one<P, Facts>(
@@ -274,25 +341,9 @@ fn record_one<P, Facts>(
     if !shard.members.is_empty() {
         return Err("unexpected native tail members".into());
     }
-    let ordinal = integers.input(shard.ordinal);
-    let byte_scope =
-        request.byte_scope(profile, &ordinal, shard.facts.byte_scope, V::one(), integers)?;
-    let inventory = main_inventory(registry, shard.profile, shard.facts)?;
+    let Leaf { inventory, ordinal, byte_scope, public, root, descriptor, position, digest } =
+        record_leaf(registry, profile, shard.ordinal, shard.facts, request, integers, hash, false)?;
     let capacity = registry.cpu.machine.config().max_trace_log_height();
-    let public = shard.facts.public.iter().copied().map(input).collect::<Vec<_>>();
-    let root = recursion::readers::local::digest_variables(shard.facts.root);
-    let sources = inventory
-        .active
-        .iter()
-        .enumerate()
-        .map(|(i, &active)| [active, inventory.heights[i].length, inventory.ranks[i]])
-        .collect::<Vec<_>>();
-    let encoded =
-        public.iter().map(|&value| integers.encode_field(value)).collect::<Result<Vec<_>, _>>()?;
-    let authority = super::application::native_profile(registry.key(profile))
-        .map(|x| V::constant(E::from_base(x)));
-    let descriptor = wire::descriptor(&authority, &[root], &encoded, &sources, byte_scope);
-    let (position, digest) = request.record_leaf(profile, &ordinal, &descriptor, integers, hash)?;
     let group = if profile.input().is_some() {
         let value = *public.last().unwrap();
         let group = integers.check([value, V::zero(), V::zero(), V::zero()])?;
@@ -408,12 +459,12 @@ fn record_one<P, Facts>(
         let width = prover_core::schema::range::MEMORY_END_WIDTH;
         Ends { before: vec![V::zero(); width], after: vec![V::zero(); width] }
     };
-    let input_width = rv32_air::input::STATE_WIDTH;
+    let input_width = rv64_air::input::STATE_WIDTH;
     let mut input_ends =
         Ends { before: vec![V::zero(); input_width], after: vec![V::zero(); input_width] };
     let mut input_required = Counter::constant(0);
     if profile == Profile::Input {
-        use rv32_air::input as air;
+        use rv64_air::input as air;
         input_ends.before = public[air::BEFORE..air::BEFORE + air::STATE_WIDTH].to_vec();
         input_ends.after = public[air::AFTER..air::AFTER + air::STATE_WIDTH].to_vec();
         input_required = integers
@@ -445,7 +496,7 @@ fn record_one<P, Facts>(
 struct TailSource {
     name: String,
     program: prover_core::ir::program::Program<E>,
-    profile: rv32_air::SourceProfile,
+    profile: rv64_air::SourceProfile,
 }
 
 fn tail_source<P, Facts>(
@@ -454,7 +505,7 @@ fn tail_source<P, Facts>(
 ) -> Result<TailSource, &'static str> {
     fn source<A: AirSchema<F>>(
         machine: &AirSet<HartSuite, A>,
-        profile: impl FnOnce(&A) -> rv32_air::SourceProfile,
+        profile: impl FnOnce(&A) -> rv64_air::SourceProfile,
     ) -> Result<TailSource, &'static str> {
         let [chip] = machine.chips.as_slice() else {
             return Err("native tail authority source");
@@ -640,7 +691,7 @@ fn record_bundle<P, Facts>(
             sigma[0] += contribution.input_budget_sigma;
         }
         if *profile == Profile::Input {
-            use rv32_air::input as air;
+            use rv64_air::input as air;
             input_present = inventory.active[rank];
             ends.before = public[air::BEFORE..air::BEFORE + air::STATE_WIDTH].to_vec();
             ends.after = public[air::AFTER..air::AFTER + air::STATE_WIDTH].to_vec();
@@ -708,7 +759,7 @@ pub(super) fn group<P, Facts>(
 }
 
 enum GroupSource<'a> {
-    Geometry { profile: Profile, count: usize, facts: &'a NativeCommitFacts },
+    Geometry { role: GroupRole, facts: &'a [NativeCommitFacts] },
     Proof(&'a super::unit::Cohort),
 }
 
@@ -720,81 +771,57 @@ fn record_group<P, Facts>(
     credit: Option<Arc<RecordCredit>>,
 ) -> Result<GroupCompiled, String> {
     use recursion::readers::hart_rows::{self, Recorded, GROUP_ROW_PROOF_ID};
-    let (profile, count, proof) = match source {
-        GroupSource::Geometry { profile, count, .. } => (profile, count, None),
-        GroupSource::Proof(proof) => (proof.profile, proof.members.len(), Some(proof)),
+    let (role, member_count, proof) = match source {
+        GroupSource::Geometry { role, facts } => (role, facts.len(), None),
+        GroupSource::Proof(proof) => (proof.role, proof.members.len(), Some(proof)),
     };
     let compile = proof.is_none();
-    let profiles = shared_profiles(profile, count).ok_or("unsupported native group role")?;
+    let profiles = role.profiles(member_count).ok_or("unsupported native group role")?;
+    let first_profile = profiles[0];
     let (program, witness, result, tape) =
         circuit::execute_recording(plan, compile, || -> Result<_, String> {
             let mut integers = IntegerRecorder::new(!compile);
             let mut hash = HashRecorder::for_reader(31, !compile);
-            let request = request.read_members(profile, count as u32);
+            let request = match role {
+                GroupRole::Uniform(profile) => request.read_members(profile, member_count as u32),
+                GroupRole::HighByte => request.read_high_byte_pair(),
+            };
             let capacity = registry.cpu.machine.config().max_trace_log_height();
             let metadata = profiles
                 .iter()
                 .enumerate()
-                .map(|(i, &profile)| {
+                .map(|(member_index, &profile)| {
                     let (ordinal, facts) = match &source {
-                        GroupSource::Geometry { facts, .. } => (i as u64, *facts),
+                        GroupSource::Geometry { facts, .. } => {
+                            let ordinal =
+                                if role == GroupRole::HighByte { 0 } else { member_index as u64 };
+                            (ordinal, &facts[member_index])
+                        }
                         GroupSource::Proof(proof) => {
-                            let member = &proof.members[i];
+                            let member = &proof.members[member_index];
                             (member.ordinal, &member.facts)
                         }
                     };
-                    let authority = super::application::native_profile(registry.key(profile))
-                        .map(|x| V::constant(E::from_base(x)));
-                    let inventory = main_inventory(registry, profile, facts)?;
-                    let ordinal = integers.input(ordinal);
-                    let byte_scope = request.byte_scope(
+                    let leaf = record_leaf(
+                        registry,
                         profile,
-                        &ordinal,
-                        facts.byte_scope,
-                        V::one(),
-                        &mut integers,
-                    )?;
-                    let public = facts.public.iter().copied().map(input).collect::<Vec<_>>();
-                    let encoded = public
-                        .iter()
-                        .map(|&v| integers.encode_field(v))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let root = recursion::readers::local::digest_variables(facts.root);
-                    let shape = inventory
-                        .active
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &present)| {
-                            [present, inventory.heights[i].length, inventory.ranks[i]]
-                        })
-                        .collect::<Vec<_>>();
-                    let descriptor =
-                        wire::descriptor(&authority, &[root], &encoded, &shape, byte_scope);
-                    let (position, digest) = request.record_leaf(
-                        profile,
-                        &ordinal,
-                        &descriptor,
+                        ordinal,
+                        facts,
+                        &request,
                         &mut integers,
                         &mut hash,
+                        true,
                     )?;
                     let description = registry.global_description_for(profile, facts)?;
-                    Ok::<_, String>((
-                        inventory,
-                        ordinal,
-                        public,
-                        root,
-                        descriptor,
-                        position,
-                        digest,
-                        description,
-                        byte_scope,
-                    ))
+                    Ok::<_, String>((leaf, description))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             for adjacent in metadata.windows(2) {
-                integers.add(&adjacent[0].5, &Counter::constant(1))?.assert_equal(&adjacent[1].5);
+                integers
+                    .add(&adjacent[0].0.position, &Counter::constant(1))?
+                    .assert_equal(&adjacent[1].0.position);
             }
-            let descriptors = metadata.iter().map(|m| m.4.clone()).collect::<Vec<_>>();
+            let descriptors = metadata.iter().map(|m| m.0.descriptor.clone()).collect::<Vec<_>>();
             let p_root = recursion::readers::local::digest_variables(match proof {
                 Some(proof) => {
                     proof.members[0].algebra.auxiliary.as_ref().ok_or("shared native P root")?.root
@@ -806,7 +833,7 @@ fn record_group<P, Facts>(
                 .zip(&profiles)
                 .map(
                     |(
-                        (inventory, ordinal, public, _, _, _, _, description, byte_scope),
+                        (Leaf { inventory, ordinal, public, byte_scope, .. }, description),
                         &profile,
                     )| {
                         [hart_rows::Member {
@@ -826,7 +853,7 @@ fn record_group<P, Facts>(
                 .iter()
                 .zip(&members)
                 .enumerate()
-                .map(|(i, ((inventory, ordinal, _, _, descriptor, _, _, _, _), member))| {
+                .map(|(i, ((Leaf { inventory, ordinal, descriptor, .. }, _), member))| {
                     let rows = proof.map(|proof| {
                         let member = &proof.members[i];
                         hart_rows::RowWitness {
@@ -858,9 +885,9 @@ fn record_group<P, Facts>(
                 .collect::<Result<Vec<_>, _>>()?;
             let (algebras, tape) = hart_rows::finish_group(
                 prepared,
-                profile,
+                first_profile,
                 &request.context,
-                &metadata[0].1,
+                &metadata[0].0.ordinal,
                 &descriptors,
                 &p_root,
                 &mut integers,
@@ -871,7 +898,7 @@ fn record_group<P, Facts>(
             let zero_ends =
                 |width| Ends { before: vec![V::zero(); width], after: vec![V::zero(); width] };
             for (
-                ((inventory, ordinal, public, root, _, position, digest, _, _), algebra),
+                ((Leaf { inventory, ordinal, public, root, position, digest, .. }, _), algebra),
                 profile,
             ) in metadata.into_iter().zip(algebras).zip(profiles)
             {
@@ -899,6 +926,8 @@ fn record_group<P, Facts>(
                     ),
                     Profile::KeccakRounds
                     | Profile::Shift
+                    | Profile::WideHigh
+                    | Profile::ByteMem
                     | Profile::Bitwise
                     | Profile::Mul
                     | Profile::ReverseCopy32
@@ -940,7 +969,7 @@ fn record_group<P, Facts>(
                 proof.map(|proof| proof.auxiliary_strides.as_slice()),
                 proof.map(|proof| proof.opening.clone()),
                 tape,
-                profile == Profile::SortedRam,
+                first_profile == Profile::SortedRam,
             )?;
             let record = VerifierRecord::from_source_records(proof_records);
             Ok((integers.attach(hash.attach(record)), ports))
@@ -1064,15 +1093,17 @@ fn member_geometry(registry: &Registry, profile: Profile) -> NativeCommitFacts {
     match profile {
         Profile::Cpu => {
             let mut facts = source_geometry(&registry.cpu.machine, |_| 0);
-            facts.names.retain(|name| name == rv32_air::cpu::NAME);
+            facts.names.retain(|name| name == rv64_air::cpu::NAME);
             facts.heights.truncate(1);
             facts
         }
+        Profile::WideHigh => source_geometry(&registry.alu.wide_high.machine, |_| 0),
+        Profile::ByteMem => source_geometry(&registry.alu.byte_mem.machine, |_| 0),
         Profile::Bitwise => source_geometry(&registry.alu.bitwise.machine, |_| 0),
         Profile::Shift => source_geometry(&registry.alu.shift.machine, |_| 0),
         Profile::Mul => source_geometry(&registry.alu.mul.machine, |_| 0),
         Profile::DivRem => source_geometry(&registry.alu.divrem.machine, |_| 0),
-        Profile::Byte => source_geometry(&registry.byte.machine, |_| rv32_air::bytes::LOG_HEIGHT),
+        Profile::Byte => source_geometry(&registry.byte.machine, |_| rv64_air::bytes::LOG_HEIGHT),
         Profile::SortedRam | Profile::RamOrigin => {
             source_geometry(&registry.ram(profile).machine, |_| 0)
         }
@@ -1130,17 +1161,17 @@ pub(super) fn compile_member(registry: &Registry, profile: Profile) -> Result<Co
 
 pub(super) fn compile_group(
     registry: &Registry,
-    profile: Profile,
-    count: usize,
+    role: GroupRole,
+    member_count: usize,
 ) -> Result<GroupCompiled, String> {
-    let header = geometry_header(registry, profile, count as u16);
+    let profiles = role.profiles(member_count).ok_or("unsupported native group geometry")?;
+    let mut header = geometry_header(registry, profiles[0], member_count as u16);
+    if role == GroupRole::HighByte {
+        header.counts[Profile::WideHigh as usize] = 1;
+        header.counts[Profile::ByteMem as usize] = 1;
+    }
     let request = RegionalRequest::from_geometry(&header)?;
-    let facts = member_geometry(registry, profile);
-    record_group(
-        registry,
-        &request,
-        GroupSource::Geometry { profile, count, facts: &facts },
-        None,
-        None,
-    )
+    let facts =
+        profiles.into_iter().map(|profile| member_geometry(registry, profile)).collect::<Vec<_>>();
+    record_group(registry, &request, GroupSource::Geometry { role, facts: &facts }, None, None)
 }

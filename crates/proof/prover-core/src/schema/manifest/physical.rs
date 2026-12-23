@@ -9,7 +9,7 @@ use crate::{
 };
 use p3_field::{AbstractField, PrimeField32};
 use serde::{Deserialize, Serialize};
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 pub const LEVELS: usize = u16::BITS as usize;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Header {

@@ -118,11 +118,29 @@ impl Demand {
         record_merge_ranges(&mut self.xor, pad.as_slice().borrow(), u32::try_from(rows).unwrap());
     }
     pub fn add_private_padding(&mut self, block: usize, state: usize, input: usize) {
-        let (block, state, input) = (block as u64, state as u64, input as u64);
-        self.xor.record_count(0, 0, 0, u32::try_from(84 * block + 68 * input).unwrap());
-        self.xor.record_count(0, 0, 2, u32::try_from(state + 3 * block + 19 * input).unwrap());
-        self.masks.record_count(8, 0, 0, u32::try_from(3 * state).unwrap());
-        self.masks.record_count(6, 0, 0, u32::try_from(state).unwrap());
+        // Padding is an all-zero row, including length_delta and position flags.
+        if block != 0 {
+            record_block(
+                &mut self.xor,
+                [F::zero(); BLOCK_WIDTH].as_slice().borrow(),
+                block.try_into().unwrap(),
+            );
+        }
+        if state != 0 {
+            record_state(
+                &mut self.xor,
+                &mut self.masks,
+                [F::zero(); TRANSCRIPT_STATE_WIDTH].as_slice().borrow(),
+                state.try_into().unwrap(),
+            );
+        }
+        if input != 0 {
+            record_input(
+                &mut self.xor,
+                [F::zero(); TRANSCRIPT_INPUT_WIDTH].as_slice().borrow(),
+                input.try_into().unwrap(),
+            );
+        }
     }
 }
 
@@ -135,13 +153,7 @@ fn block_rows(
     for (s, row) in blocks.iter().zip(block_rows.chunks_exact_mut(BLOCK_WIDTH)) {
         let q: &mut BlockCols<F> = row.borrow_mut();
         q.populate(s.scope.map(F::from_canonical_u32), s.length, s.offset, &s.input, s.output);
-        for f in [&q.offset, &q.end, &q.length] {
-            record_canonical(xor, f);
-        }
-        for byte in &q.message {
-            xor.record(byte.as_canonical_u32() as u8, 0, 0);
-        }
-        record_position(xor, &q.position);
+        record_block(xor, q, 1);
         constants[s.scope[1] as usize][0] += q.position.chunk_start;
     }
     zero(block_rows, BLOCK_WIDTH, padded(blocks.len()))
@@ -155,23 +167,13 @@ pub fn cpu(sources: Sources<'_>, demand: &mut Demand) -> [CompressedMatrix<F>; 4
     for (source, row) in state.iter().zip(state_rows.chunks_exact_mut(TRANSCRIPT_STATE_WIDTH)) {
         let q: &mut TranscriptStateCols<F> = row.borrow_mut();
         populate_state(q, source);
-        xor.record(q.sample.raw[3].as_canonical_u32() as u8, 0, 2);
-        for i in 0..4 {
-            masks.record(
-                if i == 3 { 6 } else { 8 },
-                q.sample.byte_bits[i].as_canonical_u32() as usize,
-                q.sample.raw[i].as_canonical_u32() as u8,
-            );
-        }
+        record_state(xor, masks, q, 1);
     }
     let mut input_rows = vec![F::zero(); input.len() * TRANSCRIPT_INPUT_WIDTH];
     for (source, row) in input.iter().zip(input_rows.chunks_exact_mut(TRANSCRIPT_INPUT_WIDTH)) {
         let q: &mut TranscriptInputCols<F> = row.borrow_mut();
         populate_input(q, source);
-        for field in q.fields.iter().chain([&q.offset, &q.end, &q.length]) {
-            record_canonical(xor, field);
-        }
-        record_position(xor, &q.position);
+        record_input(xor, q, 1);
         constants[Purpose::Transcript as usize][0] += q.position.chunk_start;
     }
     let mut merge_rows = vec![F::zero(); merges.len() * MERGE_WIDTH];
@@ -223,9 +225,40 @@ pub fn merge_padding() -> Vec<F> {
     row
 }
 
-fn record_position(xor: &mut XorByteCounts, q: &ChunkCols<F>) {
+fn record_block(xor: &mut XorByteCounts, q: &BlockCols<F>, count: u32) {
+    for field in [&q.offset, &q.end, &q.length] {
+        record_canonical(xor, field, count);
+    }
+    for byte in &q.message {
+        xor.record_count(byte.as_canonical_u32() as u8, 0, 0, count);
+    }
+    record_position(xor, &q.position, count);
+}
+fn record_state(
+    xor: &mut XorByteCounts,
+    masks: &mut ByteMaskCounts,
+    q: &TranscriptStateCols<F>,
+    count: u32,
+) {
+    xor.record_count(q.sample.raw[3].as_canonical_u32() as u8, 0, 2, count);
+    for i in 0..4 {
+        masks.record_count(
+            if i == 3 { 6 } else { 8 },
+            q.sample.byte_bits[i].as_canonical_u32() as usize,
+            q.sample.raw[i].as_canonical_u32() as u8,
+            count,
+        );
+    }
+}
+fn record_input(xor: &mut XorByteCounts, q: &TranscriptInputCols<F>, count: u32) {
+    for field in q.fields.iter().chain([&q.offset, &q.end, &q.length]) {
+        record_canonical(xor, field, count);
+    }
+    record_position(xor, &q.position, count);
+}
+fn record_position(xor: &mut XorByteCounts, q: &ChunkCols<F>, count: u32) {
     for byte in q.counter.iter().chain(&q.remaining).chain(&q.length_delta) {
-        xor.record(byte.as_canonical_u32() as u8, 0, 0);
+        xor.record_count(byte.as_canonical_u32() as u8, 0, 0, count);
     }
 }
 fn record_merge_ranges(xor: &mut XorByteCounts, q: &MergeCols<F>, count: u32) {
@@ -235,8 +268,8 @@ fn record_merge_ranges(xor: &mut XorByteCounts, q: &MergeCols<F>, count: u32) {
         }
     }
 }
-fn record_canonical(xor: &mut XorByteCounts, q: &CanonicalBytesCols<F>) {
+fn record_canonical(xor: &mut XorByteCounts, q: &CanonicalBytesCols<F>, count: u32) {
     for i in 0..4 {
-        xor.record(q.bytes[i].as_canonical_u32() as u8, 0, if i == 3 { 2 } else { 0 });
+        xor.record_count(q.bytes[i].as_canonical_u32() as u8, 0, if i == 3 { 2 } else { 0 }, count);
     }
 }

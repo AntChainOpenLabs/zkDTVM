@@ -1,7 +1,7 @@
 //! Sparse register-file sumchecks for an instruction-ordered Main trace.
 use crate::engine::{
     global_rows::{LinearClaim, LinearFactor},
-    multilinear::{eq, eq_table},
+    multilinear::{eq, eq_table, numeric_eq_table},
     sumcheck::{evaluate, SumcheckTranscript},
 };
 use derive::AlignedBorrow;
@@ -12,24 +12,40 @@ use serde::{Deserialize, Serialize};
 pub const ADDRESS_BITS: usize = 5;
 pub const REGISTERS: usize = 1 << ADDRESS_BITS;
 pub const READ_PORTS: usize = 3;
+/// An RV64 register holds four 16-bit limbs, least significant first.
+pub const WORD_LIMBS: usize = 4;
 const GRAIN: usize = 1 << 14;
-pub const READ_ROUND_VALUES: usize = 6;
-pub const WRITE_ROUND_VALUES: usize = 7;
+const TWIST_DOMAIN: u32 = 0x54574c;
+
+// The CPU read table starts with the time weight and register state.
+// Each port contributes five address factors and the mixed register value.
+const READ_FACTORS: usize = ADDRESS_BITS + 1;
+const READ_TABLE_COLUMNS: usize = 2 + READ_PORTS * READ_FACTORS;
+pub const READ_ROUND_VALUES: usize = 8;
+
+// Five address factors and the mixed difference at the write endpoint.
+// The less-than polynomial adds one more affine factor in each time round.
+pub const WRITE_FACTORS: usize = ADDRESS_BITS + 1;
+pub const WRITE_TABLE_COLUMNS: usize = WRITE_FACTORS + 1;
+pub const WRITE_ROUND_VALUES: usize = WRITE_TABLE_COLUMNS + 1;
+
 pub const PORT_COLUMNS: usize = size_of::<ReadColumns<u8>>();
 pub const MAIN_WIDTH: usize = size_of::<RegisterColumns<u8>>();
 
-/// Original Main columns for one read. The high group is one-hot when the
-/// read is enabled and all zero otherwise. Middle and low keep implicit zeros.
+/// Logical columns for one register read. The first two `high` entries select
+/// registers 0–15 or 16–31. Both are zero for a disabled read. `middle` stores
+/// address bits 3, 2, 1 in order and `low` stores bit 0.
 #[repr(C)]
 #[derive(Clone, Debug, AlignedBorrow)]
-pub struct ReadColumns<T> {
+pub struct ReadColumns<T, const LIMBS: usize = WORD_LIMBS> {
     pub high: [T; 4],
     pub middle: [T; 3],
     pub low: T,
-    pub word: [T; 2],
+    pub word: [T; LIMBS],
 }
 
-impl<T: AbstractField> ReadColumns<T> {
+impl<T: AbstractField, const LIMBS: usize> ReadColumns<T, LIMBS> {
+    /// Read enable after expanding any columns reused by `CpuFull`.
     pub fn enabled(&self) -> T {
         self.high.iter().cloned().sum()
     }
@@ -37,18 +53,18 @@ impl<T: AbstractField> ReadColumns<T> {
 
 #[repr(C)]
 #[derive(Clone, Debug, AlignedBorrow)]
-pub struct RegisterColumns<T> {
+pub struct RegisterColumns<T, const LIMBS: usize = WORD_LIMBS> {
     /// Left operand, right operand and old destination, in that order.
-    pub reads: [ReadColumns<T>; READ_PORTS],
+    pub reads: [ReadColumns<T, LIMBS>; READ_PORTS],
     pub write: T,
-    pub after: [T; 2],
+    pub after: [T; LIMBS],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Cut<T> {
     pub step: [T; 2],
     pub microstep: T,
-    pub words: [[T; 2]; REGISTERS],
+    pub words: [[T; WORD_LIMBS]; REGISTERS],
 }
 
 impl<T: AbstractField + Copy> Cut<T> {
@@ -57,10 +73,10 @@ impl<T: AbstractField + Copy> Cut<T> {
         hash: &mut impl crate::schema::manifest::tree::Hasher<T>,
     ) -> Result<crate::schema::manifest::tree::Digest<T>, &'static str> {
         use crate::protocol::hash::BlakePurpose;
-        let mut input = Vec::with_capacity(5 + 2 * REGISTERS);
+        let mut input = Vec::with_capacity(5 + WORD_LIMBS * REGISTERS);
         input.extend([
             T::from_canonical_u16(0x5246),
-            T::one(),
+            T::from_canonical_u16(2),
             self.step[0],
             self.step[1],
             self.microstep,
@@ -90,7 +106,7 @@ impl<E: AbstractField + Copy, T: SumcheckTranscript<E>> BoundedTape<E> for Fixed
 #[derive(Clone, Copy)]
 pub struct Operand<F> {
     pub register: u8,
-    pub value: [F; 2],
+    pub value: [F; WORD_LIMBS],
     pub enabled: bool,
 }
 
@@ -98,16 +114,21 @@ pub struct Operand<F> {
 pub struct Row<F> {
     pub reads: [Operand<F>; READ_PORTS],
     /// The destination read is the old value. Writes follow all reads.
-    pub write: Option<[F; 2]>,
+    pub write: Option<[F; WORD_LIMBS]>,
 }
 
 impl<F: Field> RegisterColumns<F> {
     pub fn write_row(&mut self, row: Row<F>) {
         for (dst, read) in self.reads.iter_mut().zip(row.reads) {
-            let [high, middle, low] = indices(read.register);
-            dst.high = core::array::from_fn(|i| F::from_bool(read.enabled && high == i));
-            dst.middle = core::array::from_fn(|i| F::from_bool(middle == i + 1));
-            dst.low = F::from_bool(low != 0);
+            let register = read.register;
+            dst.high = [
+                F::from_bool(read.enabled && register < 16),
+                F::from_bool(read.enabled && register >= 16),
+                F::zero(),
+                F::zero(),
+            ];
+            dst.middle = core::array::from_fn(|i| F::from_bool(register & (8 >> i) != 0));
+            dst.low = F::from_bool(register & 1 != 0);
             dst.word = read.value;
         }
         self.write = F::from_bool(row.write.is_some());
@@ -115,16 +136,17 @@ impl<F: Field> RegisterColumns<F> {
     }
 
     pub fn read_row(&self) -> Row<F> {
-        let reads = self.reads.each_ref().map(|read| {
-            let selected =
-                |flags: &[F; 3]| flags.iter().position(|flag| !flag.is_zero()).map_or(0, |i| i + 1);
-            let high = read.high.iter().position(|flag| !flag.is_zero());
-            let middle = selected(&read.middle);
-            let low = usize::from(!read.low.is_zero());
+        let reads = core::array::from_fn(|port| {
+            let read = &self.reads[port];
+            // CpuFull reuses high[2..] on all ports and high[0] on both sources.
+            // Sources always read a register, using x0 for an immediate.
+            let register = [read.high[1], read.middle[0], read.middle[1], read.middle[2], read.low]
+                .into_iter()
+                .fold(0u8, |address, bit| 2 * address + u8::from(!bit.is_zero()));
             Operand {
-                register: (high.unwrap_or(0) * 8 + middle * 2 + low) as u8,
+                register,
                 value: read.word,
-                enabled: high.is_some(),
+                enabled: port < 2 || !read.high[0].is_zero() || !read.high[1].is_zero(),
             }
         });
         Row { reads, write: (!self.write.is_zero()).then_some(self.after) }
@@ -136,9 +158,9 @@ pub struct Proof<E> {
     pub address: [[E; 3]; ADDRESS_BITS],
     pub read_rounds: Vec<[E; READ_ROUND_VALUES]>,
     pub read_state: E,
-    pub read_ports: [[E; 4]; READ_PORTS],
+    pub read_ports: [[E; READ_FACTORS]; READ_PORTS],
     pub write_rounds: Vec<[E; WRITE_ROUND_VALUES]>,
-    pub write_port: [E; 5],
+    pub write_port: [E; WRITE_FACTORS],
 }
 
 impl<E> Proof<E> {
@@ -148,15 +170,18 @@ impl<E> Proof<E> {
     }
 }
 
-/// These points and affine values must be authenticated against the original
-/// Main. The high selector includes read enable. Writes keep a separate enable.
+/// Authenticate both sets of affine openings against the original Main trace.
+/// The old destination read includes its enable in the highest address factor.
+/// When `write = 0`, the CPU AIR enforces `after = old` limb by limb, including
+/// on microsteps and padding rows. The write opening can therefore use
+/// `after - old` directly.
 pub struct Claims<E> {
     pub eta: E,
     pub address: [E; ADDRESS_BITS],
     pub read_point: Vec<E>,
     pub write_point: Vec<E>,
-    pub read_ports: [[E; 4]; READ_PORTS],
-    pub write_port: [E; 5],
+    pub read_ports: [[E; READ_FACTORS]; READ_PORTS],
+    pub write_port: [E; WRITE_FACTORS],
 }
 
 impl<E: AbstractField + Copy> Claims<E> {
@@ -165,14 +190,14 @@ impl<E: AbstractField + Copy> Claims<E> {
         address: [E; ADDRESS_BITS],
         read_point: Vec<E>,
         write_point: Vec<E>,
-        read_ports: [[E; 4]; READ_PORTS],
-        write_port: [E; 5],
+        read_ports: [[E; READ_FACTORS]; READ_PORTS],
+        write_port: [E; WRITE_FACTORS],
     ) -> Self {
         Self { eta, address, read_point, write_point, read_ports, write_port }
     }
 
     pub fn main_openings(&self, source: usize, first_column: usize) -> [LinearClaim<E>; 2] {
-        let [high, middle, low] = selectors(&self.address);
+        let bits = selectors(&self.address);
         let factor = |value, constant, terms| LinearFactor { value, constant, terms };
         let selector = |base: usize, weights: &[E], value| {
             factor(
@@ -186,26 +211,30 @@ impl<E: AbstractField + Copy> Claims<E> {
             )
         };
         let zero = E::zero();
-        let one = E::one();
+        let powers = word_weights(self.eta);
+        let word_terms =
+            |first: usize| powers.into_iter().enumerate().map(move |(i, w)| (first + i, w));
         let read = self
             .read_ports
             .iter()
             .enumerate()
-            .flat_map(|(i, &[h, m, l, word])| {
-                let base = first_column + i * PORT_COLUMNS;
+            .flat_map(|(port, &[bit4, bit3, bit2, bit1, bit0, word])| {
+                let base = first_column + port * PORT_COLUMNS;
                 [
-                    factor(
-                        h,
-                        zero,
-                        high.iter().enumerate().map(|(i, &weight)| (base + i, weight)).collect(),
-                    ),
-                    selector(base + 4, &middle, m),
-                    selector(base + 7, &low, l),
-                    factor(word, zero, vec![(base + 8, one), (base + 9, self.eta)]),
+                    if port == 2 {
+                        factor(bit4, zero, vec![(base, bits[0][0]), (base + 1, bits[0][1])])
+                    } else {
+                        selector(base + 1, &bits[0], bit4)
+                    },
+                    selector(base + 4, &bits[1], bit3),
+                    selector(base + 5, &bits[2], bit2),
+                    selector(base + 6, &bits[3], bit1),
+                    selector(base + 7, &bits[4], bit0),
+                    factor(word, zero, word_terms(base + 8).collect()),
                 ]
             })
             .collect();
-        let [write, h, m, l, delta] = self.write_port;
+        let [bit4, bit3, bit2, bit1, bit0, delta] = self.write_port;
         let base = first_column + 2 * PORT_COLUMNS;
         let write_column = base + PORT_COLUMNS;
         [
@@ -214,19 +243,17 @@ impl<E: AbstractField + Copy> Claims<E> {
                 source,
                 point: self.write_point.clone(),
                 factors: vec![
-                    factor(write, zero, vec![(write_column, one)]),
-                    selector(base + 1, &high, h),
-                    selector(base + 4, &middle, m),
-                    selector(base + 7, &low, l),
+                    selector(base + 1, &bits[0], bit4),
+                    selector(base + 4, &bits[1], bit3),
+                    selector(base + 5, &bits[2], bit2),
+                    selector(base + 6, &bits[3], bit1),
+                    selector(base + 7, &bits[4], bit0),
                     factor(
                         delta,
                         zero,
-                        vec![
-                            (write_column + 1, one),
-                            (write_column + 2, self.eta),
-                            (base + 8, -one),
-                            (base + 9, -self.eta),
-                        ],
+                        word_terms(write_column + 1)
+                            .chain(word_terms(base + 8).map(|(i, w)| (i, -w)))
+                            .collect(),
                     ),
                 ],
             },
@@ -234,20 +261,20 @@ impl<E: AbstractField + Copy> Claims<E> {
     }
 }
 
-pub fn indices(register: u8) -> [usize; 3] {
-    [usize::from(register >> 3), usize::from(register >> 1 & 3), usize::from(register & 1)]
+// Each address bit is opened separately. Only the time sumcheck
+// multiplies the five affine factors.
+pub fn selectors<E: AbstractField + Copy>(address: &[E]) -> [[E; 2]; ADDRESS_BITS] {
+    core::array::from_fn(|i| [E::one() - address[i], address[i]])
 }
 
-pub fn selectors<E: AbstractField + Copy>(address: &[E]) -> [Vec<E>; 3] {
-    [eq_table(&address[..2]), eq_table(&address[2..4]), eq_table(&address[4..])]
+// The word is fixed before eta is sampled. Keep each port affine in Main.
+pub fn word_weights<E: AbstractField + Copy>(eta: E) -> [E; WORD_LIMBS] {
+    let square = eta.square();
+    [E::one(), eta, square, square * eta]
 }
 
-fn pack<F: Field, E: ExtensionField<F>>(word: [F; 2], eta: E) -> E {
-    E::from_base(word[0]) + eta * E::from_base(word[1])
-}
-
-fn mix<E: AbstractField + Copy>(word: [E; 2], eta: E) -> E {
-    word[0] + eta * word[1]
+fn mix<E: AbstractField + Copy>(word: [E; WORD_LIMBS], eta: E) -> E {
+    word[0] + eta * (word[1] + eta * (word[2] + eta * word[3]))
 }
 
 pub fn bind_round<E: AbstractField + Copy, const N: usize>(
@@ -265,19 +292,25 @@ pub fn bind_round<E: AbstractField + Copy, const N: usize>(
     Ok(challenge)
 }
 
-fn port<E: AbstractField + Copy>(columns: [E; 5]) -> E {
-    columns[..4].iter().copied().product()
+#[inline]
+fn read_port_factors<E: Copy>(fields: &[E; READ_TABLE_COLUMNS]) -> [[E; READ_FACTORS]; READ_PORTS] {
+    core::array::from_fn(|port| {
+        let start = 2 + READ_FACTORS * port;
+        fields[start..start + READ_FACTORS].try_into().unwrap()
+    })
 }
 
 fn read_at<E: AbstractField + Copy>(
-    values: &[[E; 4]; READ_PORTS],
+    values: &[[E; READ_FACTORS]; READ_PORTS],
     state: E,
     weights: [E; READ_PORTS],
 ) -> E {
     values
         .iter()
         .zip(weights)
-        .map(|(&[high, middle, low, word], weight)| weight * high * middle * low * (word - state))
+        .map(|(&[bit4, bit3, bit2, bit1, bit0, word], weight)| {
+            weight * bit4 * bit3 * bit2 * bit1 * bit0 * (word - state)
+        })
         .sum()
 }
 
@@ -295,7 +328,7 @@ pub fn start<E: AbstractField + Copy>(
     height: usize,
     tape: &mut impl SumcheckTranscript<E>,
 ) -> (E, [E; READ_PORTS], Vec<E>) {
-    tape.observe(E::from_canonical_u32(0x545749));
+    tape.observe(E::from_canonical_u32(TWIST_DOMAIN));
     tape.observe(E::from_canonical_usize(height));
     let eta = tape.sample();
     let weights = core::array::from_fn(|_| tape.sample());
@@ -307,21 +340,31 @@ pub fn initial_write<E: AbstractField + Copy>(
     address: &[E],
     eta: E,
     exit_weight: E,
-    initial: &[[E; 2]; REGISTERS],
-    final_: &[[E; 2]; REGISTERS],
+    initial: &[[E; WORD_LIMBS]; REGISTERS],
+    final_: &[[E; WORD_LIMBS]; REGISTERS],
     read_state: E,
 ) -> E {
-    let eq = eq_table(address);
-    let initial = initial.iter().zip(&eq).map(|(&v, &w)| w * mix(v, eta)).sum::<E>();
-    let final_ = final_.iter().zip(eq).map(|(&v, w)| w * mix(v, eta)).sum::<E>();
+    initial_write_with_weights(&eq_table(address), eta, exit_weight, initial, final_, read_state)
+}
+
+fn initial_write_with_weights<E: AbstractField + Copy>(
+    eq: &[E],
+    eta: E,
+    exit_weight: E,
+    initial: &[[E; WORD_LIMBS]; REGISTERS],
+    final_: &[[E; WORD_LIMBS]; REGISTERS],
+    read_state: E,
+) -> E {
+    let initial = initial.iter().zip(eq).map(|(&v, &w)| w * mix(v, eta)).sum::<E>();
+    let final_ = final_.iter().zip(eq).map(|(&v, &w)| w * mix(v, eta)).sum::<E>();
     read_state - initial + exit_weight * (final_ - initial)
 }
 
 pub fn replay<E: AbstractField + Copy>(
     height: usize,
     proof: &Proof<E>,
-    initial: &[[E; 2]; REGISTERS],
-    final_: &[[E; 2]; REGISTERS],
+    initial: &[[E; WORD_LIMBS]; REGISTERS],
+    final_: &[[E; WORD_LIMBS]; REGISTERS],
     tape: &mut impl SumcheckTranscript<E>,
     assert_eq: impl FnMut(E, E) -> Result<(), &'static str>,
 ) -> Result<Claims<E>, &'static str> {
@@ -343,8 +386,8 @@ pub fn replay_bounded<E: AbstractField + Copy>(
     height: E,
     enabled: &[E],
     proof: &Proof<E>,
-    initial: &[[E; 2]; REGISTERS],
-    final_: &[[E; 2]; REGISTERS],
+    initial: &[[E; WORD_LIMBS]; REGISTERS],
+    final_: &[[E; WORD_LIMBS]; REGISTERS],
     tape: &mut impl BoundedTape<E>,
     mut assert_eq: impl FnMut(E, E) -> Result<(), &'static str>,
 ) -> Result<Claims<E>, &'static str> {
@@ -352,7 +395,7 @@ pub fn replay_bounded<E: AbstractField + Copy>(
         return Err("Twist bounded round inventory");
     }
     let one = E::one();
-    tape.observe(one, E::from_canonical_u32(0x545749));
+    tape.observe(one, E::from_canonical_u32(TWIST_DOMAIN));
     tape.observe(one, height);
     let eta = tape.sample(one);
     let weights = core::array::from_fn(|_| tape.sample(one));
@@ -398,7 +441,8 @@ pub fn replay_bounded<E: AbstractField + Copy>(
     )?;
     assert_eq(
         claim,
-        (less_than(&write_point, &read_point) + exit_weight) * port(write_port) * write_port[4],
+        (less_than(&write_point, &read_point) + exit_weight)
+            * write_port.into_iter().product::<E>(),
     )?;
     for value in write_port {
         tape.observe(one, value);
@@ -453,23 +497,23 @@ fn time_rounds<
 }
 
 pub fn read_time_rounds<E: AbstractField + Copy + PartialEq + Send + Sync>(
-    table: Vec<[E; 14]>,
+    table: Vec<[E; READ_TABLE_COLUMNS]>,
     claim: E,
     weights: [E; READ_PORTS],
     tape: &mut impl SumcheckTranscript<E>,
-) -> Result<(Vec<[E; READ_ROUND_VALUES]>, Vec<E>, [E; 14]), &'static str> {
-    time_rounds(table, claim, tape, |f| {
-        let ports = core::array::from_fn(|i| f[2 + 4 * i..6 + 4 * i].try_into().unwrap());
-        f[0] * read_at(&ports, f[1], weights)
+) -> Result<(Vec<[E; READ_ROUND_VALUES]>, Vec<E>, [E; READ_TABLE_COLUMNS]), &'static str> {
+    time_rounds(table, claim, tape, |fields| {
+        let ports = read_port_factors(&fields);
+        fields[0] * read_at(&ports, fields[1], weights)
     })
 }
 
 pub fn write_time_rounds<E: AbstractField + Copy + PartialEq + Send + Sync>(
-    table: Vec<[E; 6]>,
+    table: Vec<[E; WRITE_TABLE_COLUMNS]>,
     claim: E,
     tape: &mut impl SumcheckTranscript<E>,
-) -> Result<(Vec<[E; WRITE_ROUND_VALUES]>, Vec<E>, [E; 6]), &'static str> {
-    time_rounds(table, claim, tape, |f| port(f[..5].try_into().unwrap()) * f[4] * f[5])
+) -> Result<(Vec<[E; WRITE_ROUND_VALUES]>, Vec<E>, [E; WRITE_TABLE_COLUMNS]), &'static str> {
+    time_rounds(table, claim, tape, |f| f.into_iter().product())
 }
 
 pub fn checked<E: AbstractField + Copy + PartialEq>(a: E, b: E) -> Result<(), &'static str> {
@@ -482,8 +526,8 @@ pub fn checked<E: AbstractField + Copy + PartialEq>(a: E, b: E) -> Result<(), &'
 
 pub fn prove<F: Field, E: ExtensionField<F>>(
     rows: &[Row<F>],
-    initial: &[[F; 2]; REGISTERS],
-    final_: &[[F; 2]; REGISTERS],
+    initial: &[[F; WORD_LIMBS]; REGISTERS],
+    final_: &[[F; WORD_LIMBS]; REGISTERS],
     tape: &mut impl SumcheckTranscript<E>,
 ) -> Result<(Proof<E>, Claims<E>), &'static str> {
     prove_indexed(rows.len(), |i| rows[i], initial, final_, tape)
@@ -494,8 +538,8 @@ pub fn prove<F: Field, E: ExtensionField<F>>(
 pub fn prove_original<F: Field, E: ExtensionField<F>>(
     rows: usize,
     original: impl Fn(usize, usize) -> F + Sync,
-    initial: &[[F; 2]; REGISTERS],
-    final_: &[[F; 2]; REGISTERS],
+    initial: &[[F; WORD_LIMBS]; REGISTERS],
+    final_: &[[F; WORD_LIMBS]; REGISTERS],
     tape: &mut impl SumcheckTranscript<E>,
 ) -> Result<(Proof<E>, Claims<E>), &'static str> {
     use core::borrow::Borrow;
@@ -510,8 +554,8 @@ pub fn prove_original<F: Field, E: ExtensionField<F>>(
 fn prove_indexed<F: Field, E: ExtensionField<F>>(
     rows: usize,
     row: impl Fn(usize) -> Row<F> + Sync,
-    initial: &[[F; 2]; REGISTERS],
-    final_: &[[F; 2]; REGISTERS],
+    initial: &[[F; WORD_LIMBS]; REGISTERS],
+    final_: &[[F; WORD_LIMBS]; REGISTERS],
     tape: &mut impl SumcheckTranscript<E>,
 ) -> Result<(Proof<E>, Claims<E>), &'static str> {
     if !rows.is_power_of_two() {
@@ -519,7 +563,10 @@ fn prove_indexed<F: Field, E: ExtensionField<F>>(
     }
     let height = rows.ilog2() as usize;
     let (eta, weights, time) = start(height, tape);
-    let time_eq = eq_table(&time);
+    let [_, w1, w2, w3] = word_weights(eta);
+    let pack =
+        |word: [F; WORD_LIMBS]| E::from_base(word[0]) + w1 * word[1] + w2 * word[2] + w3 * word[3];
+    let time_eq = numeric_eq_table(&time);
     let last_writes = (0..rows.div_ceil(GRAIN))
         .into_par_iter()
         .map(|block| {
@@ -537,7 +584,7 @@ fn prove_indexed<F: Field, E: ExtensionField<F>>(
     let before = last_writes
         .into_iter()
         .map(|last| {
-            let before = state.map(|word| pack(word, eta));
+            let before = state.map(pack);
             for (current, written) in state.iter_mut().zip(last) {
                 if let Some(value) = written {
                     *current = value;
@@ -548,14 +595,15 @@ fn prove_indexed<F: Field, E: ExtensionField<F>>(
         .collect::<Vec<_>>();
     let delta = |row: &Row<F>| {
         row.write.map(|after| {
-            (usize::from(row.reads[2].register), pack(after, eta) - pack(row.reads[2].value, eta))
+            let delta = core::array::from_fn(|i| after[i] - row.reads[2].value[i]);
+            (usize::from(row.reads[2].register), pack(delta))
         })
     };
     let mut claim = E::zero();
     let mut address = Vec::with_capacity(ADDRESS_BITS);
     let mut address_rounds = [[E::zero(); 3]; ADDRESS_BITS];
     for (round, values) in address_rounds.iter_mut().enumerate() {
-        let prefix = eq_table(&address);
+        let prefix = numeric_eq_table(&address);
         let half = REGISTERS >> (round + 1);
         let mask = 2 * half - 1;
         *values = time_eq
@@ -579,7 +627,7 @@ fn prove_indexed<F: Field, E: ExtensionField<F>>(
                         let prefix_weight = prefix[k >> (ADDRESS_BITS - round)];
                         let v0 = projected[suffix];
                         let v1 = projected[suffix + half];
-                        let expected = pack(read.value, eta);
+                        let expected = pack(read.value);
                         let weighted = weight * time * prefix_weight;
                         let far: E = weighted * (expected + v0 - v1.double());
                         if k & half == 0 {
@@ -600,12 +648,13 @@ fn prove_indexed<F: Field, E: ExtensionField<F>>(
         address.push(bind_round(values, &mut claim, tape, &mut checked)?);
     }
     let selectors = selectors(&address);
-    let select = |k| {
-        let index = indices(k);
-        core::array::from_fn::<_, 3, _>(|i| selectors[i][index[i]])
+    let select = |register: u8| {
+        core::array::from_fn::<_, ADDRESS_BITS, _>(|i| {
+            selectors[i][usize::from((register >> (4 - i)) & 1)]
+        })
     };
-    let weights_address = eq_table(&address);
-    let mut read_table = vec![[E::zero(); 14]; rows];
+    let weights_address = numeric_eq_table(&address);
+    let mut read_table = vec![[E::zero(); READ_TABLE_COLUMNS]; rows];
     read_table
         .par_chunks_mut(GRAIN)
         .enumerate()
@@ -616,13 +665,15 @@ fn prove_indexed<F: Field, E: ExtensionField<F>>(
             for (offset, (fields, &time)) in output.iter_mut().zip(time).enumerate() {
                 let row = row(block * GRAIN + offset);
                 fields[..2].copy_from_slice(&[time, value]);
-                for (fields, read) in fields[2..].chunks_exact_mut(4).zip(row.reads) {
-                    let [high, middle, low] = select(read.register);
-                    fields.copy_from_slice(&[
-                        high * E::from_bool(read.enabled),
-                        middle,
-                        low,
-                        pack(read.value, eta),
+                for (port, read) in fields[2..].chunks_exact_mut(READ_FACTORS).zip(row.reads) {
+                    let [bit4, bit3, bit2, bit1, bit0] = select(read.register);
+                    port.copy_from_slice(&[
+                        bit4 * E::from_bool(read.enabled),
+                        bit3,
+                        bit2,
+                        bit1,
+                        bit0,
+                        pack(read.value),
                     ]);
                 }
                 if let Some((k, d)) = delta(&row) {
@@ -630,12 +681,9 @@ fn prove_indexed<F: Field, E: ExtensionField<F>>(
                 }
             }
         });
-    let read_ports = |fields: &[E; 14]| {
-        core::array::from_fn(|i| fields[2 + 4 * i..6 + 4 * i].try_into().unwrap())
-    };
     let (read_rounds, read_point, read) = read_time_rounds(read_table, claim, weights, tape)?;
     let read_state = read[1];
-    let read_ports = read_ports(&read);
+    let read_ports = read_port_factors(&read);
     tape.observe(read_state);
     for value in read_ports.into_iter().flatten() {
         tape.observe(value);
@@ -643,8 +691,15 @@ fn prove_indexed<F: Field, E: ExtensionField<F>>(
     let exit_weight = tape.sample();
     let initial_ext = initial.map(|word| word.map(E::from_base));
     let final_ext = final_.map(|word| word.map(E::from_base));
-    claim = initial_write(&address, eta, exit_weight, &initial_ext, &final_ext, read_state);
-    let mut lt = eq_table(&read_point);
+    claim = initial_write_with_weights(
+        &weights_address,
+        eta,
+        exit_weight,
+        &initial_ext,
+        &final_ext,
+        read_state,
+    );
+    let mut lt = numeric_eq_table(&read_point);
     let mut suffix = exit_weight;
     for value in lt.iter_mut().rev() {
         let weight = *value;
@@ -656,20 +711,13 @@ fn prove_indexed<F: Field, E: ExtensionField<F>>(
         .zip(lt)
         .map(|(i, lt)| {
             let row = row(i);
-            let k = row.reads[2].register;
-            let [a, b, c] = select(if row.reads[2].enabled { k } else { k & 7 });
-            [
-                E::from_bool(row.write.is_some()),
-                a,
-                b,
-                c,
-                delta(&row).map_or_else(E::zero, |(_, d)| d),
-                lt,
-            ]
+            let destination = row.reads[2].register;
+            let [bit4, bit3, bit2, bit1, bit0] = select(destination);
+            [bit4, bit3, bit2, bit1, bit0, delta(&row).map_or_else(E::zero, |(_, d)| d), lt]
         })
         .collect::<Vec<_>>();
     let (write_rounds, write_point, write) = write_time_rounds(write_table, claim, tape)?;
-    let write_port: [E; 5] = write[..5].try_into().unwrap();
+    let write_port: [E; WRITE_FACTORS] = write[..WRITE_FACTORS].try_into().unwrap();
     for value in write_port {
         tape.observe(value);
     }

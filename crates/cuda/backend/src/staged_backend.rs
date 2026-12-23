@@ -14,6 +14,7 @@ use cuda_kernels::{
 };
 use pcs::whir::whir_helpers::StackedBatchLayout;
 use prover_core::{
+    engine::hart_rows::{stride_dimensions, NativePacking},
     protocol::traits::{Commitment, ProofProtocol},
     Val,
 };
@@ -156,7 +157,7 @@ pub struct PermutationCommitDescriptor {
     pub log_blowup: usize,
     pub layout_policy: prover_core::protocol::traits::PcsLayoutPolicy,
     pub encoding_budget: Option<crate::pcs_commit::compact::EncodingBudget>,
-    pub native: Option<pcs::whir::paired::CompactGeometry>,
+    pub native: Option<NativePacking>,
 }
 
 /// Generic device commitment state returned to the product transcript binding.
@@ -194,8 +195,8 @@ where
         .iter()
         .map(CompactSource::dimensions)
         .map(|dims| {
-            if let Some(geometry) = descriptor.native {
-                prover_core::engine::hart_rows::stride_dimensions(dims, 5, geometry)
+            if let Some(packing) = descriptor.native {
+                stride_dimensions(dims, crate::EXT_DEGREE, packing)
             } else {
                 dims
             }
@@ -204,7 +205,7 @@ where
     let layout = pcs::whir::PairedBatchLayout::with_geometry(
         pcs::whir::PairedBatchKind::P,
         &dimensions,
-        descriptor.native.unwrap_or_else(S::compact_geometry),
+        descriptor.native.map_or_else(S::compact_geometry, |packing| packing.geometry),
     )
     .map_err(|_| "invalid compact auxiliary layout")?;
     let descriptor = DeviceCommitDescriptor {
@@ -330,7 +331,7 @@ impl GpuMerkleStacked<KoalaBear> {
                         .map(|q| (q & ((1usize << local_log) - 1)) as u32)
                         .collect::<Vec<_>>();
                     let paths = cuda_kernels::ops::iopp::get_merkle_paths(
-                        &[&member.merkle],
+                        &member.merkle,
                         local_log as u32,
                         &local,
                         stream,
@@ -347,22 +348,18 @@ impl GpuMerkleStacked<KoalaBear> {
                         source.query_rows(&absolute, stream, pool)?
                     } else {
                         cuda_kernels::ops::iopp::get_leaves_value(
-                            &[&member.merkle],
+                            &member.merkle,
                             local_log as u32,
                             &local,
                             stream,
                             pool,
                         )
                         .map_err(|_| "cuda merkle leaves")?
-                        .into_iter()
-                        .map(|mut b| b.remove(0))
-                        .collect()
                     };
-                    Ok(slots
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &slot)| (slot, (rows[i].clone(), paths[i][0].clone())))
-                        .collect::<Vec<_>>())
+                    if slots.len() != rows.len() || slots.len() != paths.len() {
+                        return Err("CUDA commitment query count mismatch");
+                    }
+                    Ok(slots.iter().copied().zip(rows.into_iter().zip(paths)).collect::<Vec<_>>())
                 };
                 if let Some(lane) = &member.lane {
                     lane.group.submit(lane.rank, || {
@@ -386,14 +383,14 @@ impl GpuMerkleStacked<KoalaBear> {
         if let Some(upper) = &self.upper {
             let ranks = projected.iter().map(|q| (q >> local_log) as u32).collect::<Vec<_>>();
             let paths = cuda_kernels::ops::iopp::get_merkle_paths(
-                &[upper],
+                upper,
                 upper.max_log_n as u32,
                 &ranks,
                 stream,
                 pool,
             )?;
             for (value, path) in result.iter_mut().zip(paths) {
-                value.1.extend_from_slice(&path[0]);
+                value.1.extend(path);
             }
         }
         Ok(result)

@@ -20,11 +20,13 @@ pub fn queue_node<T: AbstractField + Copy>(
 ) -> Result<Digest<T>, &'static str> {
     hash.hash(BlakePurpose::HintQueue, &queue_node_words(length, tail))
 }
-pub fn queue_node_words<T: AbstractField>(length: &[T; 4], tail: &Digest<T>) -> Vec<T> {
-    let mut words = vec![T::from_canonical_u16(VERSION), T::one()];
-    words.extend(length.iter().cloned());
-    words.extend(tail.iter().cloned());
-    words
+pub fn queue_node_words<T: AbstractField>(length: &[T; 4], tail: &Digest<T>) -> [T; 22] {
+    std::array::from_fn(|i| match i {
+        0 => T::from_canonical_u16(VERSION),
+        1 => T::one(),
+        2..=5 => length[i - 2].clone(),
+        _ => tail[i - 6].clone(),
+    })
 }
 
 /// Before/after carry of the chronological simple-call stream. Its canonical

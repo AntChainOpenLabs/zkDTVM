@@ -31,6 +31,12 @@ enum Command {
     Build(zkdtvm_build::BuildArgs),
     #[cfg(feature = "cpu")]
     Key(host::Key),
+    /// Interpret an RV64IM ELF with the default execution and ELF limits.
+    ///
+    /// Machine limits apply. This command has no configurable cycle, ELF expansion
+    /// or I/O budgets. Constrain standalone runs in the host environment. For
+    /// proving, use --max-cycles and --max-elf-words on the prove command.
+    /// The SDK also supports per-write and total I/O budgets.
     #[cfg(feature = "cpu")]
     Execute(host::Execute),
     #[cfg(feature = "cpu")]

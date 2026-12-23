@@ -81,25 +81,30 @@ pub(crate) struct SealReceiptRef<'a> {
 }
 
 impl<'a> SealReceiptRef<'a> {
-    fn decode_inner(bytes: &'a [u8]) -> Result<(Self, VerifiedSeal), VerifyError> {
+    fn split(bytes: &'a [u8]) -> Result<Self, VerifyError> {
         let (header, payload) =
             bytes.split_first_chunk::<RECEIPT_HEADER_BYTES>().ok_or(VerifyError::Encoding)?;
         let header = ReceiptHeader::decode(header)?;
         header.admit_lengths(bytes.len() as u64, MAX_SEAL_BYTES as u64)?;
         let (public, seal) = payload.split_at(header.public_len as usize);
-        let statement = receipt_statement(seal)?;
-        Ok((Self { header, public, seal }, statement))
+        Ok(Self { header, public, seal })
+    }
+
+    pub(crate) fn checked(bytes: &'a [u8]) -> Result<(Self, VerifiedSeal), crate::VerifyError> {
+        let format = crate::VerifyError::ReceiptFormat;
+        let receipt = Self::split(bytes).map_err(|_| format)?;
+        let statement = receipt_statement(receipt.seal).map_err(|_| format)?;
+        if receipt.header.program != statement.elf_sha256 {
+            return Err(format);
+        }
+        Ok((receipt, statement))
     }
 
     #[cfg(feature = "catalog")]
     pub fn decode(bytes: &'a [u8]) -> Result<Self, VerifyError> {
-        let (header, payload) =
-            bytes.split_first_chunk::<RECEIPT_HEADER_BYTES>().ok_or(VerifyError::Encoding)?;
-        let header = ReceiptHeader::decode(header)?;
-        header.admit_lengths(bytes.len() as u64, MAX_SEAL_BYTES as u64)?;
-        let (public, seal) = payload.split_at(header.public_len as usize);
-        admit_seal_payload(seal)?;
-        Ok(Self { header, public, seal })
+        let receipt = Self::split(bytes)?;
+        admit_seal_payload(receipt.seal)?;
+        Ok(receipt)
     }
 }
 
@@ -119,11 +124,7 @@ pub struct Receipt {
 impl Receipt {
     /// Decode the envelope. Authenticate the returned receipt with a trusted key.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::VerifyError> {
-        let (receipt, statement) =
-            SealReceiptRef::decode_inner(bytes).map_err(|_| crate::VerifyError::ReceiptFormat)?;
-        if receipt.header.program != statement.elf_sha256 {
-            return Err(crate::VerifyError::ReceiptFormat);
-        }
+        let (receipt, statement) = SealReceiptRef::checked(bytes)?;
         Ok(Self {
             header: receipt.header,
             public: receipt.public.to_vec(),
@@ -167,6 +168,14 @@ impl Receipt {
         bytes.extend_from_slice(&self.public);
         bytes.extend_from_slice(&self.seal);
         bytes
+    }
+
+    /// Write the same envelope as `to_bytes` without copying the payloads.
+    #[cfg(feature = "std")]
+    pub fn write_to(&self, mut writer: impl std::io::Write) -> std::io::Result<()> {
+        writer.write_all(&self.header.encode())?;
+        writer.write_all(&self.public)?;
+        writer.write_all(&self.seal)
     }
 
     /// Borrow the bare Seal, independent of the receipt envelope.

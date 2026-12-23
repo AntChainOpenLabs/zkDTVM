@@ -1,6 +1,7 @@
 //! Terminal matrix commitments and Seal opening.
 
 use super::*;
+use p3_field::AbstractField;
 
 pub struct SealOriginal {
     stacked_tree: crate::staged_backend::GpuMerkleStacked<F>,
@@ -448,13 +449,16 @@ impl blake3_air::blake3::NativeWitnessWriter for ReadyMain {
             cudart::allocation::STAGING_TILE_BYTES,
             matrix::{PackedBacking, PackedMatrix},
         };
-        let write = |ready: &ReadyMain| {
-            let stored = source.stored_rows();
-            let width = source.width();
-            let height = 1 << source.placement().log_height();
-            let bytes = (stored + 1) * width * size_of::<F>();
-            let (_, resident) = ready.witness_capacity()?;
-            if bytes + bytes.min(STAGING_TILE_BYTES) > resident {
+        let stored = source.stored_rows();
+        let width = source.width();
+        let height = 1 << source.placement().log_height();
+        let bytes = (stored + 1) * width * size_of::<F>();
+        let needed = bytes + bytes.min(STAGING_TILE_BYTES);
+        if needed > self.witness_capacity()?.1 {
+            return Ok(source.materialize_main().into());
+        }
+        let write = |ready: &ReadyMain, local: bool| {
+            if !local && needed > ready.witness_capacity()?.1 {
                 return Ok(source.materialize_main().into());
             }
             let d = ready.terminal();
@@ -477,7 +481,7 @@ impl blake3_air::blake3::NativeWitnessWriter for ReadyMain {
             }
             Ok(device_original(matrix, source.padding_row().to_vec()))
         };
-        let (trace, replica) = self.generate_pair(write, write)?;
+        let (trace, replica) = self.generate_pair(|r| write(r, true), |r| write(r, false))?;
         self.keep_main_replicas([&trace], replica);
         Ok(trace)
     }
@@ -491,15 +495,18 @@ impl blake3_air::blake3::NativeWitnessWriter for ReadyMain {
             matrix::{PackedBacking, PackedMatrix},
             ops::terminal::terminal_place_columns_cuda,
         };
-        let write = |ready: &ReadyMain| {
-            let d = ready.terminal();
-            let (_, resident) = ready.witness_capacity()?;
-            let pitch = source.stored + 1;
-            let bytes = pitch * source.width * size_of::<F>();
-            let input = source.pieces.iter().map(|p| std::mem::size_of_val(*p)).max().unwrap_or(0);
-            if bytes + input > resident {
+        let pitch = source.stored + 1;
+        let bytes = pitch * source.width * size_of::<F>();
+        let input = source.pieces.iter().map(|p| std::mem::size_of_val(*p)).max().unwrap_or(0);
+        let needed = bytes + input;
+        if needed > self.witness_capacity()?.1 {
+            return Ok(source.materialize().into());
+        }
+        let write = |ready: &ReadyMain, local: bool| {
+            if !local && needed > ready.witness_capacity()?.1 {
                 return Ok(source.materialize().into());
             }
+            let d = ready.terminal();
             let original = d.alloc::<u8>(bytes)?;
             cuda_check(unsafe {
                 cudaMemsetAsync(original.as_mut_ptr().cast(), 0, bytes, d.stream.as_raw())
@@ -530,16 +537,21 @@ impl blake3_air::blake3::NativeWitnessWriter for ReadyMain {
                     source.pieces.iter().map(|p| std::mem::size_of_val(*p)).sum::<usize>()
                 );
             }
-            ready.resident_trace(PackedMatrix::new(
+            let matrix = PackedMatrix::new(
                 PackedBacking::Device(original),
                 1 << log_height,
                 source.stored,
                 vec![size_of::<F>() as u8; source.width],
                 d.stream,
                 d.pool,
-            ))
+            );
+            // The peer's submit waits for this same consumer stream before handoff.
+            if local {
+                d.stream.synchronize().map_err(|_| "CUDA placed Main completion")?;
+            }
+            Ok(device_original(matrix, vec![F::zero(); source.width]))
         };
-        let (trace, replica) = self.generate_pair(write, write)?;
+        let (trace, replica) = self.generate_pair(|r| write(r, true), |r| write(r, false))?;
         self.keep_main_replicas([&trace], replica);
         Ok(trace)
     }
@@ -550,23 +562,17 @@ impl blake3_air::blake3::NativeWitnessWriter for ReadyMain {
         placement: Option<blake3_air::blake3::controllers::Placement<'_>>,
         demand: &mut blake3_air::blake3::controllers::Demand,
     ) -> Result<[BackendTrace<crate::device::CudaResident>; 4], &'static str> {
-        let write = |ready: &ReadyMain, demand: &mut blake3_air::blake3::controllers::Demand| {
-            let d = ready.terminal();
-            let (bytes, resident) = ready.witness_capacity()?;
-            let [block, state, input, merge] = cuda_kernels::blake3_witness::write_controllers(
-                &sources, placement, demand, d.host, bytes, resident, d.stream, d.pool,
-            )?;
-            Ok([
-                ready.witness_trace(block)?,
-                ready.witness_trace(state)?,
-                ready.witness_trace(input)?,
-                ready.witness_trace(merge)?,
-            ])
-        };
-        let (traces, replicas) = self.generate_pair(
-            |ready| write(ready, demand),
-            |ready| write(ready, &mut Default::default()),
-        )?;
+        let write =
+            |ready: &ReadyMain, demand: Option<&mut blake3_air::blake3::controllers::Demand>| {
+                let d = ready.terminal();
+                let (bytes, resident) = ready.witness_capacity()?;
+                let rows = cuda_kernels::blake3_witness::write_controllers(
+                    &sources, placement, demand, d.host, bytes, resident, d.stream, d.pool,
+                )?;
+                Ok(rows.map(Self::known_trace))
+            };
+        let (traces, replicas) =
+            self.generate_pair(|ready| write(ready, Some(demand)), |ready| write(ready, None))?;
         if let Some(replicas) = replicas {
             self.keep_main_replicas(&traces, replicas);
         }
@@ -581,10 +587,10 @@ impl blake3_air::blake3::NativeWitnessWriter for ReadyMain {
         }
         let d = self.terminal();
         let (_, resident) = self.witness_capacity()?;
-        let [initial, xor, mask] = cuda_kernels::blake3_witness::write_providers(
+        let rows = cuda_kernels::blake3_witness::write_providers(
             demand, d.host, resident, d.stream, d.pool,
         )?;
-        Ok([self.witness_trace(initial)?, self.witness_trace(xor)?, self.witness_trace(mask)?])
+        Ok(rows.map(Self::known_trace))
     }
     fn compressions(
         &self,
@@ -592,7 +598,7 @@ impl blake3_air::blake3::NativeWitnessWriter for ReadyMain {
         layout: prover_core::schema::compression::Layout,
         xor: &mut blake3_air::byte::XorByteCounts,
     ) -> Result<Vec<(&'static str, BackendTrace<crate::device::CudaResident>)>, &'static str> {
-        let write = |ready: &ReadyMain, xor: &mut blake3_air::byte::XorByteCounts| {
+        let write = |ready: &ReadyMain, xor: Option<&mut blake3_air::byte::XorByteCounts>| {
             let d = ready.terminal();
             let (bytes, resident) = ready.witness_capacity()?;
             let spans = cuda_kernels::blake3_witness::write_compressions(
@@ -603,10 +609,8 @@ impl blake3_air::blake3::NativeWitnessWriter for ReadyMain {
                 .map(|(name, source)| ready.witness_trace(source).map(|trace| (name, trace)))
                 .collect::<Result<Vec<_>, _>>()
         };
-        let (traces, replicas) = self.generate_pair(
-            |ready| write(ready, xor),
-            |ready| write(ready, &mut Default::default()),
-        )?;
+        let (traces, replicas) =
+            self.generate_pair(|ready| write(ready, Some(xor)), |ready| write(ready, None))?;
         if let Some(replicas) = replicas {
             self.keep_main_replicas(
                 traces.iter().map(|(_, trace)| trace),

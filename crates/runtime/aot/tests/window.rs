@@ -1,11 +1,12 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use aot::runner::WindowRunner;
-use rv32::execution::RunRequest;
-use rv32_vm::{ExecutionConfig, FastInterpreter, Image};
+use aot::runner::rv64::Program;
+use rv64::execution::RunRequest;
+use rv64_vm::{rv64::run, ExecutionConfig, Image};
+use sha2::{Digest, Sha256};
 
 #[test]
-#[ignore = "requires rv2x86 and ZKDTVM_TEST_AOT_ELF"]
+#[ignore = "requires rv64tox86 and ZKDTVM_TEST_AOT_ELF"]
 fn real_elf_matches_interpreter() {
     let elf =
         std::env::var_os("ZKDTVM_TEST_AOT_ELF").expect("ZKDTVM_TEST_AOT_ELF must name a guest ELF");
@@ -18,18 +19,15 @@ fn real_elf_matches_interpreter() {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let image = Image::from_elf_bytes(&elf).expect("load guest ELF");
-    let (expected, _) = FastInterpreter::new(
-        image,
-        RunRequest { input: input.clone(), policy: Default::default() },
-        ExecutionConfig::default(),
-    )
-    .run()
-    .expect("interpreter execution");
-    let actual = WindowRunner::from_elf(&elf)
-        .expect("prepare AOT window")
-        .run(RunRequest { input, policy: Default::default() }, ExecutionConfig::default())
-        .expect("AOT execution");
+    let (image, cells) = Image::from_rv64_elf_bytes(&elf, None).expect("load guest ELF");
+    let cache = tempfile::tempdir().unwrap();
+    let program =
+        Program::prepare(image.clone().into(), Sha256::digest(elf).into(), &cells, cache.path())
+            .expect("prepare AOT window");
+    let request = || RunRequest { input: input.clone(), ..Default::default() };
+    let (expected, _) =
+        run(image, cells, request(), ExecutionConfig::default()).expect("interpreter execution");
+    let (actual, _) =
+        program.execute(request(), ExecutionConfig::default(), |_| Ok(())).expect("AOT execution");
     assert_eq!(actual, expected);
-    println!("AOT matches interpreter for {} guest instructions", actual.cycles);
 }

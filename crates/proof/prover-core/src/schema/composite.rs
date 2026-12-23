@@ -802,7 +802,7 @@ fn tape<S: ProofProtocol>(
     families: &[AirEntry],
     statement: &[F],
 ) -> Result<ProtocolDriver<S>, &'static str> {
-    let mut tape = ProtocolDriver::from_challenger(suite.challenger());
+    let mut tape = ProtocolDriver::new(suite);
     let f = F::from_canonical_usize;
     let mut words = vec![f(DOMAIN), f(VERSION as usize), f(roster.len())];
     words.extend(authority.identity()?);

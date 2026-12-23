@@ -1,69 +1,23 @@
-//! Replay windows into final CPU shards and disjoint ALU/RAM spans.
+//! Fixed-window scheduling and ordered handoff to the proof pipeline.
 
-use super::{HintImportRecord, Request};
-use crate::{
-    backend::{RamEffects, WitnessPayload},
-    packet::NativeSink,
-};
-use aot::{
-    runner::{CompletedWindow, WindowRunner, WindowWords},
-    window::{
-        Output, Replay, ShiftBucketWriter, ShiftTails, WindowBoundary, WindowCounts, ALU_FAMILIES,
-        ALU_SHIFT, SHIFT_LANES,
-    },
-};
+use super::Request;
+use crate::packet::{NativeSink, Sealed};
+use aot::window::WindowBoundary;
 use prover_core::engine::working_set::{Payload, WorkingSet};
-use rayon::prelude::*;
-use rv32::{
-    execution::{HostServices, RunOutcome, RunRequest},
-    native_record::{AluRecord, CpuRomRecord, CpuStepRecord, KeccakPermRecord, RamEffectRecord},
-    precompile_layout::CallRef,
-    syscalls::SyscallCode,
-};
-use rv32_vm::{CallHeader, HintImportObservation, WitnessCapture};
+use rv64::execution::{HostServices, RunRequest};
+use rv64_vm::rv64::CapturedRun;
 use std::{
     collections::BTreeMap,
     io,
     mem::MaybeUninit,
-    sync::{mpsc, Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
     time::Instant,
 };
 
-struct ProjectedCall {
-    header: CallHeader,
-    import: Option<HintImportObservation>,
-    hints: Vec<u64>,
-    word_offset: usize,
-}
-
-impl ProjectedCall {
-    fn precompile<'a>(&self, words: &'a [u32]) -> Option<rv32_air::numeric::Event<'a>> {
-        let len = self.header.words_len as usize;
-        let header_only = self.header.code == SyscallCode::STORE_U32_ZEXT256;
-        (len != 0 || header_only).then(|| {
-            rv32_air::numeric::Event::from(CallRef::new(
-                self.header,
-                &words[self.word_offset..self.word_offset + len],
-            ))
-        })
-    }
-}
-
-struct Calls {
-    headers: Vec<ProjectedCall>,
-    words: Vec<u32>,
-    permutations: Vec<KeccakPermRecord>,
-}
-
-struct Window {
-    start: WindowBoundary,
-    end: WindowBoundary,
-    counts: WindowCounts,
-    words: WindowWords,
-    calls: Vec<ProjectedCall>,
-    precompile_words: Vec<u32>,
-    permutations: Vec<KeccakPermRecord>,
-}
+pub(crate) mod wide;
 
 const REPLAY_WINDOWS: usize = 4;
 
@@ -72,14 +26,18 @@ const REPLAY_WINDOWS: usize = 4;
 struct ReplayAdmission {
     live: Mutex<usize>,
     retired: Condvar,
+    pending: AtomicUsize,
+    peak_pending: AtomicUsize,
+    diagnostics: bool,
 }
 
 struct ReplayBatch<'a>(&'a ReplayAdmission);
 
 impl ReplayAdmission {
     fn admit(&self) -> ReplayBatch<'_> {
+        const MAX_LIVE_BATCHES: usize = 8;
         let mut live = self.live.lock().unwrap();
-        while *live == 8 {
+        while *live == MAX_LIVE_BATCHES {
             live = self.retired.wait(live).unwrap();
         }
         *live += 1;
@@ -94,23 +52,27 @@ impl Drop for ReplayBatch<'_> {
     }
 }
 
+type Window = aot::runner::rv64::Captured<rv64_vm::rv64::Calls>;
+use rv64::native_record::CpuStepRecord as Cpu;
+use wide::{Batch, Ram};
+
 struct Group {
     rows: usize,
-    windows: Vec<CompletedWindow>,
-    dispatch: mpsc::Sender<WindowBatch>,
+    windows: Vec<Window>,
+    dispatch: mpsc::SyncSender<WindowBatch>,
 }
 
 enum WindowBatch {
-    Windows(Vec<CompletedWindow>),
+    Windows(Vec<Window>),
     End { last: bool },
 }
 
 impl Group {
-    fn new(dispatch: mpsc::Sender<WindowBatch>) -> Self {
+    fn new(dispatch: mpsc::SyncSender<WindowBatch>) -> Self {
         Self { rows: 0, windows: Vec::with_capacity(REPLAY_WINDOWS), dispatch }
     }
 
-    fn push(&mut self, window: CompletedWindow) -> Result<(), String> {
+    fn push(&mut self, window: Window) -> Result<(), String> {
         self.rows += window.counts.cpu_rows as usize;
         self.windows.push(window);
         if self.windows.len() == REPLAY_WINDOWS {
@@ -137,25 +99,18 @@ impl Group {
     }
 }
 
-struct Effects {
-    calls: Vec<Calls>,
-    alu: [Vec<AluRecord>; ALU_FAMILIES],
-    alu_payloads: [Payload; ALU_FAMILIES],
-    shift_tails: ShiftTails,
-}
-
-struct Replayed {
+pub(super) struct Replayed {
     ordinal: usize,
-    cpu: Vec<CpuStepRecord>,
+    cpu: rv64::witness::ReplayBuffer<Cpu>,
     cpu_payload: Payload,
     start: WindowBoundary,
     end: WindowBoundary,
     split: Option<(usize, WindowBoundary)>,
-    effects: Vec<Effects>,
+    effects: Vec<Batch>,
 }
 
 enum WindowEvent {
-    Halted(Result<RunOutcome, String>),
+    Halted(Result<CapturedRun, String>),
     Scheduled(Result<usize, String>),
     Replayed(Result<Replayed, String>, Instant),
 }
@@ -178,130 +133,16 @@ fn spare_spans<T, const N: usize>(
     })
 }
 
-impl<W: rv32::witness::Rv32DeviceWitness> Request<'_, W> {
-    fn submit_replayed(
-        &mut self,
-        replayed: Replayed,
-        emit: &mut impl NativeSink<Witness = W>,
-    ) -> Result<Vec<Effects>, String> {
-        let Replayed { ordinal, mut cpu, cpu_payload, start, end, split, mut effects } = replayed;
-        if let Some((rows, cut)) = split.filter(|_| self.cpu.device_program_counts().is_some()) {
-            let mut tail_payload = Payload::new(self.registry.cpu.working_set.clone());
-            tail_payload.ensure((cpu.len() - rows) * size_of::<CpuStepRecord>())?;
-            let tail = cpu.split_off(rows);
-            self.cpu.submit_window(
-                ordinal,
-                cpu,
-                start,
-                cut,
-                cpu_payload,
-                &mut self.demand.program,
-                self.registry,
-                emit,
-            )?;
-            self.cpu.submit_window(
-                ordinal + 1,
-                tail,
-                cut,
-                end,
-                tail_payload,
-                &mut self.demand.program,
-                self.registry,
-                emit,
-            )?;
-        } else {
-            self.cpu.submit_window(
-                ordinal,
-                cpu,
-                start,
-                end,
-                cpu_payload,
-                &mut self.demand.program,
-                self.registry,
-                emit,
-            )?;
-        }
-        for Calls { headers, words, permutations } in
-            effects.iter_mut().flat_map(|work| std::mem::take(&mut work.calls))
-        {
-            let mut permutations = permutations.into_iter().peekable();
-            for call in headers {
-                let precompile = call.precompile(&words);
-                let step = call.header.guest_step;
-                self.input.push_call(call.header, call.hints.into_iter(), self.registry, emit)?;
-                if let Some(import) = call.import {
-                    let ram = &mut self.sorted_ram;
-                    self.input.push_import(
-                        &import,
-                        step,
-                        |word| {
-                            ram.push_import(HintImportRecord {
-                                addr_word: word.address >> 2,
-                                import_step: step,
-                                value: word.value,
-                            })
-                        },
-                        self.registry,
-                        emit,
-                    )?;
-                }
-                if let Some(event) = precompile {
-                    let perm = permutations.next_if(|record| record.step == event.step);
-                    for packet in self.pools.push_admitted(event, perm, |profile, shape| {
-                        emit.admits_reader(profile, &[shape])
-                    })? {
-                        Self::computation(self.registry, self.started, packet, emit)?;
-                    }
-                }
-            }
-        }
-        Ok(effects)
-    }
-}
-
-fn project_window(captured: CompletedWindow) -> Result<Window, String> {
-    let CompletedWindow { start, end, mut counts, old_words, calls, precompile_words } = captured;
-    let mut word_offset = 0;
-    let mut permutations = Vec::new();
-    let mut replay_calls = Vec::with_capacity(calls.len());
-    for call in calls {
-        let call = ProjectedCall {
-            header: call.header,
-            import: call.import,
-            hints: call.hints,
-            word_offset,
-        };
-        if let Some(event) = call.precompile(&precompile_words) {
-            event.count_ram_sites(&mut counts.ram)?;
-            if let Some(perm) = event.keccak_record() {
-                permutations.push(perm);
-            }
-        }
-        word_offset += call.header.words_len as usize;
-        replay_calls.push(call);
-    }
-    assert_eq!(word_offset, precompile_words.len(), "captured precompile word count");
-    Ok(Window {
-        start,
-        end,
-        counts,
-        words: old_words,
-        calls: replay_calls,
-        precompile_words,
-        permutations,
-    })
-}
-
 impl super::super::packet::Registry {
     pub(crate) fn execute_windows<H, S: NativeSink>(
         &self,
-        program: &WindowRunner,
+        program: &aot::runner::rv64::Program,
         inputs: &crate::backend::DeviceInputs<S::Witness>,
         request: RunRequest,
         host: H,
         emit: &mut S,
         started: Instant,
-    ) -> Result<RunOutcome, String>
+    ) -> Result<CapturedRun, String>
     where
         H: HostServices<Error = io::Error> + Send,
     {
@@ -309,114 +150,282 @@ impl super::super::packet::Registry {
             Request::new(self, inputs, request.input.iter().map(|frame| frame.len() as u64), emit)?;
         owner.started = started;
         let budget = self.cpu.working_set.clone();
+
         let capacity = 1usize << self.cpu.log_capacity;
-        let rom = self.facts.program.rom_records.as_ref();
-        let pc_base = self.facts.program.pc_base;
-        let admission = &ReplayAdmission::default();
-        let ((outcome, replayed_at, published_at), effects) = emit.stage_replayed_ram(|emit, ram| std::thread::scope(|scope| -> Result<_, String> {
-            let (publish, events) = mpsc::channel();
-            let (captured, windows) = mpsc::channel();
-            let capture_events = publish.clone();
-            scope.spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut windows = 0;
-                    let (outcome, halt) = program.capture::<WitnessCapture, _>(request, host, |window| {
-                        windows += 1;
-                        captured.send(window)
-                            .map_err(|_| "fixed-window consumer stopped".to_owned())
+        let mut next_ordinal = 0;
+        let (outcome, effects) = emit.stage_replayed_ram(|emit, ram| {
+            let device_rom = owner.cpu.device.as_ref().map(|(rom, _)| rom.clone());
+            dispatch(
+                program,
+                request,
+                host,
+                started,
+                capacity,
+                &budget,
+                ram,
+                |rows| match &device_rom {
+                    Some(rom) => {
+                        <S::Witness as rv64::witness::DeviceWitness>::replay_buffer(rom, rows)
+                    }
+                    None => rv64::witness::ReplayBuffer::new(rows),
+                },
+                |group| {
+                    if owner.cpu.device.is_none() {
+                        count_instructions(
+                            &mut owner.demand.program,
+                            owner.cpu.rom.pc_base,
+                            &group.cpu,
+                        )?;
+                    }
+                    let batches = wide::submit_cpu(&owner.cpu, group, &budget, |packet| {
+                        let ordinal = packet.ordinal;
+                        if ordinal != next_ordinal {
+                            return Err("disconnected CPU publication".into());
+                        }
+                        let ordered_at = started.elapsed();
+                        let rows = packet.records.len();
+                        emit.submit(self, Sealed::Cpu(packet))?;
+                        next_ordinal += 1;
+                        if prover_core::diag_enabled() {
+                            tracing::debug!(
+                                target: "zkdtvm::diagnostics",
+                                "CPU_DELIVERY ordinal={ordinal} rows={rows} ordered_ns={} delivered_ns={}",
+                                ordered_at.as_nanos(),
+                                started.elapsed().as_nanos(),
+                            );
+                        }
+                        Ok(())
                     })?;
-                    if prover_core::diag_enabled() {
-                        tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_HART_GUEST_HALT seconds={:.6} frontend=fixed-window windows={windows}",
-                            halt.duration_since(started).as_secs_f64());
-                    }
-                    Ok(outcome)
-                })).unwrap_or_else(|_| Err("fixed-window capture panicked".into()));
-                let _ = capture_events.send(WindowEvent::Halted(outcome));
-            });
-            let work_budget = &budget;
-            scope.spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut group: Option<Group> = None;
-                    let mut ordinal = 0;
-                    for window in windows {
-                        let rows = window.counts.cpu_rows as usize;
-                        if rows > capacity { return Err("fixed window exceeds CPU shard capacity".into()); }
-                        if group.as_ref().is_some_and(|g| g.rows + rows > capacity) {
-                            group.take().unwrap().finish(false)?;
+                    for batch in batches {
+                        owner.alu.wide_high.append_span(batch.high, batch.high_payload, self, emit)?;
+                        owner.alu.byte_mem.append_span(batch.byte_mem, batch.byte_payload, self, emit)?;
+                        for window in batch.calls {
+                            owner.input.push_window(&window.captured, self, emit)?;
+                            window.facts.publish(&window.captured, &mut owner, emit)?;
                         }
-                        if group.is_none() {
-                            let (dispatch, windows) = mpsc::channel();
-                            let publish = publish.clone();
-                            let ram = ram.clone();
-                            let id = ordinal;
-                            scope.spawn(move || {
-                                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    replay_group(windows, id, capacity, rom, pc_base, work_budget, admission)
-                                })).unwrap_or_else(|_| Err("fixed-window replay panicked".into()));
-                                let finished = Instant::now();
-                                let result = result.and_then(|(group, effects)| {
-                                    ram.send((id, effects)).map_err(|_| "RAM staging worker stopped")?;
-                                    Ok(group)
-                                });
-                                let _ = publish.send(WindowEvent::Replayed(result, finished));
-                            });
-                            group = Some(Group::new(dispatch));
-                            ordinal += 1;
-                        }
-                        group.as_mut().unwrap().push(window)?;
+                        owner.alu.append_window(
+                            batch.alu,
+                            batch.alu_payloads,
+                            batch.tails,
+                            self,
+                            emit,
+                        )?;
                     }
-                    if let Some(group) = group { group.finish(true)?; }
-                    Ok(ordinal)
-                })).unwrap_or_else(|_| Err("fixed-window dispatch panicked".into()));
-                let _ = publish.send(WindowEvent::Scheduled(result));
-            });
-            let mut submitted = 0;
-            let mut groups = None;
-            let mut outcome = None;
-            let mut ready = BTreeMap::new();
-            let mut replayed_at = started;
-            while outcome.is_none() || groups != Some(submitted) {
-                match events.recv().map_err(|_| "fixed-window workers stopped")? {
-                    WindowEvent::Halted(result) => outcome = Some(result?),
-                    WindowEvent::Scheduled(result) => groups = Some(result?),
-                    WindowEvent::Replayed(result, finished) => {
-                        let replayed = result?;
-                        replayed_at = replayed_at.max(finished);
-                        ready.insert(replayed.ordinal, replayed);
-                        while let Some(replayed) = ready.remove(&submitted) {
-                            for batch in owner.submit_replayed(replayed, emit)? {
-                                owner.alu.append_window(batch.alu, batch.alu_payloads, batch.shift_tails, self, emit)?;
-                            }
-                            submitted += 1;
-                        }
-                    }
-                }
-            }
-            Ok((outcome.unwrap(), replayed_at, Instant::now()))
-        }))?;
-        if prover_core::diag_enabled() {
-            tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_HART_AOT_REPLAY_READY seconds={:.6} publication_seconds={:.6} rayon_threads={}",
-                replayed_at.duration_since(started).as_secs_f64(), published_at.duration_since(started).as_secs_f64(),
-                rayon::current_num_threads());
-        }
+                    Ok(())
+                },
+            )
+        })?;
         owner.sorted_ram.install_window_effects(effects);
         owner.finish(emit)?;
         Ok(outcome)
     }
 }
 
+fn count_instructions(
+    counts: &mut [u32],
+    pc_base: u32,
+    rows: &[rv64::native_record::CpuStepRecord],
+) -> Result<(), &'static str> {
+    for row in rows {
+        // The second row of a two-row call does not fetch another instruction.
+        if row.pc_and_micro & 1 != 0 {
+            continue;
+        }
+        let offset = row.pc_and_micro.checked_sub(pc_base).ok_or("PC below program base")?;
+        if offset & 3 != 0 {
+            return Err("misaligned program counter");
+        }
+        let count = counts.get_mut((offset / 4) as usize).ok_or("PC outside program")?;
+        *count = count.checked_add(1).ok_or("program count overflow")?;
+    }
+    Ok(())
+}
+
+// Groups can finish replay out of order. Send their RAM effects directly
+// to staging and publish CPU records in group order.
+fn dispatch(
+    program: &aot::runner::rv64::Program,
+    request: RunRequest,
+    host: impl HostServices<Error = io::Error> + Send,
+    started: Instant,
+    capacity: usize,
+    budget: &Option<Arc<WorkingSet>>,
+    ram: mpsc::Sender<(usize, Vec<Ram>)>,
+    allocate: impl Fn(usize) -> rv64::witness::ReplayBuffer<Cpu> + Sync,
+    mut submit: impl FnMut(Replayed) -> Result<(), String>,
+) -> Result<CapturedRun, String> {
+    let admission =
+        &ReplayAdmission { diagnostics: prover_core::diag_enabled(), ..Default::default() };
+    let allocate = &allocate;
+    let (outcome, replayed_at, published_at) = std::thread::scope(|scope| -> Result<_, String> {
+        let (publish, events) = mpsc::channel();
+        let (captured, captured_windows) = mpsc::sync_channel(REPLAY_WINDOWS);
+        let capture_events = publish.clone();
+        scope.spawn(move || {
+            let capture_start = started.elapsed();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut windows = 0;
+                let mut captured_at = capture_start;
+                let (outcome, halt) = program.execute_with_storage(request, host, || {
+                    let mut credit = Payload::new(budget.clone());
+                    rv64_vm::rv64::CaptureStorage::new(move |bytes| credit.ensure(bytes))
+                }, |window| {
+                    windows += 1;
+                    if admission.diagnostics {
+                        let depth = admission.pending.fetch_add(1, Ordering::Relaxed) + 1;
+                        admission.peak_pending.fetch_max(depth, Ordering::Relaxed);
+                    }
+                    captured.send(window)
+                        .map_err(|_| "fixed-window consumer stopped".to_owned())?;
+                    captured_at = started.elapsed();
+                    Ok(())
+                })?;
+                if prover_core::diag_enabled() {
+                    tracing::debug!(
+                        target: "zkdtvm::diagnostics",
+                        "ZKDTVM_HART_CAPTURE_START seconds={:.9}",
+                        capture_start.as_secs_f64(),
+                    );
+                    tracing::debug!(
+                        target: "zkdtvm::diagnostics",
+                        "ZKDTVM_HART_CAPTURE_END seconds={:.9}",
+                        captured_at.as_secs_f64(),
+                    );
+                    tracing::debug!(
+                        target: "zkdtvm::diagnostics",
+                        "ZKDTVM_HART_GUEST_HALT seconds={:.6} frontend=fixed-window windows={windows}",
+                        halt.duration_since(started).as_secs_f64(),
+                    );
+                }
+                Ok(outcome)
+            })).unwrap_or_else(|_| Err("fixed-window capture panicked".into()));
+            let _ = capture_events.send(WindowEvent::Halted(outcome));
+        });
+        let work_budget = budget;
+        scope.spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut group: Option<Group> = None;
+                let mut ordinal = 0;
+                for window in captured_windows {
+                    let rows = window.counts.cpu_rows as usize;
+                    if rows > capacity {
+                        return Err("fixed window exceeds CPU shard capacity".into());
+                    }
+                    if group.as_ref().is_some_and(|g| g.rows + rows > capacity) {
+                        group.take().unwrap().finish(false)?;
+                    }
+                    if group.is_none() {
+                        let (dispatch, batches) = mpsc::sync_channel(1);
+                        let publish = publish.clone();
+                        let ram = ram.clone();
+                        let group_ordinal = ordinal;
+                        scope.spawn(move || {
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    replay_group(
+                                        batches,
+                                        group_ordinal,
+                                        capacity,
+                                        allocate,
+                                        program.image(),
+                                        work_budget,
+                                        admission,
+                                    )
+                                }))
+                                .unwrap_or_else(|_| Err("fixed-window replay panicked".into()));
+                            let finished = Instant::now();
+                            let result = result.and_then(|(group, effects)| {
+                                ram.send((group_ordinal, effects))
+                                    .map_err(|_| "RAM staging worker stopped")?;
+                                Ok(group)
+                            });
+                            let _ = publish.send(WindowEvent::Replayed(result, finished));
+                        });
+                        group = Some(Group::new(dispatch));
+                        ordinal += 1;
+                    }
+                    group.as_mut().unwrap().push(window)?;
+                }
+                if let Some(group) = group {
+                    group.finish(true)?;
+                }
+                Ok(ordinal)
+            }))
+            .unwrap_or_else(|_| Err("fixed-window dispatch panicked".into()));
+            let _ = publish.send(WindowEvent::Scheduled(result));
+        });
+        let mut submitted = 0;
+        let mut groups = None;
+        let mut outcome = None;
+        let mut ready = BTreeMap::new();
+        let mut ready_peak = 0;
+        let mut submit_time = std::time::Duration::ZERO;
+        let mut replayed_at = started;
+        let mut submitted_at = started;
+        while outcome.is_none() || groups != Some(submitted) {
+            match events.recv().map_err(|_| "fixed-window workers stopped")? {
+                WindowEvent::Halted(result) => outcome = Some(result?),
+                WindowEvent::Scheduled(result) => groups = Some(result?),
+                WindowEvent::Replayed(result, finished) => {
+                    let replayed = result?;
+                    replayed_at = replayed_at.max(finished);
+                    let out_of_order = replayed.ordinal != submitted;
+                    ready.insert(replayed.ordinal, replayed);
+                    if out_of_order {
+                        ready_peak = ready_peak.max(ready.len());
+                    }
+                    while let Some(replayed) = ready.remove(&submitted) {
+                        let before = admission.diagnostics.then(Instant::now);
+                        submit(replayed)?;
+                        submitted += 1;
+                        submitted_at = Instant::now();
+                        if let Some(before) = before {
+                            submit_time += submitted_at.duration_since(before);
+                        }
+                    }
+                }
+            }
+        }
+        let published_at = Instant::now();
+        if prover_core::diag_enabled() {
+            tracing::debug!(
+                target: "zkdtvm::diagnostics",
+                "ZKDTVM_HART_BACKLOG windows_waiting_peak={} groups_reordered_peak={ready_peak} submit_seconds={:.9}",
+                admission.peak_pending.load(Ordering::Relaxed),
+                submit_time.as_secs_f64(),
+            );
+            tracing::debug!(
+                target: "zkdtvm::diagnostics",
+                "ZKDTVM_HART_PUBLISHED seconds={:.9} groups={submitted}",
+                submitted_at.duration_since(started).as_secs_f64(),
+            );
+        }
+        Ok((outcome.unwrap(), replayed_at, published_at))
+    })?;
+    if prover_core::diag_enabled() {
+        tracing::debug!(
+            target: "zkdtvm::diagnostics",
+            "ZKDTVM_HART_AOT_REPLAY_READY seconds={:.6} publication_seconds={:.6} rayon_threads={}",
+            replayed_at.duration_since(started).as_secs_f64(),
+            published_at.duration_since(started).as_secs_f64(),
+            rayon::current_num_threads(),
+        );
+    }
+    Ok(outcome)
+}
+
 fn replay_group(
     windows: mpsc::Receiver<WindowBatch>,
     ordinal: usize,
     capacity: usize,
-    rom: &[CpuRomRecord],
-    pc_base: u32,
+    allocate: &(impl Fn(usize) -> rv64::witness::ReplayBuffer<Cpu> + Sync),
+    image: &rv64::Image,
     budget: &Option<Arc<WorkingSet>>,
     admission: &ReplayAdmission,
-) -> Result<(Replayed, Vec<RamEffects>), String> {
+) -> Result<(Replayed, Vec<Ram>), String> {
     let mut cpu_payload = Payload::new(budget.clone());
-    cpu_payload.ensure(capacity * size_of::<CpuStepRecord>())?;
-    let mut cpu = Vec::with_capacity(capacity);
+    cpu_payload.ensure(capacity * size_of::<Cpu>())?;
+    let mut cpu = allocate(capacity);
     let mut remaining = &mut cpu.spare_capacity_mut()[..capacity];
     let mut start = None;
     let mut end = None;
@@ -445,7 +454,10 @@ fn replay_group(
             let complete = complete.clone();
             let batch_credit = admission.admit();
             workers.spawn_fifo(move |_| {
-                let _ = complete.send((batch, replay_windows(windows, cpu, rom, pc_base, budget)));
+                if admission.diagnostics {
+                    admission.pending.fetch_sub(windows.len(), Ordering::Relaxed);
+                }
+                let _ = complete.send((batch, wide::replay_windows(windows, cpu, image, budget)));
                 drop(batch_credit);
             });
         }
@@ -468,11 +480,10 @@ fn replay_group(
     let split = (last && padded >= (1 << 22) && !used.is_power_of_two())
         .then(|| {
             let blocks = |rows: usize, first: WindowBoundary, last: WindowBoundary| {
-                use rv32_air::cpu::{FULL_WIDTH, WIDTH};
                 let width = if crate::core::full_clock_range(rows, first.step, last.step) {
-                    FULL_WIDTH
+                    rv64_air::cpu::FULL_WIDTH
                 } else {
-                    WIDTH
+                    rv64_air::cpu::WIDTH
                 };
                 let geometry = pcs::whir::paired::CompactGeometry::CORE;
                 let lanes = geometry.lanes();
@@ -494,75 +505,30 @@ fn replay_group(
     Ok((Replayed { ordinal, cpu, cpu_payload, start, end, split, effects }, ram))
 }
 
-fn replay_windows(
-    windows: Vec<CompletedWindow>,
-    mut cpu: &mut [MaybeUninit<CpuStepRecord>],
-    rom: &[CpuRomRecord],
-    pc_base: u32,
-    budget: &Option<Arc<WorkingSet>>,
-) -> Result<(Effects, RamEffects), String> {
-    let windows = windows.into_par_iter().map(project_window).collect::<Result<Vec<_>, _>>()?;
-    let ram_sizes =
-        std::array::from_fn(|i| windows.iter().map(|window| window.counts.ram[i] as usize).sum());
-    let mut alu_sizes =
-        std::array::from_fn(|i| windows.iter().map(|window| window.counts.alu[i] as usize).sum());
-    let mut ram_payload = Payload::new(budget.clone());
-    ram_payload.ensure(ram_sizes.iter().sum::<usize>() * size_of::<RamEffectRecord>())?;
-    let shift_count = std::mem::take(&mut alu_sizes[ALU_SHIFT]);
-    let mut alu_payloads = std::array::from_fn(|_| Payload::new(budget.clone()));
-    for (i, payload) in alu_payloads.iter_mut().enumerate() {
-        let size =
-            if i == ALU_SHIFT { shift_count / SHIFT_LANES * SHIFT_LANES } else { alu_sizes[i] };
-        payload.ensure(size * size_of::<AluRecord>())?;
+#[cfg(test)]
+mod program_tests {
+    use super::count_instructions;
+    use rv64::native_record::CpuStepRecord;
+
+    fn row(pc_and_micro: u32) -> CpuStepRecord {
+        CpuStepRecord { pc_and_micro, step: 1, lhs: 0, rhs_or_before: 0, old: 0 }
     }
-    let mut shift = ShiftBucketWriter::new(shift_count);
-    let mut all_ram = ram_sizes.map(Vec::with_capacity);
-    let mut all_alu = alu_sizes.map(Vec::with_capacity);
-    let mut ram = spare_spans(&mut all_ram, ram_sizes);
-    let mut alu = spare_spans(&mut all_alu, alu_sizes);
-    let mut calls = Vec::new();
-    for window in windows {
-        let cpu = cpu.split_off_mut(..window.counts.cpu_rows as usize).unwrap();
-        let mut sizes = window.counts.alu;
-        let shift_count = std::mem::take(&mut sizes[ALU_SHIFT]);
-        let alu = split(&mut alu, sizes);
-        let ram = split(&mut ram, window.counts.ram);
-        let output = Output { cpu, alu, ram, shift: &mut shift, shift_count };
-        let headers = window.calls.iter().map(|call| &call.header);
-        Replay { start: window.start, end: window.end, old_words: &window.words }.write(
-            rom,
-            pc_base,
-            output,
-            headers,
-            |index, ram| {
-                if let Some(event) = window.calls[index].precompile(&window.precompile_words) {
-                    event.for_each_memory_effect(|effect| {
-                        let (bucket, record) = effect.compact()?;
-                        ram.write(bucket, record)
-                    })?;
-                }
-                Ok(())
-            },
-        )?;
-        calls.push(Calls {
-            headers: window.calls,
-            words: window.precompile_words,
-            permutations: window.permutations,
-        });
+
+    #[test]
+    fn program_counts_accumulate_across_groups_without_continuations() {
+        let mut counts = [0; 2];
+        count_instructions(&mut counts, 64, &[row(64), row(65), row(68)]).unwrap();
+        count_instructions(&mut counts, 64, &[row(64)]).unwrap();
+        assert_eq!(counts, [2, 1]);
     }
-    // The window counts partition the span and Replay validates each write.
-    for (rows, len) in all_ram.iter_mut().zip(ram_sizes) {
-        unsafe { rows.set_len(len) };
+
+    #[test]
+    fn program_counts_reject_invalid_fetches_and_overflow() {
+        for pc in [60, 66, 68] {
+            assert!(count_instructions(&mut [0], 64, &[row(pc)]).is_err());
+        }
+        assert!(count_instructions(&mut [u32::MAX], 64, &[row(64)]).is_err());
     }
-    for (rows, len) in all_alu.iter_mut().zip(alu_sizes) {
-        unsafe { rows.set_len(len) };
-    }
-    let (complete, shift_tails) = shift.finish();
-    all_alu[ALU_SHIFT] = complete;
-    Ok((
-        Effects { calls, alu: all_alu, alu_payloads, shift_tails },
-        RamEffects { buckets: all_ram, payload: WitnessPayload::new(ram_payload) },
-    ))
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 //! Address radix sort, RAM row layout, and resident trace expansion.
+
 use crate::{
     cudart::{
         allocation::{
@@ -11,75 +12,57 @@ use crate::{
         },
         error::cuda_check,
         memory_pool::CudaMemPool,
-        resource::CudaDeviceScope,
         stream::{CudaEvent, CudaStream},
     },
     matrix::{PackedBacking, PackedMatrix},
     KoalaBear as F,
 };
-use rv32::{
-    native_record::RAM_ACCESS_EVENTS_PER_ROW,
-    witness::{
-        HintImportRecord, RamCut, RamEffectRecord, RamEffects, RamImageEntry, RamInput, RAM_BUCKETS,
-    },
+use rv64::{
+    native_record::{RamCutRecord, RAM_ACCESS_EVENTS_PER_ROW},
+    witness::{RamCut, RamEffects, RamImageEntry, RamInput, RamRecord, RamStream, RAM_BUCKETS},
 };
 use std::{ffi::c_void, ptr, sync::Arc};
 
 type Allocation<T> = DeviceAllocation<T>;
 pub type Image = Allocation<RamImageEntry>;
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct AccessGroup([u32; 2]);
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Segment {
-    address: u32,
-    first: u32,
-    end: u32,
-    hint: u32,
-    image: u32,
-}
-
-unsafe impl DevicePlain for Segment {}
-unsafe impl DevicePlain for RamCut {}
-
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
-struct TailOrigin {
-    segment: u32,
-    effect: u32,
-    group: u32,
+struct Segment {
+    address: u64,
+    first: u32,
+    image: u32,
 }
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct ReplayTile {
-    source: *const RamEffectRecord,
+    source: *const RamRecord,
     target: u32,
     count: u32,
-    bucket: u32,
 }
 
-const _: () = assert!(size_of::<RamCut>() == 32);
+const _: () = {
+    assert!(size_of::<RamCut>() == 48);
+    assert!(size_of::<Segment>() == 16);
+    assert!(size_of::<RamRecord>() == 20);
+    assert!(size_of::<RamImageEntry>() == 24);
+};
+
+// SAFETY: RamCut and its nested record contain only integers and share the CUDA Unit layout.
+unsafe impl DevicePlain for RamCut {}
 
 pub struct Rows {
-    effects: Allocation<RamEffectRecord>,
-    group_masks: Allocation<u32>,
-    group_prefix: Allocation<u32>,
-    group_to_segment: Allocation<u32>,
+    effects: Allocation<RamRecord>,
     segments: Allocation<Segment>,
-    access_offsets: Allocation<u32>,
     origin_offsets: Allocation<u32>,
-    imports: Allocation<HintImportRecord>,
     image: Arc<Image>,
-    origin: TailOrigin,
+    effect_base: u32,
 }
 
 impl Rows {
     pub fn device_id(&self) -> Option<usize> {
-        self.image.device_id()
+        self.effects.device_id()
     }
 }
 
@@ -87,19 +70,21 @@ unsafe extern "C" {
     fn native_ram_assemble(
         tiles: *const ReplayTile,
         count: u32,
-        records: *mut RamEffectRecord,
-        keys: *mut u32,
+        records: *mut RamRecord,
+        keys: *mut u64,
+        indices: *mut u32,
         stream: cudaStream_t,
     ) -> cudaError_t;
     fn native_ram_sort(
         temp: *mut c_void,
         temp_size: *mut usize,
-        records: *mut RamEffectRecord,
-        alternate: *mut RamEffectRecord,
+        input: *const RamRecord,
         count: i32,
-        offsets: *const i32,
-        keys_in: *mut u32,
-        keys_out: *mut u32,
+        bits: i32,
+        keys_in: *mut u64,
+        keys_out: *mut u64,
+        indices_in: *mut u32,
+        indices_out: *mut u32,
         selector: *mut i32,
         stream: cudaStream_t,
     ) -> cudaError_t;
@@ -112,42 +97,21 @@ unsafe extern "C" {
         stream: cudaStream_t,
     ) -> cudaError_t;
     fn native_ram_mark(
-        addresses: *const u32,
+        addresses: *const u64,
+        indices: *const u32,
+        input: *const RamRecord,
+        effects: *mut RamRecord,
         count: u32,
         masks: *mut u32,
         sizes: *mut u32,
-        stream: cudaStream_t,
-    ) -> cudaError_t;
-    fn native_ram_groups(
-        addresses: *const u32,
-        masks: *const u32,
-        prefix: *const u32,
-        count: u32,
-        groups: *mut AccessGroup,
-        stream: cudaStream_t,
-    ) -> cudaError_t;
-    fn native_ram_match(
-        imports: *const HintImportRecord,
-        imports_count: u32,
-        groups: *const AccessGroup,
-        groups_count: u32,
-        positions: *mut u32,
-        group_import: *mut u32,
-        missing: *mut u32,
+        invalid: *mut u32,
         stream: cudaStream_t,
     ) -> cudaError_t;
     fn native_ram_segments(
-        groups: *const AccessGroup,
-        group_count: u32,
-        effects: *const RamEffectRecord,
-        effect_count: u32,
-        imports: *const HintImportRecord,
-        import_count: u32,
-        missing: *const u32,
+        effects: *const RamRecord,
+        count: u32,
+        masks: *const u32,
         prefix: *const u32,
-        positions: *const u32,
-        group_import: *const u32,
-        group_to_segment: *mut u32,
         segments: *mut Segment,
         segment_count: u32,
         image: *const RamImageEntry,
@@ -163,8 +127,7 @@ unsafe extern "C" {
         segments_count: u32,
         offsets: *const u32,
         image: *const RamImageEntry,
-        imports: *const HintImportRecord,
-        effects: *const RamEffectRecord,
+        effects: *const RamRecord,
         capacity: u32,
         tail_split: u32,
         units: u32,
@@ -177,14 +140,10 @@ unsafe extern "C" {
         segments_count: u32,
         offsets: *const u32,
         image: *const RamImageEntry,
-        imports: *const HintImportRecord,
-        effects: *const RamEffectRecord,
-        masks: *const u32,
-        prefix: *const u32,
-        to_segment: *const u32,
+        effects: *const RamRecord,
         first: RamCut,
         last: RamCut,
-        tail: TailOrigin,
+        base: u32,
         first_row: u32,
         rows: u32,
         columns: *const u32,
@@ -218,9 +177,23 @@ pub fn image(
     uploads.allocate(entries)
 }
 
+// Event timing uses existing synchronization points and includes idle time on the stream.
+fn stamp(stream: &CudaStream) -> Result<Option<CudaEvent>, &'static str> {
+    if !prover_core::witness_diagnostics() {
+        return Ok(None);
+    }
+    let event = CudaEvent::timed().map_err(|_| "CUDA RAM timing event")?;
+    event.record(stream).map_err(|_| "CUDA RAM timing record")?;
+    Ok(Some(event))
+}
+
+fn interval(start: &Option<CudaEvent>, end: &Option<CudaEvent>) -> f32 {
+    start.as_ref().zip(end.as_ref()).and_then(|(a, b)| a.elapsed_ms(b).ok()).unwrap_or(-1.0)
+}
+
 struct UploadedEffects {
-    records: Allocation<RamEffectRecord>,
-    ends: [usize; RAM_BUCKETS + 1],
+    records: Allocation<RamRecord>,
+    bucket_offsets: [usize; RAM_BUCKETS + 1],
 }
 
 #[derive(Default)]
@@ -229,22 +202,26 @@ pub struct ReplayUploads {
     ready: Option<CudaEvent>,
 }
 
-fn upload<P: Send + Sync + 'static>(
+fn upload_effects<P: Send + Sync + 'static>(
     effects: Vec<RamEffects<P>>,
+    ordinal: Option<usize>,
     stream: &Arc<CudaStream>,
     pool: &CudaMemPool,
 ) -> Result<UploadedEffects, &'static str> {
-    let mut ends = [0; RAM_BUCKETS + 1];
-    for i in 0..RAM_BUCKETS {
-        ends[i + 1] = ends[i] + effects.iter().map(|group| group.buckets[i].len()).sum::<usize>();
+    let mut bucket_offsets = [0; RAM_BUCKETS + 1];
+    for bucket in 0..RAM_BUCKETS {
+        bucket_offsets[bucket + 1] = bucket_offsets[bucket]
+            + effects.iter().map(|group| group.buckets[bucket].len()).sum::<usize>();
     }
-    let count = ends[RAM_BUCKETS];
-    let records = alloc::<RamEffectRecord>(count, stream, pool)?;
+    let count = bucket_offsets[RAM_BUCKETS];
+    let records = alloc::<RamRecord>(count, stream, pool)?;
     if count == 0 {
-        return Ok(UploadedEffects { records, ends });
+        return Ok(UploadedEffects { records, bucket_offsets });
     }
+    let begin = stamp(stream)?;
+    let sent = std::time::Instant::now();
     let mut upload = HostUpload::new(effects, (), stream, pool);
-    for (bucket, &start) in ends[..RAM_BUCKETS].iter().enumerate() {
+    for (bucket, &start) in bucket_offsets[..RAM_BUCKETS].iter().enumerate() {
         let mut offset = start;
         for group in upload.source.iter() {
             let segment = &group.buckets[bucket];
@@ -256,9 +233,18 @@ fn upload<P: Send + Sync + 'static>(
             offset += segment.len();
         }
     }
+    let end = stamp(stream)?;
     upload.record_dma().map_err(|_| "CUDA RAM upload event")?;
-    upload.complete().map_err(|_| "CUDA RAM upload completion")?;
-    Ok(UploadedEffects { records, ends })
+    let owner = upload.complete().map_err(|_| "CUDA RAM upload completion")?;
+    if begin.is_some() {
+        let host_ns = sent.elapsed().as_nanos();
+        let released = std::time::Instant::now();
+        drop(owner);
+        let release_ns = released.elapsed().as_nanos();
+        tracing::debug!(target: "zkdtvm::diagnostics", "ZKDTVM_RAM_UPLOAD ordinal={} events={count} bytes={} dma_stream_ms={} host_ns={host_ns} release_ns={release_ns}",
+            ordinal.unwrap_or(usize::MAX), records.byte_len(), interval(&begin, &end));
+    }
+    Ok(UploadedEffects { records, bucket_offsets })
 }
 
 impl ReplayUploads {
@@ -269,7 +255,7 @@ impl ReplayUploads {
         stream: &Arc<CudaStream>,
         pool: &CudaMemPool,
     ) -> Result<usize, &'static str> {
-        let batch = upload(effects, stream, pool)?;
+        let batch = upload_effects(effects, Some(ordinal), stream, pool)?;
         let events = batch.records.len();
         self.batches.push((ordinal, batch));
         Ok(events)
@@ -280,6 +266,9 @@ impl ReplayUploads {
         ready.record(stream).map_err(|_| "CUDA RAM staging readiness")?;
         self.ready = Some(ready);
         self.batches.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+        if self.batches.iter().enumerate().any(|(i, (ordinal, _))| *ordinal != i) {
+            return Err("disconnected RAM replay ordinal");
+        }
         Ok(())
     }
 
@@ -288,36 +277,43 @@ impl ReplayUploads {
         stream: &Arc<CudaStream>,
         pool: &CudaMemPool,
         uploads: &mut PinnedSlabPool,
-    ) -> Result<(Allocation<RamEffectRecord>, Allocation<u32>), &'static str> {
-        const TILE: usize = 2048;
+    ) -> Result<SortBuffers, &'static str> {
+        const RECORDS_PER_TILE: usize = 2048;
+
         stream
             .wait_event(&self.ready.take().expect("completed replay uploads"))
             .map_err(|_| "CUDA RAM staging dependency")?;
-        let mut ends = [0; RAM_BUCKETS + 1];
+        let mut bucket_offsets = [0; RAM_BUCKETS + 1];
         for (_, batch) in &self.batches {
-            for (bucket, total) in ends[1..].iter_mut().enumerate() {
-                *total += batch.ends[bucket + 1] - batch.ends[bucket];
+            for (count, range) in
+                bucket_offsets[1..].iter_mut().zip(batch.bucket_offsets.windows(2))
+            {
+                *count += range[1] - range[0];
             }
         }
         for bucket in 0..RAM_BUCKETS {
-            ends[bucket + 1] += ends[bucket];
+            bucket_offsets[bucket + 1] += bucket_offsets[bucket];
         }
-        let records = alloc::<RamEffectRecord>(ends[RAM_BUCKETS], stream, pool)?;
-        let keys = alloc::<u32>(records.len(), stream, pool)?;
-        let mut next = ends;
+        let count = bucket_offsets[RAM_BUCKETS];
+        i32::try_from(count).map_err(|_| "CUDA RAM assembly extent")?;
+        let records = alloc::<RamRecord>(count, stream, pool)?;
+        let keys = alloc::<u64>(count, stream, pool)?;
+        let indices = alloc::<u32>(count, stream, pool)?;
+        let mut next = bucket_offsets;
         let mut tiles = Vec::new();
         for (_, batch) in &mut self.batches {
             batch.records.rebind_drop_stream(stream);
-            for (bucket, offset) in next[..RAM_BUCKETS].iter_mut().enumerate() {
-                let first = batch.ends[bucket];
-                let count = batch.ends[bucket + 1] - first;
+            for (offset, range) in
+                next[..RAM_BUCKETS].iter_mut().zip(batch.bucket_offsets.windows(2))
+            {
+                let first = range[0];
+                let count = range[1] - first;
                 // Stable radix order depends on replay order within each address bucket.
-                for start in (0..count).step_by(TILE) {
+                for start in (0..count).step_by(RECORDS_PER_TILE) {
                     tiles.push(ReplayTile {
                         source: batch.records.as_ptr().wrapping_add(first + start),
                         target: (*offset + start) as u32,
-                        count: TILE.min(count - start) as u32,
-                        bucket: bucket as u32,
+                        count: RECORDS_PER_TILE.min(count - start) as u32,
                     });
                 }
                 *offset += count;
@@ -331,6 +327,7 @@ impl ReplayUploads {
                     tiles.len() as u32,
                     records.as_mut_ptr(),
                     keys.as_mut_ptr(),
+                    indices.as_mut_ptr(),
                     stream.as_raw(),
                 )
             })
@@ -342,48 +339,75 @@ impl ReplayUploads {
                 .try_free_async(stream)
                 .map_err(|_| "CUDA RAM replay upload retirement")?;
         }
-        Ok((records, keys))
+        Ok(SortBuffers {
+            records,
+            keys,
+            indices,
+            key_bits: radix_key_bits(&bucket_offsets),
+            keys_ready: true,
+        })
     }
 }
 
-fn sort<P: Send + Sync + 'static>(
+struct SortBuffers {
+    records: Allocation<RamRecord>,
+    keys: Allocation<u64>,
+    indices: Allocation<u32>,
+    key_bits: i32,
+    keys_ready: bool,
+}
+
+// Sorting uses eight-byte cell indices. Addresses below 4 GiB need 29 key bits.
+// The last bucket also holds higher addresses, which require the full 45 bits.
+fn radix_key_bits(bucket_offsets: &[usize; RAM_BUCKETS + 1]) -> i32 {
+    if bucket_offsets[RAM_BUCKETS] == bucket_offsets[RAM_BUCKETS - 1] {
+        29
+    } else {
+        45
+    }
+}
+
+fn sort_addresses<P: Send + Sync + 'static>(
     input: RamInput<P, Arc<ReplayUploads>>,
     stream: &Arc<CudaStream>,
     pool: &CudaMemPool,
     uploads: &mut PinnedSlabPool,
-) -> Result<(Allocation<RamEffectRecord>, Allocation<u32>), &'static str> {
-    let (records, addresses, offsets) = match input {
+) -> Result<SortBuffers, &'static str> {
+    let SortBuffers { records, keys, indices, key_bits, keys_ready } = match input {
         RamInput::Host(effects) => {
-            let UploadedEffects { records, ends } = upload(effects, stream, pool)?;
-            let addresses = alloc::<u32>(records.len(), stream, pool)?;
-            let offsets = uploads.allocate(&ends.map(|end| end as i32))?;
-            (records, addresses, Some(offsets))
+            let UploadedEffects { records, bucket_offsets } =
+                upload_effects(effects, None, stream, pool)?;
+            SortBuffers {
+                keys: alloc(records.len(), stream, pool)?,
+                indices: alloc(records.len(), stream, pool)?,
+                key_bits: radix_key_bits(&bucket_offsets),
+                keys_ready: false,
+                records,
+            }
         }
-        RamInput::Device { batches, .. } => {
-            let (records, keys) = Arc::try_unwrap(batches)
-                .map_err(|_| "CUDA RAM replay upload must have one owner")?
-                .join(stream, pool, uploads)?;
-            (records, keys, None)
-        }
+        RamInput::Device { batches, .. } => Arc::try_unwrap(batches)
+            .map_err(|_| "CUDA RAM replay upload must have one owner")?
+            .join(stream, pool, uploads)?,
     };
     let count = records.len();
     let count_i32 = i32::try_from(count).map_err(|_| "CUDA RAM radix extent")?;
     if count == 0 {
-        return Ok((records, addresses));
+        return Err("empty RAM request should not be staged");
     }
-    let alternate = alloc::<RamEffectRecord>(count, stream, pool)?;
-    let alternate_addresses = alloc::<u32>(count, stream, pool)?;
+    let alternate_keys = alloc::<u64>(count, stream, pool)?;
+    let alternate_indices = alloc::<u32>(count, stream, pool)?;
     let run = |temp, bytes: &mut usize, selector: &mut i32| {
         cuda_check(unsafe {
             native_ram_sort(
                 temp,
                 bytes,
-                records.as_mut_ptr(),
-                alternate.as_mut_ptr(),
+                if keys_ready { ptr::null() } else { records.as_ptr() },
                 count_i32,
-                offsets.as_ref().map_or(ptr::null(), Allocation::as_ptr),
-                addresses.as_mut_ptr(),
-                alternate_addresses.as_mut_ptr(),
+                key_bits,
+                keys.as_mut_ptr(),
+                alternate_keys.as_mut_ptr(),
+                indices.as_mut_ptr(),
+                alternate_indices.as_mut_ptr(),
                 selector,
                 stream.as_raw(),
             )
@@ -395,7 +419,9 @@ fn sort<P: Send + Sync + 'static>(
     run(ptr::null_mut(), &mut scratch_bytes, &mut selector)?;
     let scratch = alloc::<u8>(scratch_bytes, stream, pool)?;
     run(scratch.as_mut_ptr().cast(), &mut scratch_bytes, &mut selector)?;
-    Ok(if selector == 0 { (records, addresses) } else { (alternate, alternate_addresses) })
+    let (keys, indices) =
+        if selector == 0 { (keys, indices) } else { (alternate_keys, alternate_indices) };
+    Ok(SortBuffers { records, keys, indices, key_bits, keys_ready: true })
 }
 
 pub(crate) fn scan(
@@ -417,99 +443,69 @@ pub(crate) fn scan(
     run(scratch.as_mut_ptr().cast(), &mut bytes)
 }
 
-fn last(values: &Allocation<u32>, stream: &CudaStream) -> Result<usize, &'static str> {
-    values
-        .to_host_range_on(values.len() - 1..values.len(), stream)
+fn read_scan_total(
+    prefix_sums: &Allocation<u32>,
+    stream: &CudaStream,
+) -> Result<usize, &'static str> {
+    prefix_sums
+        .to_host_range_on(prefix_sums.len() - 1..prefix_sums.len(), stream)
         .map(|v| v[0] as usize)
         .map_err(|_| "CUDA RAM scan total")
 }
 
+/// Sort RAM effects by address and prepare the cuts for the access and origin traces.
+/// The returned streams are in that order. The last buffer marks the image entries used.
 pub fn prepare<P: Send + Sync + 'static>(
     image: Arc<Image>,
     effects: RamInput<P, Arc<ReplayUploads>>,
-    imports: &[HintImportRecord],
     capacity: usize,
     stream: &Arc<CudaStream>,
     pool: &CudaMemPool,
     uploads: &mut PinnedSlabPool,
-) -> Result<(Rows, [rv32::witness::RamStream; 2], Allocation<u32>), &'static str> {
-    let (effects, addresses) = sort(effects, stream, pool, uploads)?;
-    let count = effects.len();
+) -> Result<(Rows, [RamStream; 2], Allocation<u32>), &'static str> {
+    let begin = stamp(stream)?;
+    let SortBuffers { records, keys, indices, key_bits, .. } =
+        sort_addresses(effects, stream, pool, uploads)?;
+    let sorted = stamp(stream)?;
+    let count = records.len();
     let warps = count.div_ceil(32);
     let group_masks = alloc(warps, stream, pool)?;
     let group_prefix = alloc(warps + 1, stream, pool)?;
-    let groups = if count == 0 {
-        alloc(0, stream, pool)?
-    } else {
-        let sizes = alloc(warps + 1, stream, pool)?;
-        cuda_check(unsafe {
-            native_ram_mark(
-                addresses.as_ptr(),
-                count as u32,
-                group_masks.as_mut_ptr(),
-                sizes.as_mut_ptr(),
-                stream.as_raw(),
-            )
-        })
-        .map_err(|_| "CUDA RAM address boundaries")?;
-        scan(&sizes, &group_prefix, stream, pool)?;
-        let groups = alloc(last(&group_prefix, stream)?, stream, pool)?;
-        cuda_check(unsafe {
-            native_ram_groups(
-                addresses.as_ptr(),
-                group_masks.as_ptr(),
-                group_prefix.as_ptr(),
-                count as u32,
-                groups.as_mut_ptr(),
-                stream.as_raw(),
-            )
-        })
-        .map_err(|_| "CUDA RAM access groups")?;
-        groups
-    };
-    drop(addresses);
-    let imports = uploads.allocate(imports)?;
-    let positions = alloc(imports.len(), stream, pool)?;
-    let group_import = alloc(groups.len(), stream, pool)?;
-    let missing = alloc(imports.len() + 1, stream, pool)?;
-    let prefix = alloc(imports.len() + 1, stream, pool)?;
+    let sizes = alloc(warps + 1, stream, pool)?;
+    let status = alloc::<u32>(3, stream, pool)?;
+    clear(&status, stream)?;
+    let effects = alloc(count, stream, pool)?;
     cuda_check(unsafe {
-        native_ram_match(
-            imports.as_ptr(),
-            imports.len() as u32,
-            groups.as_ptr(),
-            groups.len() as u32,
-            positions.as_mut_ptr(),
-            group_import.as_mut_ptr(),
-            missing.as_mut_ptr(),
+        native_ram_mark(
+            keys.as_ptr(),
+            indices.as_ptr(),
+            records.as_ptr(),
+            effects.as_mut_ptr(),
+            count as u32,
+            group_masks.as_mut_ptr(),
+            sizes.as_mut_ptr(),
+            status.as_mut_ptr(),
             stream.as_raw(),
         )
     })
-    .map_err(|_| "CUDA RAM import matching")?;
-    scan(&missing, &prefix, stream, pool)?;
-    let segment_count = groups.len() + last(&prefix, stream)?;
-    let group_to_segment = alloc(groups.len(), stream, pool)?;
+    .map_err(|_| "CUDA RAM address boundaries")?;
+    drop((records, keys, indices));
+    scan(&sizes, &group_prefix, stream, pool)?;
+    let grouped = stamp(stream)?;
+    let segment_count = read_scan_total(&group_prefix, stream)?;
     let segments = alloc(segment_count, stream, pool)?;
     let origin_counts = alloc(segment_count + 1, stream, pool)?;
     let access_offsets = alloc(segment_count + 1, stream, pool)?;
     let origin_offsets = alloc(segment_count + 1, stream, pool)?;
     let image_used = alloc(image.len(), stream, pool)?;
-    let status = alloc::<u32>(3, stream, pool)?;
     clear(&image_used, stream)?;
-    clear(&status, stream)?;
+    let image_begin = stamp(stream)?;
     cuda_check(unsafe {
         native_ram_segments(
-            groups.as_ptr(),
-            groups.len() as u32,
             effects.as_ptr(),
             count as u32,
-            imports.as_ptr(),
-            imports.len() as u32,
-            missing.as_ptr(),
-            prefix.as_ptr(),
-            positions.as_ptr(),
-            group_import.as_ptr(),
-            group_to_segment.as_mut_ptr(),
+            group_masks.as_ptr(),
+            group_prefix.as_ptr(),
             segments.as_mut_ptr(),
             segment_count as u32,
             image.as_ptr(),
@@ -535,9 +531,20 @@ pub fn prepare<P: Send + Sync + 'static>(
         })
         .map_err(|_| "CUDA RAM scan total staging")?;
     }
+    let image_end = stamp(stream)?;
     let status = status.to_host_vec_on(stream).map_err(|_| "CUDA RAM segment status download")?;
-    if status[0] != 0 {
-        return Err("RAM address outside trusted Image or hint origin overlaps initialized memory");
+    if status[0] & 1 != 0 {
+        return Err("invalid RV64 RAM effect or non-initial hint");
+    }
+    if status[0] & 2 != 0 {
+        return Err("RV64 RAM step/site did not increase within a cell");
+    }
+    if status[0] & 4 != 0 {
+        return Err("RAM address outside trusted Image or hint overlaps initialized memory");
+    }
+    if begin.is_some() {
+        tracing::debug!(target: "zkdtvm::diagnostics", "ZKDTVM_RAM_PLAN events={count} segments={segment_count} key_bits={key_bits} assemble_sort_ms={} gather_scan_ms={} image_scan_ms={}",
+            interval(&begin, &sorted), interval(&sorted, &grouped), interval(&image_begin, &image_end));
     }
     let split = |offsets: &Allocation<u32>, events: u32, capacity: usize, origin: bool| {
         let events = events as usize;
@@ -559,7 +566,7 @@ pub fn prepare<P: Send + Sync + 'static>(
             .chain((tail != 0).then_some(events))
             .collect::<Vec<_>>();
         if ends.is_empty() {
-            return Ok(rv32::witness::RamStream { cuts: Vec::new() });
+            return Ok(RamStream { cuts: Vec::new() });
         }
         let cuts = alloc(ends.len(), stream, pool)?;
         cuda_check(unsafe {
@@ -568,7 +575,6 @@ pub fn prepare<P: Send + Sync + 'static>(
                 segment_count as u32,
                 offsets.as_ptr(),
                 image.as_ptr(),
-                imports.as_ptr(),
                 effects.as_ptr(),
                 capacity as u32,
                 tail_split as u32,
@@ -580,24 +586,11 @@ pub fn prepare<P: Send + Sync + 'static>(
         })
         .map_err(|_| "CUDA RAM unit cut extraction")?;
         let cuts = cuts.to_host_vec_on(stream).map_err(|_| "CUDA RAM unit cut download")?;
-        Ok::<_, &'static str>(rv32::witness::RamStream {
-            cuts: ends.into_iter().zip(cuts).collect(),
-        })
+        Ok::<_, &'static str>(RamStream { cuts: ends.into_iter().zip(cuts).collect() })
     };
     let access = split(&access_offsets, status[1], capacity, false)?;
     let origin = split(&origin_offsets, status[2], capacity / RAM_ACCESS_EVENTS_PER_ROW, true)?;
-    let source = Rows {
-        effects,
-        group_masks,
-        group_prefix,
-        group_to_segment,
-        segments,
-        access_offsets,
-        origin_offsets,
-        imports,
-        image,
-        origin: TailOrigin::default(),
-    };
+    let source = Rows { effects, segments, origin_offsets, image, effect_base: 0 };
     Ok((source, [access, origin], image_used))
 }
 
@@ -611,73 +604,34 @@ impl Rows {
         peer_pool: &CudaMemPool,
         park: &PinnedParkPool<u8>,
     ) -> Result<Self, &'static str> {
-        let segment = (start.segment as usize).saturating_sub(1);
-        let (effect, group) = {
-            let _device = CudaDeviceScope::new(source_pool.device_id() as usize)
-                .map_err(|_| "bind RAM tail metadata")?;
-            let first = self
-                .segments
-                .to_host_range_on(segment..segment + 1, from)
-                .map_err(|_| "read RAM tail segment")?[0]
-                .first as usize;
-            let warp = first / 32;
-            let group = self
-                .group_prefix
-                .to_host_range_on(warp..warp + 1, from)
-                .map_err(|_| "read RAM tail group prefix")?[0] as usize;
-            (warp * 32, group)
-        };
+        // Access expansion consumes a contiguous range with one predecessor.
+        let effect_base = start.effect.saturating_sub(1);
+        if self.effect_base != 0 || effect_base as usize >= self.effects.len() {
+            return Err("invalid RAM access tail");
+        }
         let started = std::time::Instant::now();
-        // RAM expansion is complete. The proof owns both streams and the
-        // immutable source throughout the transfer.
-        let (
-            effects,
-            group_masks,
-            group_prefix,
-            group_to_segment,
-            segments,
-            access_offsets,
-            imports,
-            image,
-        ) = unsafe {
-            let copy = |first, source: &Allocation<u32>| {
-                copy_peer_tail(source, first, from, source_pool, to, peer_pool, park)
-            };
-            (
-                copy_peer_tail(&self.effects, effect, from, source_pool, to, peer_pool, park)?,
-                copy(effect / 32, &self.group_masks)?,
-                copy(effect / 32, &self.group_prefix)?,
-                copy(group, &self.group_to_segment)?,
-                copy_peer_tail(&self.segments, segment, from, source_pool, to, peer_pool, park)?,
-                copy(segment, &self.access_offsets)?,
-                copy_peer_tail(&self.imports, 0, from, source_pool, to, peer_pool, park)?,
-                Arc::new(copy_peer_tail(&self.image, 0, from, source_pool, to, peer_pool, park)?),
-            )
+        let effects = unsafe {
+            copy_peer_tail(
+                &self.effects,
+                effect_base as usize,
+                from,
+                source_pool,
+                to,
+                peer_pool,
+                park,
+            )?
         };
-        let origin =
-            TailOrigin { segment: segment as u32, effect: effect as u32, group: group as u32 };
         if prover_core::diag_enabled() {
-            let bytes = effects.byte_len()
-                + group_masks.byte_len()
-                + group_prefix.byte_len()
-                + group_to_segment.byte_len()
-                + segments.byte_len()
-                + access_offsets.byte_len()
-                + imports.byte_len()
-                + image.byte_len();
-            tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_CUDA_RAM_ACCESS_TAIL segment={segment} effect={effect} group={group} bytes={bytes} seconds={:.6}", started.elapsed().as_secs_f64());
+            tracing::debug!(target: "zkdtvm::diagnostics",
+                "ZKDTVM_CUDA_RAM_ACCESS_TAIL effect={effect_base} bytes={} seconds={:.6}",
+                effects.byte_len(), started.elapsed().as_secs_f64());
         }
         Ok(Self {
             effects,
-            group_masks,
-            group_prefix,
-            group_to_segment,
-            segments,
-            access_offsets,
+            segments: Allocation::default(),
             origin_offsets: Allocation::default(),
-            imports,
-            image,
-            origin,
+            image: Arc::new(Allocation::default()),
+            effect_base,
         })
     }
 
@@ -694,6 +648,20 @@ impl Rows {
         pool: &CudaMemPool,
         uploads: &mut PinnedSlabPool,
     ) -> Result<PackedMatrix<F>, &'static str> {
+        let expected_width = if origin { 44 } else { 87 };
+        if widths.len() != expected_width || widths.iter().any(|&w| w != 1 && w != 2) {
+            return Err("RAM witness geometry does not match the RV64 AIR");
+        }
+        if origin {
+            if self.segments.len() <= end.segment as usize {
+                return Err("RAM origin extent outside source");
+            }
+        } else if first.saturating_sub(1) < self.effect_base as usize
+            || first.checked_add(count) != Some(end.effect as usize)
+            || end.effect as usize > self.effect_base as usize + self.effects.len()
+        {
+            return Err("RAM access extent outside source");
+        }
         let rows = if origin { count } else { count.div_ceil(RAM_ACCESS_EVENTS_PER_ROW) };
         let height = rows.next_power_of_two();
         let has_padding = rows < height;
@@ -707,26 +675,18 @@ impl Rows {
         let columns = uploads.allocate(&columns)?;
         let data = alloc(size, stream, pool)?;
         let byte_counts = bytes.map_or(ptr::null_mut(), Allocation::as_mut_ptr);
-        let start = start.unwrap_or_else(|| RamCut {
-            end: rv32::native_record::RamCutRecord::default(),
-            segment: 0,
-            effect: 0,
-        });
-        let offsets = if origin { &self.origin_offsets } else { &self.access_offsets };
+        let start =
+            start.unwrap_or_else(|| RamCut { end: RamCutRecord::default(), segment: 0, effect: 0 });
         cuda_check(unsafe {
             native_ram_expand(
                 self.segments.as_ptr(),
                 self.segments.len() as u32,
-                offsets.as_ptr(),
+                self.origin_offsets.as_ptr(),
                 self.image.as_ptr(),
-                self.imports.as_ptr(),
                 self.effects.as_ptr(),
-                self.group_masks.as_ptr(),
-                self.group_prefix.as_ptr(),
-                self.group_to_segment.as_ptr(),
                 start,
                 end,
-                self.origin,
+                self.effect_base,
                 first as u32,
                 count as u32,
                 columns.as_ptr(),

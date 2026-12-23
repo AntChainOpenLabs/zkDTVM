@@ -1,5 +1,5 @@
 // Streaming CUDA Twist prover for instruction-ordered register files.
-// Reads packed 1/2/4-byte Main columns directly.
+// Reads bit-packed selectors and 1-, 2-, or 4-byte Main columns directly.
 #include "matrix_read.cuh"
 #include <cub/device/device_scan.cuh>
 #include <cub/block/block_scan.cuh>
@@ -8,22 +8,34 @@
 using E = field::QuinticExt;
 using F = field::Field;
 
-constexpr unsigned READ_POINTS = 4;
-constexpr unsigned WRITE_POINTS = 6;
-constexpr unsigned READ_COLUMNS = 13;
+constexpr unsigned READ_POINTS = 6;
+constexpr unsigned WRITE_POINTS = 7;
+constexpr unsigned WRITE_COLUMNS = 7;
+constexpr unsigned READ_COLUMNS = 19;
+
+// Keep the existing scratch ABI. Source ports are always enabled, so each
+// needs 32 keys. The old-value port may be disabled with any low four bits.
+constexpr unsigned READ_PAIRS = 2 * 32 * 32 + 48 * 48;
+constexpr unsigned READ_COEFFICIENTS = READ_POINTS * 3 * 40 * 40;
+static_assert(READ_POINTS * READ_PAIRS <= READ_COEFFICIENTS);
+constexpr unsigned COEFFICIENTS = READ_COEFFICIENTS + WRITE_POINTS * 32 * 32;
+
+// One more compressed generation if all pairwise lookup values
+// fit in the four unused selector planes.
+constexpr unsigned PACK_MIN_HEIGHT = 1u << 14;
+static_assert(81 * 81 + 4 * 256 <= 4 * (PACK_MIN_HEIGHT / 8));
+static_assert(81 + 4 * 16 <= 4 * (512 / 4));
 
 struct TwistWeights {
     E values[3];
 };
 
 struct TwistSelectors {
-    E high[4];
-    E mid[4];
-    E low[2];
+    E bit[5][2];
 };
 
 struct TwistQuarterWeights {
-    E weight[4], word_high[4];
+    E weight[4], word_high[3][4];
     TwistSelectors selector[4];
 };
 
@@ -31,56 +43,54 @@ struct TwistAddressWeights {
     E values[32];
 };
 
-constexpr unsigned NO_READ = 4;
-
-DEVICE_FORCEINLINE unsigned twist_high(const MatrixRead &main, unsigned base, unsigned row) {
-    for (unsigned i = 0; i < NO_READ; ++i) {
-        if (!main.at<F>(base + i, row).is_zero()) return i;
-    }
-    return NO_READ;
-}
-
-DEVICE_FORCEINLINE unsigned twist_low_bits(const MatrixRead &main, unsigned base, unsigned row) {
-    unsigned mid = 0;
-    if (!main.at<F>(base + 4, row).is_zero()) mid = 1;
-    else if (!main.at<F>(base + 5, row).is_zero()) mid = 2;
-    else if (!main.at<F>(base + 6, row).is_zero()) mid = 3;
-    const unsigned low = main.at<F>(base + 7, row).is_zero() ? 0u : 1u;
-    return (mid << 1) | low;
-}
-
 // These cache entries are used only at Boolean time coordinates. The read
 // and write endpoints still evaluate the committed Main columns directly.
 struct TwistAccess {
     uint32_t selectors;
-    uint32_t words[4];
+    uint64_t words[4];
 
-    DEVICE_FORCEINLINE unsigned address(unsigned port) const { return (selectors >> (6 * port)) & 31; }
+    DEVICE_FORCEINLINE unsigned address(unsigned port) const {
+        return (selectors >> (6 * port)) & 31;
+    }
     DEVICE_FORCEINLINE bool writes() const { return (selectors >> 18) & 1; }
 };
 
-DEVICE_FORCEINLINE uint32_t twist_canonical_word(const MatrixRead &main, unsigned lo, unsigned row) {
-    const uint32_t low = (main.at<F>(lo, row) * F(1)).val;
-    const uint32_t high = (main.at<F>(lo + 1, row) * F(1)).val;
-    return low | (high << 16);
+DEVICE_FORCEINLINE uint64_t twist_canonical_word(const MatrixRead &main, unsigned lo, unsigned row) {
+    uint64_t word = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i)
+        word |= uint64_t((main.at<F>(lo + i, row) * F(1)).val) << (16 * i);
+    return word;
 }
 
-DEVICE_FORCEINLINE E twist_mix_word(uint32_t word, E eta) {
-    return E(F::from_u32_dynamic(word & 0xffff)) + eta.mul_base(F::from_u32_dynamic(word >> 16));
+struct TwistMix { E power[3]; };
+
+DEVICE_FORCEINLINE F twist_limb(uint64_t word, unsigned i) {
+    return F::from_u32_dynamic(unsigned(word >> (16 * i)) & 65535);
+}
+
+DEVICE_FORCEINLINE E twist_mix_word(uint64_t word, TwistMix eta) {
+    E v(twist_limb(word, 0));
+    #pragma unroll
+    for (unsigned i = 1; i < 4; ++i) v = v + eta.power[i - 1].mul_base(twist_limb(word, i));
+    return v;
 }
 
 DEVICE_FORCEINLINE TwistAccess twist_access(MatrixRead main, unsigned base, unsigned row) {
     TwistAccess access{};
     #pragma unroll
     for (unsigned p = 0; p < 3; ++p) {
-        const unsigned c = base + 10 * p;
-        const unsigned hi = twist_high(main, c, row);
-        const unsigned addr = ((hi & 3) << 3) | twist_low_bits(main, c, row);
-        access.selectors |= (addr | (unsigned(hi != NO_READ) << 5)) << (6 * p);
+        const unsigned c = base + 12 * p;
+        const unsigned msb = !main.at<F>(c + 1, row).is_zero();
+        const bool enabled = p < 2 || msb || !main.at<F>(c, row).is_zero();
+        unsigned addr = msb;
+        #pragma unroll
+        for (unsigned b = 4; b <= 7; ++b) addr = 2 * addr + !main.at<F>(c + b, row).is_zero();
+        access.selectors |= (addr | (unsigned(enabled) << 5)) << (6 * p);
         access.words[p] = twist_canonical_word(main, c + 8, row);
     }
-    access.selectors |= unsigned(!main.at<F>(base + 30, row).is_zero()) << 18;
-    access.words[3] = twist_canonical_word(main, base + 31, row);
+    access.selectors |= unsigned(!main.at<F>(base + 36, row).is_zero()) << 18;
+    access.words[3] = twist_canonical_word(main, base + 37, row);
     return access;
 }
 
@@ -88,45 +98,24 @@ struct TwistEventRows {
     const uint32_t *data;
     unsigned height;
 
-    DEVICE_FORCEINLINE unsigned selector(unsigned p, unsigned row) const { return (data[row] >> (6 * p)) & 63; }
-    DEVICE_FORCEINLINE unsigned high(unsigned p, unsigned row) const {
-        const unsigned s = selector(p, row);
-        return s & 32 ? (s & 31) >> 3 : NO_READ;
+    DEVICE_FORCEINLINE unsigned selector(unsigned p, unsigned row) const {
+        return (data[row] >> (6 * p)) & 63;
     }
     DEVICE_FORCEINLINE bool writes(unsigned row) const { return (data[row] & (1u << 18)) != 0; }
-    DEVICE_FORCEINLINE uint32_t word(unsigned p, unsigned row) const { return data[size_t(p + 1) * height + row]; }
-    DEVICE_FORCEINLINE F limb(unsigned p, unsigned row, bool high) const {
-        const uint32_t w = word(p, row);
-        return F::from_u32_dynamic(high ? w >> 16 : w & 65535);
+    DEVICE_FORCEINLINE uint64_t word(unsigned p, unsigned row) const {
+        return reinterpret_cast<const uint64_t *>(data + height)[size_t(p) * height + row];
     }
-    DEVICE_FORCEINLINE E delta(unsigned row, E eta) const {
-        return E(limb(3, row, false) - limb(2, row, false)) + eta.mul_base(limb(3, row, true) - limb(2, row, true));
+    DEVICE_FORCEINLINE F limb(unsigned p, unsigned row, unsigned i) const {
+        return twist_limb(word(p, row), i);
+    }
+    DEVICE_FORCEINLINE E delta(unsigned row, TwistMix eta) const {
+        E v(limb(3, row, 0) - limb(2, row, 0));
+        #pragma unroll
+        for (unsigned i = 1; i < 4; ++i)
+            v = v + eta.power[i - 1].mul_base(limb(3, row, i) - limb(2, row, i));
+        return v;
     }
 };
-
-DEVICE_FORCEINLINE void twist_load_read_port(TwistEventRows events, unsigned p, unsigned row,
-    unsigned high, E eta, const TwistSelectors &sel, E state, E (&port)[4]) {
-    const unsigned k = events.selector(p, row) & 7;
-    port[0] = high == NO_READ ? E::zero() : sel.high[high];
-    port[1] = sel.mid[k >> 1];
-    port[2] = sel.low[k & 1u];
-    port[3] = twist_mix_word(events.word(p, row), eta) - state;
-}
-
-DEVICE_FORCEINLINE void twist_load_write_row(TwistEventRows events, const E *lt,
-    unsigned row, E eta, const TwistSelectors &sel, E (&out)[6]) {
-    const unsigned k = events.selector(2, row) & 31;
-    out[0] = events.writes(row) ? E::one() : E::zero();
-    out[1] = sel.high[k >> 3];
-    out[2] = sel.mid[(k >> 1) & 3];
-    out[3] = sel.low[k & 1];
-    out[4] = events.delta(row, eta);
-    out[5] = lt[row];
-}
-
-DEVICE_FORCEINLINE E twist_eval_write(const E (&cur)[6]) {
-    return cur[0] * cur[1] * cur[2] * cur[3] * cur[4] * cur[5];
-}
 
 template <unsigned Width>
 DEVICE_FORCEINLINE void twist_reduce_block(const E (&acc)[Width], E *out) {
@@ -150,7 +139,7 @@ DEVICE_FORCEINLINE void twist_reduce_block(const E (&acc)[Width], E *out) {
     __syncthreads();
     if (warp == 0) {
         for (unsigned c = 0; c < Width; ++c) {
-            const E value = warp_sum(lane < 8 ? warps[c][lane] : E::zero());
+            const E value = warp_sum(lane < (blockDim.x >> 5) ? warps[c][lane] : E::zero());
             if (lane == 0) out[size_t(c) * gridDim.x + blockIdx.x] = value;
         }
     }
@@ -159,7 +148,7 @@ DEVICE_FORCEINLINE void twist_reduce_block(const E (&acc)[Width], E *out) {
 // Summarize the last write in each grain, then prefix-scan in
 // register-major order. A seed is newer than every entry of the prior register.
 __global__ void twist_block_scan_kernel(MatrixRead main, unsigned col, unsigned grains,
-    const uint32_t *initial, uint64_t *writes, uint32_t *events) {
+    uint64_t *writes, uint32_t *events) {
     __shared__ int latest[32];
     const unsigned t = threadIdx.x, grain = blockIdx.x, start = grain * blockDim.x;
     if (t < 32) latest[t] = -1;
@@ -168,14 +157,16 @@ __global__ void twist_block_scan_kernel(MatrixRead main, unsigned col, unsigned 
     const size_t height = size_t(grains) * blockDim.x;
     events[start + t] = a.selectors;
     #pragma unroll
-    for (unsigned p = 0; p < 4; ++p) events[(1 + p) * height + start + t] = a.words[p];
+    for (unsigned p = 0; p < 4; ++p)
+        reinterpret_cast<uint64_t *>(events + height)[p * height + start + t] = a.words[p];
     if (a.writes()) atomicMax(latest + a.address(2), int(t));
     __syncthreads();
     if (t < 32) {
         const unsigned base = t * (grains + 1), pos = base + grain + 1;
-        if (!grain) writes[base] = (uint64_t(base + 1) << 32) | initial[t];
+        // Low half is the event index plus one, zero selects the register seed.
+        if (!grain) writes[base] = uint64_t(base + 1) << 32;
         writes[pos] = latest[t] < 0 ? 0 : (uint64_t(pos + 1) << 32)
-            | twist_canonical_word(main, col + 31, start + latest[t]);
+            | (start + latest[t] + 1);
     }
 }
 
@@ -186,21 +177,25 @@ struct NewerWrite {
 };
 
 __global__ void twist_prefix_words_kernel(
-    const uint64_t *writes, unsigned blocks, uint32_t *before
+    const uint64_t *writes, unsigned blocks, uint64_t *before,
+    const uint64_t *initial, TwistEventRows events
 ) {
     const unsigned b = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned reg = blockIdx.y;
     const uint64_t *entries = writes + reg * (blocks + 1);
-    if (b < blocks) before[b * 32 + reg] = uint32_t(entries[b]);
+    if (b < blocks) {
+        const unsigned index = uint32_t(entries[b]);
+        before[b * 32 + reg] = index ? events.word(3, index - 1) : initial[reg];
+    }
 }
 
 EXTERN cudaError_t twist_register_prefix_cuda(
     void *temporary, size_t *bytes, MatrixRead main, unsigned col, unsigned grain, unsigned num_blocks,
-    const uint32_t *initial, uint64_t *writes, uint32_t *before,
+    const uint64_t *initial, uint64_t *writes, uint64_t *before,
     uint32_t *events, cudaStream_t stream
 ) {
     if (temporary) {
-        twist_block_scan_kernel<<<num_blocks, grain, 0, stream>>>(main, col, num_blocks, initial, writes, events);
+        twist_block_scan_kernel<<<num_blocks, grain, 0, stream>>>(main, col, num_blocks, writes, events);
         const auto status = cudaGetLastError();
         if (status != cudaSuccess) return status;
     }
@@ -208,11 +203,11 @@ EXTERN cudaError_t twist_register_prefix_cuda(
         temporary, *bytes, writes, writes, NewerWrite{}, 32u * (num_blocks + 1), stream);
     if (status != cudaSuccess || !temporary) return status;
     twist_prefix_words_kernel<<<dim3((num_blocks + 127) / 128, 32), 128, 0, stream>>>(
-        writes, num_blocks, before);
+        writes, num_blocks, before, initial, {events, num_blocks * grain});
     return cudaGetLastError();
 }
 
-// Each warp handles one grain and four read addresses. Lane j tracks writer j.
+// Two read addresses per warp keep the original number of wide accumulators.
 // Subtracting the observed word from every writer column absorbs the linear term:
 // the 32 address equality weights sum to one, also after every sumcheck fold.
 struct TwistLimbSum {
@@ -242,18 +237,22 @@ struct TwistLimbSum {
 };
 
 __global__ void twist_histogram_kernel(const uint32_t *events, unsigned grains, unsigned blocks,
-    const uint32_t *before, const E *low_weights, const E *grain_eq, E eta, E *partial) {
-    __shared__ E sums[8][4][32];
-    const unsigned bank = blockIdx.x % 8, tile = blockIdx.x / 8;
+    const uint64_t *before, const E *low_weights, const E *grain_eq, E eta, E *partial) {
+    // Keep the output tile count fixed. Four warps allow finer scheduling
+    // when the two halves of a register keep many accumulators live.
+    constexpr unsigned warps = 4;
+    __shared__ E sums[warps][2][32];
+    const unsigned bank = blockIdx.x % 16, tile = blockIdx.x / 16;
     const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5, height = 256 * grains;
-    E total[4] = {};
-    for (unsigned g = tile * 8 + warp; g < grains; g += 8 * blocks) {
-        uint32_t initial = before[g * 32 + lane];
-        TwistLimbSum acc[4] = {};
+    const TwistEventRows source{events, height};
+    E total[2] = {};
+    for (unsigned g = tile * warps + warp; g < grains; g += warps * blocks) {
+        uint64_t initial = before[g * 32 + lane];
+        TwistLimbSum acc[2][2] = {};
         for (unsigned sub = 0; sub < 256; sub += 32) {
             const unsigned row = g * 256 + sub + lane;
             const uint32_t tag = events[row];
-            const uint32_t after = events[size_t(4) * height + row];
+            const uint64_t after = source.word(3, row);
             unsigned writes = __ballot_sync(0xffffffffu, (tag >> 18) & 1u);
             #pragma unroll
             for (unsigned bit = 1; bit < 32; bit <<= 1) {
@@ -263,47 +262,49 @@ __global__ void twist_histogram_kernel(const uint32_t *events, unsigned grains, 
             #pragma unroll
             for (unsigned p = 0; p < 3; ++p) {
                 const unsigned selector = (tag >> (6 * p)) & 63;
-                const uint32_t word = events[size_t(1 + p) * height + row];
-                const unsigned hit = __ballot_sync(0xffffffffu, (selector >> 2) == (8 + bank));
+                const unsigned hit = __ballot_sync(0xffffffffu, (selector >> 1) == (16 + bank));
                 if (!hit) continue;
+                const uint64_t word = source.word(p, row);
                 const unsigned b0 = __ballot_sync(0xffffffffu, selector & 1u);
-                const unsigned b1 = __ballot_sync(0xffffffffu, selector & 2u);
                 #pragma unroll
-                for (unsigned k = 0; k < 4; ++k) {
-                    unsigned rows = hit & (k & 1 ? b0 : ~b0) & (k & 2 ? b1 : ~b1);
+                for (unsigned k = 0; k < 2; ++k) {
+                    unsigned rows = hit & (k ? b0 : ~b0);
                     while (rows) {
                         const unsigned t = __ffs(rows) - 1;
                         const unsigned prior = writes & ((1u << t) - 1);
-                        const uint32_t written = __shfl_sync(0xffffffffu, after, 31 - __clz(prior));
-                        const uint32_t observed = __shfl_sync(0xffffffffu, word, t);
-                        acc[k].add(low_weights[p * 256 + sub + t], prior ? written : initial, observed);
+                        const uint64_t written = __shfl_sync(0xffffffffu, after, 31 - __clz(prior | 1u));
+                        const uint64_t observed = __shfl_sync(0xffffffffu, word, t);
+                        const uint64_t state = prior ? written : initial;
+                        const E demand = low_weights[p * 256 + sub + t];
+                        acc[k][0].add(demand, uint32_t(state), uint32_t(observed));
+                        acc[k][1].add(demand, uint32_t(state >> 32), uint32_t(observed >> 32));
                         rows &= rows - 1;
                     }
                 }
             }
-            const uint32_t last = __shfl_sync(0xffffffffu, after, 31 - __clz(writes));
+            const uint64_t last = __shfl_sync(0xffffffffu, after, 31 - __clz(writes | 1u));
             if (writes) initial = last;
         }
         const E high = grain_eq[g];
         #pragma unroll
-        for (unsigned k = 0; k < 4; ++k) total[k] = total[k] + high * acc[k].finish(eta);
+        for (unsigned k = 0; k < 2; ++k)
+            total[k] = total[k] + high * (acc[k][0].finish(eta) + (eta * eta) * acc[k][1].finish(eta));
     }
     #pragma unroll
-    for (unsigned k = 0; k < 4; ++k) sums[warp][k][lane] = total[k];
+    for (unsigned k = 0; k < 2; ++k) sums[warp][k][lane] = total[k];
     __syncthreads();
-    if (warp < 4) {
+    if (warp < 2) {
         E result = E::zero();
         #pragma unroll
-        for (unsigned w = 0; w < 8; ++w) result = result + sums[w][warp][lane];
-        partial[(32 + (4 * bank + warp) * 32 + lane) * blocks + tile] = result;
+        for (unsigned w = 0; w < warps; ++w) result = result + sums[w][warp][lane];
+        partial[((2 * bank + warp) * 32 + lane) * blocks + tile] = result;
     }
-    if (!bank && !warp) partial[lane * blocks + tile] = E::zero();
 }
 
 EXTERN cudaError_t twist_histogram_cuda(const uint32_t *events, unsigned grains, unsigned blocks,
-    const uint32_t *before, const void *low_weights, const void *grain_eq, const void *eta,
+    const uint64_t *before, const void *low_weights, const void *grain_eq, const void *eta,
     void *out, cudaStream_t stream) {
-    twist_histogram_kernel<<<8 * blocks, 256, 0, stream>>>(events, grains, blocks, before,
+    twist_histogram_kernel<<<16 * blocks, 128, 0, stream>>>(events, grains, blocks, before,
         static_cast<const E *>(low_weights), static_cast<const E *>(grain_eq),
         *static_cast<const E *>(eta), static_cast<E *>(out));
     return cudaGetLastError();
@@ -315,7 +316,7 @@ struct TwistSum {
 
 // One CTA per grain. The state at row t excludes its own write.
 __global__ void twist_fill_val_table_kernel(TwistEventRows events,
-    const uint32_t *before, E eta, TwistAddressWeights addr_w, E *out) {
+    const uint64_t *before, TwistMix eta, TwistAddressWeights addr_w, E *out) {
     using Scan = cub::BlockScan<E, 256>;
     __shared__ typename Scan::TempStorage scratch;
     __shared__ E initial;
@@ -343,63 +344,46 @@ __global__ void twist_fill_val_table_kernel(TwistEventRows events,
 EXTERN cudaError_t twist_fill_val_table_cuda(const uint32_t *events, unsigned grains,
     const void *before, const void *eta, const void *weights, void *out, cudaStream_t stream) {
     twist_fill_val_table_kernel<<<grains, 256, 0, stream>>>({events, 256 * grains},
-        static_cast<const uint32_t *>(before), *static_cast<const E *>(eta),
+        static_cast<const uint64_t *>(before), *static_cast<const TwistMix *>(eta),
         *static_cast<const TwistAddressWeights *>(weights), static_cast<E *>(out));
     return cudaGetLastError();
 }
 
-// Stream each port separately. A port absent at all original knots has an
-// identically zero enable polynomial in this round, regardless of its values.
-DEVICE_FORCEINLINE void twist_read_raw_round_body(
-    TwistEventRows events, const E *val_table, const E *prefix_eq,
-    unsigned pairs, unsigned skip, E first, E eta, TwistWeights weights, TwistSelectors sel, E *partial
-) {
-    E acc[READ_POINTS];
-    for (unsigned x = 0; x < READ_POINTS; ++x) acc[x] = E::zero();
-    const unsigned step = gridDim.x * 256u;
-    for (unsigned i = blockIdx.x * 256u + threadIdx.x; i < pairs; i += step) {
-        const E eq = prefix_eq[i];
-        for (unsigned p = 0; p < 3; ++p) {
-            const unsigned high0 = events.high(p, i);
-            const unsigned high1 = events.high(p, i + pairs);
-            unsigned high2 = NO_READ, high3 = NO_READ;
-            {
-                high2 = events.high(p, i + 2u * pairs);
-                high3 = events.high(p, i + 3u * pairs);
-            }
-            if (high0 == NO_READ && high1 == NO_READ && high2 == NO_READ && high3 == NO_READ) continue;
-            E a[4], b[4], delta[4];
-            const auto load = [&](unsigned row, unsigned high, E (&out)[4]) {
-                twist_load_read_port(events, p, row, high, eta, sel, val_table[row], out);
-            };
-            load(i, high0, a);
-            load(i + pairs, high1, b);
-            {
-                E next[4];
-                load(i + 2u * pairs, high2, next);
-                #pragma unroll
-                for (unsigned c = 0; c < 4; ++c) a[c] = a[c] + first * (next[c] - a[c]);
-                load(i + 3u * pairs, high3, next);
-                #pragma unroll
-                for (unsigned c = 0; c < 4; ++c) b[c] = b[c] + first * (next[c] - b[c]);
-            }
-            #pragma unroll
-            for (unsigned c = 0; c < 4; ++c) {
-                delta[c] = b[c] - a[c];
-                if (skip == 0) a[c] = b[c];
-            }
-            const E weight = eq * weights.values[p];
-            for (unsigned x = 0; x < READ_POINTS; ++x) {
-                acc[x] = acc[x] + a[0] * a[1] * a[2] * a[3] * weight;
-                #pragma unroll
-                for (unsigned c = 0; c < 4; ++c) {
-                    a[c] = a[c] + delta[c];
-                    if (x + 1 == skip) a[c] = a[c] + delta[c];
-                }
-            }
-        }
+// A quarter-folded bit has only 16 possible values (81 for the
+// first bit of a read, whose disabled factor is zero). Store five
+// small lookup indices in one E slot. One or two folds expand the
+// usual column-major layout before the CPU tail can see it.
+template<bool Read>
+DEVICE_FORCEINLINE void twist_quarter_lut(const TwistQuarterWeights &q, E *dst) {
+    constexpr unsigned first = Read ? 81 : 16;
+    const unsigned i = threadIdx.x;
+    if (blockIdx.x || blockIdx.z || i >= first + 64) return;
+    const unsigned b = i < first ? 0 : 1 + ((i - first) >> 4);
+    unsigned digits = i < first ? i : (i - first) & 15;
+    E v = E::zero();
+    #pragma unroll
+    for (unsigned k = 0; k < 4; ++k) {
+        const unsigned digit = Read && !b ? digits % 3 : digits % 2;
+        digits = Read && !b ? digits / 3 : digits / 2;
+        if (digit < 2) v = v + q.selector[k].bit[b][digit];
     }
-    twist_reduce_block(acc, partial);
+    dst[i] = v;
+}
+
+template<bool Read>
+DEVICE_FORCEINLINE E twist_quarter_code(TwistEventRows events, unsigned p, unsigned i, unsigned quarter) {
+    E code{};
+    #pragma unroll
+    for (unsigned b = 1; b < 5; ++b) code.bases[b].val = (Read ? 81 : 16) + 16 * (b - 1);
+    #pragma unroll
+    for (unsigned q = 0; q < 4; ++q) {
+        const unsigned s = events.selector(p, i + q * quarter);
+        const unsigned top = Read && !(s & 32) ? 2 : ((s >> 4) & 1);
+        code.bases[0].val += top * (Read ? (q == 0 ? 1 : q == 1 ? 3 : q == 2 ? 9 : 27) : 1u << q);
+        #pragma unroll
+        for (unsigned b = 1; b < 5; ++b) code.bases[b].val += ((s >> (4 - b)) & 1) << q;
+    }
+    return code;
 }
 
 // Materialize the quarter-folded read factors without time EQ.
@@ -416,52 +400,68 @@ DEVICE_FORCEINLINE void twist_read_materialize_quarter_body(
         out[i] = state;
         return;
     }
-    E high = E::zero(), mid = E::zero(), low = E::zero(), word = E::zero();
+    E word = E::zero();
     #pragma unroll
     for (unsigned q = 0; q < 4; ++q) {
         const unsigned row = i + q * quarter;
-        const unsigned h = events.high(p, row), k = (events.selector(p, row) & 7);
-        const auto &s = weights.selector[q];
-        if (h < NO_READ) high = high + s.high[h];
-        mid = mid + s.mid[k >> 1];
-        low = low + s.low[k & 1];
-        word = word + weights.weight[q].mul_base(events.limb(p, row, false))
-                    + weights.word_high[q].mul_base(events.limb(p, row, true));
+        word = word + weights.weight[q].mul_base(events.limb(p, row, 0));
+        #pragma unroll
+        for (unsigned i = 1; i < 4; ++i)
+            word = word + weights.word_high[i - 1][q].mul_base(events.limb(p, row, i));
     }
-    out += size_t(1 + 4 * p) * quarter + i;
-    out[0] = high;
-    out[quarter] = mid;
-    out[2 * quarter] = low;
-    out[3 * quarter] = word;
+    out += size_t(1 + 6 * p) * quarter + i;
+    out[0] = twist_quarter_code<true>(events, p, i, quarter);
+    out[5 * quarter] = word;
 }
 
-// All read ports share the state and time EQ. Two warps evaluate one port
-// over 64 consecutive pairs, then the CTA combines the weighted port sums.
-DEVICE_FORCEINLINE void twist_read_table_round_body(
+// Assign consecutive warps to ports modulo three. Every warp keeps a
+// constant port so its transcript weight can follow the entire sum.
+template<bool Packed>
+DEVICE_FORCEINLINE void twist_read_table_round_body(const E *lut,
     const E *table, const E *prefix_eq, unsigned half, unsigned skip, TwistWeights weights, E *partial
 ) {
     E acc[READ_POINTS] = {};
-    const unsigned p = threadIdx.x >> 6, lane = threadIdx.x & 63;
-    if (p < 3) {
+    const unsigned warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const unsigned p = warp % 3, lane = threadIdx.x & 31;
+    const unsigned count = ((gridDim.x * blockDim.x >> 5) + 2 - p) / 3;
+    {
         const size_t stride = size_t(2) * half;
-        const E *port = table + (1 + 4 * p) * stride;
-        for (unsigned i = blockIdx.x * 64 + lane; i < half; i += gridDim.x * 64) {
+        const E *port = table + (1 + 6 * p) * stride;
+        for (unsigned i = (warp / 3) * 32 + lane; i < half; i += count * 32) {
             const E eq = prefix_eq[i];
-            E left[4], delta[4];
+            // Pair affine factors into quadratics. Their second forward
+            // difference is twice the product of the two slopes.
+            E q[3], d[3], dd[3], first[3];
             #pragma unroll
-            for (unsigned c = 0; c < 4; ++c) {
-                E a = port[c * stride + i], b = port[c * stride + i + half];
-                if (c == 3) { a = a - table[i]; b = b - table[i + half]; }
-                delta[c] = b - a;
-                left[c] = skip == 0 ? b : a;
+            for (unsigned k = 0; k < 3; ++k) {
+                const auto get = [&](unsigned c, unsigned row) {
+                    if (Packed && c < 5) return lut[port[row].bases[c].val];
+                    return port[c * stride + row];
+                };
+                const E a0 = get(2 * k, i), a1 = get(2 * k, i + half);
+                E b0 = get(2 * k + 1, i), b1 = get(2 * k + 1, i + half);
+                // EQ is independent of the current coordinate.
+                if (k == 2) {
+                    b0 = (b0 - table[i]) * eq;
+                    b1 = (b1 - table[i + half]) * eq;
+                }
+                const E q0 = a0 * b0, q1 = a1 * b1;
+                const E slope = q1 - q0;
+                const E lead = (a1 - a0) * (b1 - b0);
+                dd[k] = lead + lead;
+                const E step1 = slope + dd[k];
+                q[k] = q1 + step1;  // q(2)
+                d[k] = step1 + dd[k];  // q(3) - q(2)
+                first[k] = skip == 0 ? q1 : q0;
             }
+            acc[0] = acc[0] + first[0] * first[1] * first[2];
             #pragma unroll
-            for (unsigned x = 0; x < READ_POINTS; ++x) {
-                acc[x] = acc[x] + eq * (left[0] * left[1] * left[2] * left[3]);
+            for (unsigned x = 1; x < READ_POINTS; ++x) {
+                acc[x] = acc[x] + q[0] * q[1] * q[2];
                 #pragma unroll
-                for (unsigned c = 0; c < 4; ++c) {
-                    left[c] = left[c] + delta[c];
-                    if (x + 1 == skip) left[c] = left[c] + delta[c];
+                for (unsigned k = 0; k < 3; ++k) {
+                    q[k] = q[k] + d[k];
+                    d[k] = d[k] + dd[k];
                 }
             }
         }
@@ -471,14 +471,56 @@ DEVICE_FORCEINLINE void twist_read_table_round_body(
     twist_reduce_block(acc, partial);
 }
 
-// Generic MSB-first column-major fold: out[c * half + i] = in[c * 2*half + i] + r * (in[c * 2*half + i + half] - ...)
-DEVICE_FORCEINLINE void twist_fold_columns_body(const E *in, E *out, unsigned cols, unsigned half, E r) {
+DEVICE_FORCEINLINE bool twist_packed(unsigned height, unsigned half) {
+    return half * 8 == height || (height >= PACK_MIN_HEIGHT && half * 16 == height);
+}
+
+DEVICE_FORCEINLINE void twist_pair_lut(const E *lut, E *dst, bool read, unsigned idx, E r) {
+    const unsigned n = read ? 81 : 16;
+    if (idx >= n * n + 4 * 256) return;
+    const unsigned base = idx < n * n ? 0 : n + ((idx - n * n) / 256) * 16;
+    const unsigned i = idx < n * n ? idx : (idx - n * n) % 256;
+    const unsigned width = idx < n * n ? n : 16;
+    const E a = lut[base + i % width], b = lut[base + i / width];
+    dst[idx] = a + r * (b - a);
+}
+
+// Fold each column from the most significant bit, pairing rows i and i + half.
+DEVICE_FORCEINLINE void twist_fold_columns_body(bool extend, bool packed, const E *lut, const E *in, E *out, unsigned cols, unsigned half, E r) {
     const size_t total = size_t(cols) * half;
     const size_t idx = size_t(blockIdx.x) * 256u + threadIdx.x;
     if (idx >= total) return;
     const unsigned c = idx / half;
     const unsigned i = idx % half;
     const E *src = in + size_t(c) * (size_t(2) * half);
+    if (packed) {
+        const bool read = cols == READ_COLUMNS;
+        if (extend) twist_pair_lut(lut, out + (read ? 2 : 1) * half, read, idx, r);
+        const unsigned b = cols == READ_COLUMNS ? (c ? (c - 1) % 6 : 5) : c;
+        if (b < 5) {
+            if (b) return;
+            const E x = src[i], y = src[i + half];
+            if (extend) {
+                const unsigned n = read ? 81 : 16;
+                E code{};
+                #pragma unroll
+                for (unsigned k = 0; k < 5; ++k) {
+                    const unsigned base = k ? n + (k - 1) * 16 : 0;
+                    const unsigned dst = k ? n * n + (k - 1) * 256 : 0;
+                    code.bases[k].val =
+                        dst + (x.bases[k].val - base) + (k ? 16 : n) * (y.bases[k].val - base);
+                }
+                out[idx] = code;
+                return;
+            }
+            #pragma unroll
+            for (unsigned k = 0; k < 5; ++k) {
+                const E a = lut[x.bases[k].val], z = lut[y.bases[k].val];
+                out[idx + size_t(k) * half] = a + r * (z - a);
+            }
+            return;
+        }
+    }
     const E a = src[i];
     const E b = src[i + half];
     out[idx] = a + r * (b - a);
@@ -493,88 +535,67 @@ EXTERN cudaError_t twist_suffix_scan_cuda(void *scratch, size_t *bytes, void *va
         *static_cast<const E *>(exit_weight), rows, stream);
 }
 
-// Streaming Write Round 1 directly from packed Main + lt_table.
-DEVICE_FORCEINLINE void twist_write_raw_round_body(
-    TwistEventRows events, const E *lt_table,
-    unsigned half, E ch0, E eta, TwistSelectors sel, E *partial
-) {
-    E acc[WRITE_POINTS];
-    for (unsigned x = 0; x < WRITE_POINTS; ++x) acc[x] = E::zero();
-    const unsigned step = gridDim.x * 256u;
-    for (unsigned i = blockIdx.x * 256u + threadIdx.x; i < half; i += step) {
-        if (!events.writes(i) && !events.writes(i + half)) {
-            if (!events.writes(i + 2 * half) &&
-                !events.writes(i + 3 * half)) continue;
-        }
-        E a[6], b[6], delta[6];
-        twist_load_write_row(events, lt_table, i, eta, sel, a);
-        twist_load_write_row(events, lt_table, i + half, eta, sel, b);
-        {
-            E upper[6];
-            twist_load_write_row(events, lt_table, i + 2 * half, eta, sel, upper);
-            for (unsigned c = 0; c < 6; ++c) a[c] = a[c] + ch0 * (upper[c] - a[c]);
-            twist_load_write_row(events, lt_table, i + 3 * half, eta, sel, upper);
-            for (unsigned c = 0; c < 6; ++c) b[c] = b[c] + ch0 * (upper[c] - b[c]);
-        }
-        for (unsigned c = 0; c < 6; ++c) delta[c] = b[c] - a[c];
-        for (unsigned x = 0; x < WRITE_POINTS; ++x) {
-            acc[x] = acc[x] + twist_eval_write(a);
-            for (unsigned c = 0; c < 6; ++c) {
-                a[c] = a[c] + delta[c];
-                if (x == 0) a[c] = a[c] + delta[c];
-            }
-        }
-    }
-    twist_reduce_block(acc, partial);
-}
-
 DEVICE_FORCEINLINE void twist_write_quarter_body(TwistEventRows events, const E *time,
     unsigned quarter, const TwistQuarterWeights &weights, E *out) {
     const unsigned i = blockIdx.x * 256u + threadIdx.x;
     if (i >= quarter) return;
-    E enabled = E::zero(), high = E::zero(), mid = E::zero(), low = E::zero();
     E delta = E::zero(), lt = E::zero();
     #pragma unroll
     for (unsigned q = 0; q < 4; ++q) {
         const unsigned row = i + q * quarter;
-        const unsigned h = events.high(2, row), k = events.selector(2, row) & 7;
-        const auto &s = weights.selector[q];
         const E weight = weights.weight[q];
-        if (events.writes(row)) enabled = enabled + weight;
-        high = high + s.high[h & 3];
-        mid = mid + s.mid[k >> 1];
-        low = low + s.low[k & 1];
-        delta = delta + weight.mul_base(events.limb(3, row, false) - events.limb(2, row, false))
-                      + weights.word_high[q].mul_base(events.limb(3, row, true) - events.limb(2, row, true));
+        delta = delta + weight.mul_base(events.limb(3, row, 0) - events.limb(2, row, 0));
+        #pragma unroll
+        for (unsigned i = 1; i < 4; ++i)
+            delta = delta + weights.word_high[i - 1][q].mul_base(events.limb(3, row, i) -
+                                                                 events.limb(2, row, i));
         lt = lt + weight * time[row];
     }
-    out[i] = enabled;
-    out[quarter + i] = high;
-    out[2 * quarter + i] = mid;
-    out[3 * quarter + i] = low;
-    out[4 * quarter + i] = delta;
-    out[5 * quarter + i] = lt;
+    out[i] = twist_quarter_code<false>(events, 2, i, quarter);
+    out[5 * quarter + i] = delta;
+    out[6 * quarter + i] = lt;
 }
 
-// Write sumcheck round on column-major 6 * (2*half) table.
-DEVICE_FORCEINLINE void twist_write_table_round_body(const E *table, unsigned half, E *partial) {
-    E acc[WRITE_POINTS];
-    for (unsigned x = 0; x < WRITE_POINTS; ++x) acc[x] = E::zero();
+// Write sumcheck round on column-major WRITE_COLUMNS * (2*half) table.
+template<bool Packed>
+DEVICE_FORCEINLINE void twist_write_table_round_body(const E *lut, const E *table, unsigned half, E *partial) {
+    E acc[WRITE_POINTS] = {};
     const size_t stride = size_t(2) * half;
-    const unsigned step = gridDim.x * 256u;
-    for (unsigned i = blockIdx.x * 256u + threadIdx.x; i < half; i += step) {
-        E a[6], delta[6];
-        for (unsigned c = 0; c < 6; ++c) {
-            const E v0 = table[size_t(c) * stride + i];
-            const E v1 = table[size_t(c) * stride + i + half];
-            a[c] = v0;
-            delta[c] = v1 - v0;
+    const unsigned step = gridDim.x * blockDim.x;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < half; i += step) {
+        const E *port = table;
+        // Pair affine factors into quadratics. Their second forward
+        // difference is twice the product of the two slopes.
+        E q[3], d[3], dd[3], first[3];
+        #pragma unroll
+        for (unsigned k = 0; k < 3; ++k) {
+            const auto get = [&](unsigned c, unsigned row) {
+                if (Packed && c < 5) return lut[port[row].bases[c].val];
+                return port[c * stride + row];
+            };
+            const E a0 = get(2 * k, i), a1 = get(2 * k, i + half);
+            E b0 = get(2 * k + 1, i), b1 = get(2 * k + 1, i + half);
+            const E q0 = a0 * b0, q1 = a1 * b1;
+            const E slope = q1 - q0;
+            const E lead = (a1 - a0) * (b1 - b0);
+            dd[k] = lead + lead;
+            const E step1 = slope + dd[k];
+            q[k] = q1 + step1;  // q(2)
+            d[k] = step1 + dd[k];  // q(3) - q(2)
+            first[k] = q0;
         }
-        for (unsigned x = 0; x < WRITE_POINTS; ++x) {
-            acc[x] = acc[x] + twist_eval_write(a);
-            for (unsigned c = 0; c < 6; ++c) {
-                a[c] = a[c] + delta[c];
-                if (x == 0) a[c] = a[c] + delta[c];
+        const E *lt = table + 6 * stride + i;
+        const E slope = lt[half] - lt[0];
+        E time = lt[half] + slope;
+        acc[0] = acc[0] + (first[0] * first[1]) * (first[2] * lt[0]);
+        #pragma unroll
+        for (unsigned x = 1; x < WRITE_POINTS; ++x) {
+            acc[x] = acc[x] + (q[0] * q[1]) * (q[2] * time);
+            time = time + slope;
+            #pragma unroll
+            for (unsigned k = 0; k < 3; ++k) {
+                q[k] = q[k] + d[k];
+                d[k] = d[k] + dd[k];
             }
         }
     }
@@ -585,20 +606,18 @@ DEVICE_FORCEINLINE void twist_write_table_round_body(const E *table, unsigned ha
 // For packed tables, all members have the same height and column layout.
 struct TwistRoundJob {
     TwistEventRows events;
-    const E *raw_time, *eq, *coefficients;
-    E eta, challenge;
+    const E *raw_time, *eq;
+    E *coefficients;
+    TwistMix eta;
+    E challenge;
     TwistWeights weights;
     TwistSelectors selectors;
     TwistQuarterWeights quarter;
     unsigned skip;
 };
 
-constexpr unsigned READ_KEYS = 40, READ_PAIRS = READ_KEYS * READ_KEYS;
-constexpr unsigned READ_COEFFICIENTS = READ_POINTS * 3 * READ_PAIRS;
-constexpr unsigned COEFFICIENTS = READ_COEFFICIENTS + WRITE_POINTS * 32 * 32;
-
 DEVICE_FORCEINLINE unsigned twist_read_key(unsigned sel) {
-    return (sel & 32) ? (sel & 31) : 32 + (sel & 7);
+    return (sel & 32) ? (sel & 31) : 32 + (sel & 15);
 }
 
 __global__ void twist_selector_pairs(TwistSelectors selectors, TwistWeights weights,
@@ -607,128 +626,283 @@ __global__ void twist_selector_pairs(TwistSelectors selectors, TwistWeights weig
     if (i >= COEFFICIENTS) return;
     const bool read = i < READ_COEFFICIENTS;
     const unsigned k = read ? i : i - READ_COEFFICIENTS;
-    const unsigned keys = read ? READ_KEYS : 32;
-    const unsigned a = (k / keys) % keys, b = k % keys, group = k / (keys * keys);
-    const unsigned point = read ? group / 3 : group;
+    if (read && k >= READ_PAIRS * READ_POINTS) return;
+    const unsigned inner = read ? k % READ_PAIRS : k % 1024;
+    const unsigned port = inner < 2048 ? inner / 1024 : 2;
+    const unsigned keys = port == 2 ? 48 : 32;
+    const unsigned a = (inner - port * 1024) / keys, b = (inner - port * 1024) % keys;
+    const unsigned point = read ? k / READ_PAIRS : k / 1024;
     const F x = F::from_u32_dynamic(point + (point >= (read ? skip : 1u)));
-    const auto lerp = [&](E v, E w) { return v + (w-v).mul_base(x); };
-    E h = lerp(a < 32 ? selectors.high[a >> 3] : E::zero(), b < 32 ? selectors.high[b >> 3] : E::zero());
-    E m = lerp(selectors.mid[(a >> 1) & 3], selectors.mid[(b >> 1) & 3]);
-    E l = lerp(selectors.low[a & 1], selectors.low[b & 1]);
-    E weight = h * m * l;
-    table[i] = read ? weight * weights.values[group % 3] : weight;
+    const auto lerp = [&](E v, E w) { return v + (w - v).mul_base(x); };
+    E weight = E::one();
+    #pragma unroll
+    for (unsigned j = 0; j < 5; ++j) {
+        E u = selectors.bit[j][(a >> (4 - j)) & 1], v = selectors.bit[j][(b >> (4 - j)) & 1];
+        weight =
+            weight * lerp(j == 0 && a >= 32 ? E::zero() : u, j == 0 && b >= 32 ? E::zero() : v);
+    }
+    table[i] = read ? weight * weights.values[port] : weight;
 }
 
 EXTERN cudaError_t twist_selector_pairs_cuda(const void *selectors, const void *weights, unsigned skip,
     void *table, cudaStream_t stream) {
-    twist_selector_pairs<<<(COEFFICIENTS+255)/256,256,0,stream>>>(*static_cast<const TwistSelectors *>(selectors),
+    twist_selector_pairs<<<(COEFFICIENTS + 255) / 256, 256, 0, stream>>>(
+        *static_cast<const TwistSelectors *>(selectors),
         *static_cast<const TwistWeights *>(weights), skip, static_cast<E *>(table));
     return cudaGetLastError();
 }
 
-DEVICE_FORCEINLINE F twist_signed(int v) {
-    return F::from_u32_dynamic(v < 0 ? unsigned(v) + F::get_p() : unsigned(v));
-}
-
+// Read each event pair once. Interpolation on the mixed word is
+// linear, so all samples can share the two mixed endpoints.
 template<bool Read>
 __global__ void twist_first_round(const TwistRoundJob *jobs, unsigned half, E *partial) {
     constexpr unsigned points = Read ? READ_POINTS : WRITE_POINTS;
-    const unsigned member = blockIdx.y, sample = blockIdx.z;
-    const auto &job = jobs[member];
-    const unsigned x = sample + (sample >= (Read ? job.skip : 1u));
-    const F fx = F::from_u32_dynamic(x);
-    E sum[1] = {E::zero()};
+    const auto &j = jobs[blockIdx.y];
+    const TwistEventRows events = j.events;
+    E acc[points] = {};
     for (unsigned i = blockIdx.x * 256u + threadIdx.x; i < half; i += 256 * gridDim.x) {
-        const unsigned j = i + half;
-        const uint32_t t0 = job.events.data[i], t1 = job.events.data[j];
+        const unsigned b = i + half;
+        const unsigned skip = Read ? j.skip : 1;
+        if (!Read && !events.writes(i) && !events.writes(b)) continue;
+        const E t0 = j.raw_time[i], t1 = j.raw_time[b];
         if constexpr (Read) {
-            if (!((t0 | t1) & 0x20820u)) continue;
-        } else if (!((t0 | t1) & (1u << 18))) continue;
-        const auto extrap = [x](int a, int b) { return a + int(x) * (b - a); };
-        const auto word = [&](uint32_t a, uint32_t b) {
-            return E(twist_signed(extrap(int(a & 65535), int(b & 65535)))) +
-                job.eta.mul_base(twist_signed(extrap(int(a >> 16), int(b >> 16))));
-        };
-        const E a = job.raw_time[i], state = a + (job.raw_time[j] - a).mul_base(fx);
-        if constexpr (Read) {
-            E value = E::zero();
-            #pragma unroll
+            const E eq = j.eq[i];
+            #pragma unroll 1
             for (unsigned p = 0; p < 3; ++p) {
-                const unsigned lo = (t0 >> (6*p)) & 63, hi = (t1 >> (6*p)) & 63;
+                const unsigned lo = events.selector(p, i), hi = events.selector(p, b);
                 if (!((lo | hi) & 32)) continue;
-                const E factor = job.coefficients[(3 * sample + p) * READ_PAIRS +
-                    twist_read_key(lo) * READ_KEYS + twist_read_key(hi)];
-                value = value + factor * (word(job.events.word(p,i), job.events.word(p,j)) - state);
+                const E *f = j.coefficients + p * 1024 + twist_read_key(lo) * (p == 2 ? 48 : 32) +
+                             twist_read_key(hi);
+                const E a = (twist_mix_word(events.word(p, i), j.eta) - t0) * eq;
+                const E z = (twist_mix_word(events.word(p, b), j.eta) - t1) * eq;
+                const E delta = z - a;
+                E v = skip ? a : z;
+                #pragma unroll
+                for (unsigned x = 0; x < points; ++x) {
+                    acc[x] = acc[x] + f[x * READ_PAIRS] * v;
+                    v = x == 0 ? z + delta : v + delta;
+                }
             }
-            sum[0] = sum[0] + value * job.eq[i];
         } else {
-            const E factor = job.coefficients[READ_COEFFICIENTS + sample * 1024 +
-                ((t0 >> 12) & 31) * 32 + ((t1 >> 12) & 31)];
-            const int enabled = extrap(int((t0 >> 18) & 1), int((t1 >> 18) & 1));
-            if (!enabled) continue;
-            const uint32_t n0=job.events.word(3,i), n1=job.events.word(3,j);
-            const uint32_t o0=job.events.word(2,i), o1=job.events.word(2,j);
-            const int lo = extrap(int(n0 & 65535)-int(o0 & 65535), int(n1 & 65535)-int(o1 & 65535));
-            const int hi = extrap(int(n0 >> 16)-int(o0 >> 16), int(n1 >> 16)-int(o1 >> 16));
-            const E delta = E(twist_signed(enabled * lo)) + job.eta.mul_base(twist_signed(enabled * hi));
-            sum[0] = sum[0] + factor * delta * state;
+            const E *f = j.coefficients + READ_COEFFICIENTS + (events.selector(2, i) & 31) * 32 +
+                         (events.selector(2, b) & 31);
+            // The AIR forces zero delta at every disabled knot.
+            const E v = events.delta(i, j.eta), z = events.delta(b, j.eta);
+            E q = v * t0;
+            const E q1 = z * t1, lead = (z - v) * (t1 - t0), dd = lead + lead;
+            E d = q1 - q + dd;
+            #pragma unroll
+            for (unsigned x = 0; x < points; ++x) {
+                acc[x] = acc[x] + f[x * 1024] * q;
+                q = (x == 0 ? q1 : q) + d;
+                d = d + dd;
+            }
         }
     }
-    twist_reduce_block(sum, partial + (size_t(member)*points + sample)*gridDim.x);
+    twist_reduce_block(acc, partial + size_t(blockIdx.y) * points * gridDim.x);
 }
 
-enum class TwistRound : unsigned { Read0, Read1, ReadQuarter, ReadTable, ReadFold,
-                                   Write0, Write1, WriteQuarter, WriteTable, WriteFold };
+// Round 1 has four Boolean rows at offsets 0,1,2,3 times half.
+// The first challenge folds (0,2) and (1,3). The first sample
+// uses just one of these pairs, all other samples use both.
+template<bool Read>
+struct TwistSplit {
+    static constexpr unsigned points = Read ? READ_POINTS : WRITE_POINTS;
+    // The disabled read's first factor is zero. Its bit 3 remains live.
+    static constexpr unsigned radix = Read ? 6 : 4;
+    static constexpr unsigned high_pairs = radix * radix;
+    static constexpr unsigned pairs = 64 + high_pairs;
+    static constexpr unsigned full = 4096 + high_pairs * high_pairs;
+    static constexpr unsigned size = pairs + (points - 1) * full;
+    static_assert(size <= (Read ? READ_COEFFICIENTS : COEFFICIENTS));
 
-template<TwistRound R>
+    DEVICE_FORCEINLINE static unsigned high(unsigned s) {
+        return ((s >> 3) & 3) + ((Read && !(s & 32)) ? 4 : 0);
+    }
+    DEVICE_FORCEINLINE static E sample(const E *table, unsigned x, unsigned skip,
+        unsigned lo0, unsigned lo1, unsigned hi0, unsigned hi1) {
+        if (!x) return table[skip ? lo0 : lo1] * table[64 + (skip ? hi0 : hi1)];
+        table += pairs + (x - 1) * full;
+        return table[lo0 + 64 * lo1] * table[4096 + hi0 + high_pairs * hi1];
+    }
+};
+
+template<bool Read>
+__global__ void twist_split_build(const TwistRoundJob *jobs) {
+    using L = TwistSplit<Read>;
+    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= L::size) return;
+    const auto &j = jobs[blockIdx.y];
+    const bool endpoint = idx < L::pairs;
+    const unsigned slab = endpoint ? idx : (idx - L::pairs) % L::full;
+    const unsigned offset = endpoint ? 64 : 4096;
+    const bool high = slab >= offset;
+    unsigned key = high ? slab - offset : slab;
+    unsigned k[4];
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        k[i] = high ? key % L::radix : key % 8;
+        key = high ? key / L::radix : key / 8;
+    }
+    const F x = F::from_u32_dynamic(endpoint ? 0 : 2 + (idx - L::pairs) / L::full);
+    E product = E::one();
+    #pragma unroll
+    for (unsigned b = 0; b < 3; ++b) {
+        if (high && b == 2) break;
+        const unsigned bit = high ? b : b + 2;
+        const auto get = [&](unsigned slot, unsigned v) {
+            if (Read && !bit && v >= 4) return E::zero();
+            return j.quarter.selector[slot].bit[bit][(v >> ((high ? 1 : 2) - b)) & 1];
+        };
+        const E a = get(0, k[0]) + get(2, k[1]);
+        const E b1 = get(0, k[2]) + get(2, k[3]);
+        const E factor = endpoint ? a : a + (b1 - a).mul_base(x);
+        product = b == 0 ? factor : product * factor;
+    }
+    j.coefficients[idx] = product;
+}
+
+template<bool Read>
+__global__ void twist_split_round(const TwistRoundJob *jobs, unsigned half, E *partial) {
+    using L = TwistSplit<Read>;
+    const auto &j = jobs[blockIdx.y];
+    const TwistEventRows events = j.events;
+    E acc[L::points] = {};
+    for (unsigned i = blockIdx.x * 256u + threadIdx.x; i < half; i += 256 * gridDim.x) {
+        const unsigned skip = Read ? j.skip : 1;
+        const unsigned a = i, b = i + half, c = i + 2 * half, d = i + 3 * half;
+        if (!Read && !events.writes(a) && !events.writes(b) &&
+            !events.writes(c) && !events.writes(d)) continue;
+        const auto fold = [&](E v, E w) { return v + j.challenge * (w - v); };
+        const E time0 = fold(j.raw_time[a], j.raw_time[c]);
+        const E time1 = fold(j.raw_time[b], j.raw_time[d]);
+        #pragma unroll 1
+        for (unsigned p = Read ? 0 : 2; p < 3; ++p) {
+            const unsigned s0 = events.selector(p, a), s1 = events.selector(p, b);
+            const unsigned s2 = events.selector(p, c), s3 = events.selector(p, d);
+            if (Read && !((s0 | s1 | s2 | s3) & 32)) continue;
+            const unsigned lo0 = (s0 & 7) + 8 * (s2 & 7), lo1 = (s1 & 7) + 8 * (s3 & 7);
+            const unsigned hi0 = L::high(s0) + L::radix * L::high(s2);
+            const unsigned hi1 = L::high(s1) + L::radix * L::high(s3);
+            const auto word = [&](unsigned row) {
+                if constexpr (Read) return twist_mix_word(events.word(p, row), j.eta);
+                else return events.delta(row, j.eta);
+            };
+            E v0 = fold(word(a), word(c)), v1 = fold(word(b), word(d));
+            if constexpr (Read) {
+                const E weight = j.eq[i] * j.weights.values[p];
+                v0 = (v0 - time0) * weight;
+                v1 = (v1 - time1) * weight;
+            }
+            const E lead = (v1 - v0) * (time1 - time0);
+            const E dd = Read ? E::zero() : lead + lead;
+            E v = Read ? (skip ? v0 : v1) : v0 * time0;
+            const E q1 = Read ? v1 : v1 * time1;
+            E d1 = Read ? v1 - v0 : q1 - v + dd;
+            #pragma unroll
+            for (unsigned x = 0; x < L::points; ++x) {
+                const E factor = L::sample(j.coefficients, x, skip, lo0, lo1, hi0, hi1);
+                acc[x] = acc[x] + factor * v;
+                v = (x == 0 ? q1 : v) + d1;
+                if (!Read) d1 = d1 + dd;
+            }
+        }
+    }
+    twist_reduce_block(acc, partial + size_t(blockIdx.y) * L::points * gridDim.x);
+}
+
+template<bool Read>
+static cudaError_t twist_split_cuda(const TwistRoundJob *jobs, unsigned half, dim3 grid,
+    E *out, cudaStream_t stream) {
+    // Stream order retires Read0 before its scratch is reused by Read1.
+    // Write0 still needs the tail. Write1 can reuse the entire allocation.
+    const dim3 pre((TwistSplit<Read>::size + 255) / 256, grid.y);
+    twist_split_build<Read><<<pre, 256, 0, stream>>>(jobs);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    twist_split_round<Read><<<grid, 256, 0, stream>>>(jobs, half, out);
+    return cudaGetLastError();
+}
+
+enum class TwistRound : unsigned {
+    Read0, Read1, ReadQuarter, ReadTable, ReadFold,
+    Write0, Write1, WriteQuarter, WriteTable, WriteFold
+};
+
+template <TwistRound R>
 __global__ void twist_batch_round(const TwistRoundJob *jobs, unsigned half, const E *in, E *out) {
+    constexpr unsigned cols = R == TwistRound::ReadFold ? READ_COLUMNS : WRITE_COLUMNS;
     const unsigned member = blockIdx.y;
     const auto &j = jobs[member];
-    if constexpr (R == TwistRound::Read1) {
-        twist_read_raw_round_body(j.events, j.raw_time, j.eq, half,
-            j.skip, j.challenge, j.eta, j.weights, j.selectors, out + size_t(member) * READ_POINTS * gridDim.x);
-    } else if constexpr (R == TwistRound::ReadQuarter) {
+    if constexpr (R == TwistRound::ReadQuarter) {
+        twist_quarter_lut<true>(j.quarter, out + (size_t(member) * READ_COLUMNS + 2) * half);
         twist_read_materialize_quarter_body(j.events, j.raw_time, half, j.quarter,
-            out + size_t(member) * READ_COLUMNS * half);
+                                            out + size_t(member) * READ_COLUMNS * half);
     } else if constexpr (R == TwistRound::ReadTable) {
-        twist_read_table_round_body(in + size_t(member) * READ_COLUMNS * 2 * half, j.eq, half,
-            j.skip, j.weights, out + size_t(member) * READ_POINTS * gridDim.x);
-    } else if constexpr (R == TwistRound::Write1) {
-        twist_write_raw_round_body(j.events, j.raw_time, half,
-            j.challenge, j.eta, j.selectors, out + size_t(member) * WRITE_POINTS * gridDim.x);
+        if (twist_packed(j.events.height, half)) {
+            twist_read_table_round_body<true>(
+                in + (size_t(member) * READ_COLUMNS + 2) * 2 * half,
+                in + size_t(member) * READ_COLUMNS * 2 * half, j.eq, half, j.skip, j.weights,
+                out + size_t(member) * READ_POINTS * gridDim.x);
+        } else {
+            twist_read_table_round_body<false>(
+                nullptr, in + size_t(member) * READ_COLUMNS * 2 * half, j.eq, half, j.skip,
+                j.weights, out + size_t(member) * READ_POINTS * gridDim.x);
+        }
     } else if constexpr (R == TwistRound::WriteQuarter) {
+        twist_quarter_lut<false>(j.quarter, out + (size_t(member) * WRITE_COLUMNS + 1) * half);
         twist_write_quarter_body(j.events, j.raw_time, half, j.quarter,
-            out + size_t(member) * 6 * half);
+                                 out + size_t(member) * WRITE_COLUMNS * half);
     } else if constexpr (R == TwistRound::WriteTable) {
-        twist_write_table_round_body(in + size_t(member) * 6 * 2 * half, half,
-            out + size_t(member) * WRITE_POINTS * gridDim.x);
+        if (twist_packed(j.events.height, half)) {
+            twist_write_table_round_body<true>(
+                in + (size_t(member) * WRITE_COLUMNS + 1) * 2 * half,
+                in + size_t(member) * WRITE_COLUMNS * 2 * half, half,
+                out + size_t(member) * WRITE_POINTS * gridDim.x);
+        } else {
+            twist_write_table_round_body<false>(
+                nullptr, in + size_t(member) * WRITE_COLUMNS * 2 * half, half,
+                out + size_t(member) * WRITE_POINTS * gridDim.x);
+        }
     } else {
-        constexpr unsigned cols = R == TwistRound::ReadFold ? READ_COLUMNS : 6;
         const size_t stride = size_t(cols) * half;
-        twist_fold_columns_body(in + member * 2 * stride, out + member * stride, cols, half, j.challenge);
+        const E *lut = in + 2 * (member * stride + (cols == READ_COLUMNS ? 2 : 1) * half);
+        twist_fold_columns_body(j.events.height >= PACK_MIN_HEIGHT && half * 8 == j.events.height,
+                                twist_packed(j.events.height, half), lut, in + member * 2 * stride,
+                                out + member * stride, cols, half, j.challenge);
     }
 }
 
-EXTERN cudaError_t twist_batch_round_cuda(TwistRound round, const TwistRoundJob *jobs, unsigned members,
-    unsigned half, unsigned blocks, const void *input, void *output, cudaStream_t stream) {
+EXTERN cudaError_t twist_batch_round_cuda(TwistRound round, const TwistRoundJob *jobs,
+                                         unsigned members, unsigned half, unsigned blocks,
+                                         const void *input, void *output, cudaStream_t stream) {
     const dim3 grid(blocks, members, round == TwistRound::ReadQuarter ? 4 : 1);
     const auto *in = static_cast<const E *>(input);
     auto *out = static_cast<E *>(output);
     switch (round) {
-#define TWIST_ROUND(name) case TwistRound::name: twist_batch_round<TwistRound::name><<<grid,256,0,stream>>>(jobs,half,in,out); break
+#define TWIST_ROUND(name) \
+    case TwistRound::name: \
+        twist_batch_round<TwistRound::name><<<grid, 256, 0, stream>>>(jobs, half, in, out); \
+        break
         case TwistRound::Read0:
-            twist_first_round<true><<<dim3(blocks,members,READ_POINTS),256,0,stream>>>(jobs,half,out);
+            twist_first_round<true><<<grid, 256, 0, stream>>>(jobs, half, out);
             break;
-        TWIST_ROUND(Read1);
+        case TwistRound::Read1: return twist_split_cuda<true>(jobs, half, grid, out, stream);
         TWIST_ROUND(ReadQuarter);
-        TWIST_ROUND(ReadTable);
+        case TwistRound::ReadTable:
+            twist_batch_round<TwistRound::ReadTable><<<grid, 128, 0, stream>>>(
+                jobs, half, in, out);
+            break;
         TWIST_ROUND(ReadFold);
         case TwistRound::Write0:
-            twist_first_round<false><<<dim3(blocks,members,WRITE_POINTS),256,0,stream>>>(jobs,half,out);
+            twist_first_round<false><<<grid, 256, 0, stream>>>(jobs, half, out);
             break;
-        TWIST_ROUND(Write1);
+        case TwistRound::Write1: return twist_split_cuda<false>(jobs, half, grid, out, stream);
         TWIST_ROUND(WriteQuarter);
-        TWIST_ROUND(WriteTable);
+        case TwistRound::WriteTable:
+            twist_batch_round<TwistRound::WriteTable><<<grid, 128, 0, stream>>>(
+                jobs, half, in, out);
+            break;
         TWIST_ROUND(WriteFold);
 #undef TWIST_ROUND
     }

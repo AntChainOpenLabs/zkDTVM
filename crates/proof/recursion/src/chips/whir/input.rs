@@ -33,19 +33,7 @@ fn f(i: usize) -> F {
 fn c<AB: NativeAirBuilder>(i: usize) -> AB::VarMaybeExt {
     AB::VarMaybeExt::from(AB::F::from_canonical_usize(i))
 }
-fn bits<const N: usize>(i: usize) -> [F; N] {
-    core::array::from_fn(|b| f((i >> b) & 1))
-}
-fn unpack<AB: NativeAirBuilder>(v: &[AB::VarMaybeExt]) -> AB::VarMaybeExt {
-    v.iter()
-        .enumerate()
-        .fold(AB::zero_maybe(), |s, (i, bit)| s + bit.clone() * AB::F::from_canonical_usize(1 << i))
-}
-fn bit_value<T: AbstractField>(bits: &[T]) -> T {
-    bits.iter()
-        .enumerate()
-        .fold(T::zero(), |s, (i, bit)| s + bit.clone() * T::from_canonical_usize(1 << i))
-}
+use super::common::{bit_value, bits, byte_value, unpack};
 fn boolean<AB: NativeAirBuilder>(b: &mut AB, v: AB::VarMaybeExt) {
     b.assert_zero(v.clone() * (v - AB::one_maybe()));
 }
@@ -101,11 +89,6 @@ impl<T: AbstractField, const E: usize, const N: usize> CoreLeafCols<T, E, N> {
     pub fn logical_width(&self) -> T {
         byte_value(&self.width_bytes)
     }
-}
-fn byte_value<T: AbstractField>(bytes: &[T]) -> T {
-    bytes.iter().enumerate().fold(T::zero(), |sum, (i, byte)| {
-        sum + byte.clone() * T::from_canonical_usize(1 << (8 * i))
-    })
 }
 
 fn leaf_denominators<AB: NativeAirBuilder<F = F>, const E: usize, const N: usize>(
@@ -269,6 +252,19 @@ pub type UnitRows<'a> = BTreeMap<
     (usize, usize, usize),
     Vec<(usize, &'a crate::chips::whir::compact::CoreInputPoolRow)>,
 >;
+fn unit_widths(
+    c: &crate::chips::whir::compact::CompactRecord,
+) -> BTreeMap<(usize, usize, usize), usize> {
+    let last = c.inventory.iopp_base() - 1;
+    let mut widths = BTreeMap::new();
+    for row in &c.pool_rows {
+        let encoding = if row.batch == last { 5 } else { 1 };
+        *widths.entry((row.batch, row.log_height, row.index)).or_default() +=
+            row.values.len() / encoding;
+    }
+    widths
+}
+
 pub fn unit_rows(c: &crate::chips::whir::compact::CompactRecord) -> UnitRows<'_> {
     let mut rows = BTreeMap::<_, Vec<_>>::new();
     for row in &c.pool_rows {
@@ -285,12 +281,10 @@ impl<const E: usize, const N: usize, const ROLE: u8> CoreLeafAir<E, N, ROLE> {
             .iter()
             .filter_map(|p| p.whir.compact.as_ref())
             .map(|c| {
-                unit_rows(c)
-                    .iter()
+                unit_widths(c)
+                    .into_iter()
                     .filter(|((batch, _, _), _)| (*batch == N - 1) == (E == 5))
-                    .map(|(_, rows)| {
-                        rows.iter().map(|(_, row)| row.values.len() / E).sum::<usize>().div_ceil(16)
-                    })
+                    .map(|(_, width)| width.div_ceil(16))
                     .sum::<usize>()
             })
             .sum::<usize>()
@@ -595,7 +589,7 @@ impl<const N: usize, const D: usize, const ROLE: u8> CoreInputAir<N, D, ROLE> {
             .iter()
             .filter_map(|p| p.whir.compact.as_ref())
             .map(|c| {
-                unit_rows(c).len()
+                unit_widths(c).len()
                     + (1 + directory(c).len())
                         * c.queries.iter().copied().collect::<std::collections::BTreeSet<_>>().len()
             })
@@ -720,11 +714,6 @@ impl<const N: usize, const D: usize, const ROLE: u8> RecursionAirRows for CoreIn
                 header.sum_out.copy_from_slice(sum.as_base_slice());
             }
         }
-        for row in data.chunks_exact_mut(CoreInputCols::<u8, N, D>::width()) {
-            let q: &mut CoreInputCols<F, N, D> = row.borrow_mut();
-            q.endpoint_demand = q.kinds[0] * q.demand();
-            q.header_demand = q.kinds[1] * q.demand();
-        }
         crate::chips::whir::common::compressed_values(
             data,
             CoreInputCols::<u8, N, D>::width(),
@@ -734,7 +723,10 @@ impl<const N: usize, const D: usize, const ROLE: u8> RecursionAirRows for CoreIn
 }
 fn fill_demand<const N: usize, const D: usize>(q: &mut CoreInputCols<F, N, D>, demand: usize) {
     q.demand_bits = bits(demand);
-    q.demand_inverse = q.demand().inverse();
+    let value = f(demand);
+    q.demand_inverse = value.inverse();
+    q.endpoint_demand = q.kinds[0] * value;
+    q.header_demand = q.kinds[1] * value;
     q.slack_bits = bits(prover_core::protocol::COMPACT_NUM_QUERIES - demand);
 }
 
@@ -763,7 +755,7 @@ pub fn directory(core: &crate::chips::whir::compact::CompactRecord) -> Vec<(usiz
 }
 
 #[cfg(test)]
-mod stage_b_tests {
+mod tests {
     use super::*;
     use crate::chips::interaction_full_air::record_check::check_row;
 
@@ -900,10 +892,7 @@ pub(crate) fn record_leaf_ranges(
     ranges: &mut crate::dsl::system::RecursionRangePool,
 ) {
     let Some(core) = &proof.whir.compact else { return };
-    let last = core.inventory.iopp_base() - 1;
-    for ((batch, _, _), rows) in unit_rows(core) {
-        let encoding = if batch == last { 5 } else { 1 };
-        let width = rows.iter().map(|(_, row)| row.values.len() / encoding).sum::<usize>();
+    for width in unit_widths(core).into_values() {
         for tile in 0..width.div_ceil(16) {
             let slack = width.saturating_sub(16 * (tile + 1));
             for value in [tile, width, slack] {

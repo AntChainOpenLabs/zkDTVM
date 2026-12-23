@@ -50,8 +50,16 @@ struct FactorSource_
     uint32_t stacked_col;
 };
 
-static_assert(sizeof(FactorGroup_) == 16, "FactorGroup_ size");
-static_assert(sizeof(FactorSource_) == 24, "FactorSource_ size");
+static_assert(sizeof(StackedSource_) == 12 && alignof(StackedSource_) == 4 && offsetof(StackedSource_, stacked_col) == 0 && offsetof(StackedSource_, slot) == 4 && offsetof(StackedSource_, selector_bits) == 8);
+static_assert(sizeof(MergedSource_) == 32 && alignof(MergedSource_) == 4 &&
+              offsetof(MergedSource_, coeff) == 0 && offsetof(MergedSource_, selector_bits) == 20 &&
+              offsetof(MergedSource_, slot) == 24 && offsetof(MergedSource_, stacked_col) == 28);
+static_assert(sizeof(FactorGroup_) == 16 && alignof(FactorGroup_) == 4 &&
+              offsetof(FactorGroup_, source_offset) == 0 &&
+              offsetof(FactorGroup_, source_count) == 4 &&
+              offsetof(FactorGroup_, selector_bits) == 8 && offsetof(FactorGroup_, slot) == 12);
+static_assert(sizeof(FactorSource_) == 24 && alignof(FactorSource_) == 4 &&
+              offsetof(FactorSource_, coeff) == 0 && offsetof(FactorSource_, stacked_col) == 20);
 
 // Factor source contributions by their shared `(selector_bits, slot)`
 // polynomial. Both outputs retain the complete multilinear row domain.

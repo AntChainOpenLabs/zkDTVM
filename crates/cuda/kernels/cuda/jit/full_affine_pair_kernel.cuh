@@ -1,9 +1,22 @@
 
-__device__ __noinline__ QuinticExt affine_pair_endpoint(unsigned group, const GateExtLaunchArgs &a, unsigned row) {
+// Reduce lanes with the same low bits; the first lane of each bucket owns its sum.
+__device__ __forceinline__ QuinticExt warp_bucket_sum(QuinticExt sum, unsigned buckets) {
+    for (unsigned offset = 16; offset >= buckets; offset >>= 1) {
+#pragma unroll
+        for (unsigned i = 0; i < 5; ++i) {
+            const Field other(__shfl_down_sync(0xffffffffu, sum.bases[i].val, offset));
+            sum.bases[i] = sum.bases[i] + other;
+        }
+    }
+    return sum;
+}
+
+__device__ __noinline__ QuinticExt affine_pair_endpoint(
+    unsigned group, const GateExtLaunchArgs &a, unsigned row) {
     return dispatch_ext(group, a, row, 1u - a.skip, false);
 }
 
-extern "C" __global__ __launch_bounds__(128, 3)
+extern "C" __global__ __launch_bounds__(128, 2)
 void gate_ext_affine_pair_full(const __grid_constant__ GateExtLaunchArgs a) {
     const unsigned group = blockIdx.x, thread = threadIdx.x;
     const auto *eq = static_cast<const QuinticExt *>(a.eq);
@@ -33,11 +46,7 @@ void gate_ext_affine_pair_full(const __grid_constant__ GateExtLaunchArgs a) {
             const unsigned row = a.pos.total_pairs - 1;
             sum = sum + eq[row] * dispatch_affine_pair(group, a, row);
         }
-        for (unsigned offset = 16; offset >= 2; offset >>= 1) {
-            #pragma unroll
-            for (unsigned i = 0; i < 5; ++i)
-                sum.bases[i] = sum.bases[i] + Field(__shfl_down_sync(0xffffffffu, sum.bases[i].val, offset));
-        }
+        sum = warp_bucket_sum(sum, 2);
         if ((thread & 31) < 2) warps[thread >> 5][thread & 1] = sum;
     }
     __syncthreads();

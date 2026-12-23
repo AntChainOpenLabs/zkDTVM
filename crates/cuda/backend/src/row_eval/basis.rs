@@ -50,6 +50,8 @@ use rayon::prelude::*;
 use std::{collections::BTreeMap, ptr, sync::Arc};
 
 const BLOCK: usize = 256;
+// Affine terms use the top bit for the two public clock limbs.
+const BASIS_CLOCK_LIMB: usize = 1 << 31;
 
 /// Collects all device-side lane reductions for one sumcheck round and downloads
 /// them in a single D2H transfer with a single `cudaStreamSynchronize`.
@@ -70,14 +72,14 @@ pub(crate) struct RoundCollector {
 }
 
 enum GateLaunch {
-    Raw(GateRawLaunchArgs, Option<E>),
-    Ext(GateExtLaunchArgs, bool, bool),
+    Raw(GateRawLaunchArgs, Option<E>, u32),
+    Ext(GateExtLaunchArgs, bool, bool, u32),
 }
 
 impl GateLaunch {
     fn pairs(&self) -> usize {
         (match self {
-            Self::Raw(a, _) => a.work_pairs,
+            Self::Raw(a, ..) => a.work_pairs,
             Self::Ext(a, ..) => a.work_pairs,
         }) as usize
     }
@@ -91,13 +93,13 @@ impl GateLaunch {
     ) -> Result<(), &'static str> {
         unsafe {
             match self {
-                Self::Raw(mut a, odd) => {
+                Self::Raw(mut a, odd, bucket_bits) => {
                     a.partial = output.cast();
-                    kernel.launch_raw(&a, blocks, odd, target)
+                    kernel.launch_raw(&a, blocks, odd, bucket_bits, target)
                 }
-                Self::Ext(mut a, points, subwarp) => {
+                Self::Ext(mut a, points, subwarp, bucket_bits) => {
                     a.partial = output.cast();
-                    kernel.launch_ext(&a, blocks, points, subwarp, target)
+                    kernel.launch_ext(&a, blocks, points, subwarp, bucket_bits, target)
                 }
             }
         }
@@ -640,7 +642,7 @@ impl BooleanBasis {
         s: E,
     ) -> Result<Self, &'static str> {
         let mut dense_width = 0;
-        let directory = (0..width)
+        let directory: Vec<_> = (0..width)
             .map(|col| {
                 if raw.element_bytes.get(col) == Some(&0) {
                     FoldColumn {
@@ -658,7 +660,7 @@ impl BooleanBasis {
         Ok(Self {
             raw: Arc::clone(raw),
             directory: d.upload(directory)?,
-            table: d.upload(values.clone())?,
+            table: d.upload(&values)?,
             values,
             dense_width,
         })
@@ -704,6 +706,7 @@ struct FoldedRows<D> {
 /// subsequent rounds fold the narrow original columns once in VRAM and deliver final
 /// opening values at `height == 1` with zero host spills and zero `evaluate_rows` redo.
 pub(crate) struct SourceBasis {
+    bit_planes: bool,
     main_width: usize,
     prep_width: usize,
     extra_vars: Vec<RowVar>,
@@ -811,20 +814,95 @@ pub(crate) fn upload_compressed_col_major(
         .map_err(|_| "CUDA source basis transpose")?;
         Ok(DenseRawF { data: dst, stride, active_rows: stored })
     } else {
-        // Front padding: materialize full height column-major so active_rows == height (no pad).
-        let mut col_major = Vec::with_capacity(width * height);
-        for c in 0..width {
-            for r in 0..height {
-                col_major.push(m.get(r, c));
+        // Front padding is explicit. Fill bounded DMA slots in final column order.
+        let len = width * height;
+        let data = if let Some(mut staging) = d.pool.staging() {
+            let data = d.alloc::<F>(len)?;
+            let tile = STAGING_TILE_BYTES / size_of::<F>();
+            for start in (0..len).step_by(tile) {
+                let count = (len - start).min(tile);
+                staging
+                    .upload(
+                        &data,
+                        start * size_of::<F>(),
+                        count * size_of::<F>(),
+                        d.stream,
+                        |bytes| {
+                            let mut column = start / height;
+                            let mut row = start % height;
+                            let mut remaining = bytes;
+                            while !remaining.is_empty() {
+                                let count = (height - row).min(remaining.len() / size_of::<F>());
+                                let (run, rest) = remaining.split_at_mut(count * size_of::<F>());
+                                for (r, output) in (row..).zip(run.chunks_exact_mut(size_of::<F>()))
+                                {
+                                    output.copy_from_slice(&prover_core::engine::raw::val_to_raw(
+                                        m.get(r, column),
+                                    ));
+                                }
+                                remaining = rest;
+                                row = 0;
+                                column += 1;
+                            }
+                        },
+                    )
+                    .map_err(|_| "CUDA front-padded matrix upload")?;
             }
-        }
-        let data = d.upload(col_major)?;
+            data
+        } else {
+            let values =
+                (0..width).flat_map(|c| (0..height).map(move |r| m.get(r, c))).collect::<Vec<_>>();
+            d.upload(values)?
+        };
         Ok(DenseRawF { data, stride: height, active_rows: height })
     }
 }
 
-// Affine terms use the top bit for the two public clock limbs.
-const BASIS_CLOCK_LIMB: usize = 1 << 31;
+#[test]
+fn front_padding_across_dma_tiles() {
+    use cuda_kernels::cudart::memory_pool::CudaMemPool;
+    use p3_matrix::{
+        compressed::{CompressedMatrix, PaddingRow},
+        dense::RowMajorMatrix,
+    };
+    let stream = Arc::new(CudaStream::new().unwrap());
+    let pool = CudaMemPool::create_perf().unwrap();
+    let host = prover_core::engine::working_set::WorkingSet::new(256 << 20);
+    let d = Terminal {
+        stream: &stream,
+        pool: &pool,
+        host: &host,
+        bytes: 256 << 20,
+        multiprocessors: 1,
+        gates: None,
+        prepared: None,
+        companion: None,
+    };
+    // The final case starts the second DMA tile partway through a column.
+    for height in [1, 1 << 20, (1 << 20) + 1] {
+        if height > 1 && pool.staging().is_none() {
+            pool.prepare_staging(&host).unwrap();
+        }
+        let width = 9;
+        let mut m = CompressedMatrix::new(
+            RowMajorMatrix::new(
+                (0..width).map(|i| F::from_canonical_usize(i + 1)).collect(),
+                width,
+            ),
+            PaddingRow::General((0..width).map(|i| F::from_canonical_usize(i + 11)).collect()),
+            height,
+        );
+        m.padding_position = PaddingPosition::Front;
+        let raw = upload_compressed_col_major(&d, &m).unwrap();
+        assert_eq!((raw.stride, raw.active_rows), (height, height));
+        let values = d.read(&raw.data).unwrap();
+        for c in 0..width {
+            for r in 0..height {
+                assert_eq!(values[c * height + r], m.get(r, c));
+            }
+        }
+    }
+}
 
 fn basis_clock(start: u32) -> BasisClock<E> {
     BasisClock {
@@ -843,6 +921,7 @@ impl SourceBasis {
         main_width: usize,
         prep_width: usize,
         extra_vars: &[RowVar],
+        bit_planes: bool,
     ) -> Result<Self, &'static str> {
         let height = source.main().height();
         let main_raw = match source.main() {
@@ -920,6 +999,7 @@ impl SourceBasis {
             .min(height);
 
         Ok(Self {
+            bit_planes,
             main_width,
             prep_width,
             extra_vars,
@@ -1120,10 +1200,7 @@ impl SourceBasis {
         let weights = [past, r, past * r];
         let width = self.total_width();
         if let Some(RawMain::Resident(raw)) = &self.main_raw {
-            if cuda_kernels::jit::uses_boolean_basis(self.main_width)
-                && self.height >= 1 << 18
-                && raw.element_bytes.contains(&0)
-            {
+            if self.bit_planes && self.height >= 1 << 18 && raw.element_bytes.contains(&0) {
                 self.boolean = Some(BooleanBasis::new(d, raw, width, past, r)?);
             }
         }
@@ -1238,7 +1315,7 @@ impl SourceBasis {
         if retain_bits {
             let b = self.boolean.as_mut().unwrap();
             b.values = BooleanBasis::extend_table(&b.values, r);
-            b.table = d.upload(b.values.clone())?;
+            b.table = d.upload(&b.values)?;
         } else {
             self.boolean = None;
         }
@@ -1298,7 +1375,7 @@ impl SourceBasis {
             return Ok(());
         }
         let allocation = Arc::new(d.alloc::<F>(fields)?);
-        let descriptors = d.upload(jobs.clone())?;
+        let descriptors = d.upload(&jobs)?;
         cuda_check(unsafe {
             terminal_fold_group_cuda(
                 descriptors.as_ptr(),
@@ -1353,7 +1430,7 @@ pub(crate) struct JitGateRows {
     pub(crate) delay: bool,
     round_k: usize,
     claim: E,
-    reuse_endpoints: Option<[E; 2]>,
+    reuse_endpoints: Vec<[E; 2]>,
     first_scale: E,
     last_scale: E,
     index_offset: E,
@@ -1366,14 +1443,24 @@ pub(crate) struct GateRoundHandle {
     skip: usize,
     first: bool,
     degree: usize,
-    split: Option<E>,
+    // One EQ weight per retained low-bit assignment. A singleton has no split.
+    weights: Vec<E>,
+    endpoints: Vec<[E; 2]>,
     known: Option<[E; 2]>,
     cubic_coefficient: bool,
 }
 
 pub(crate) struct GateRoundSamples {
     message: Vec<E>,
-    parity: Option<[Vec<E>; 2]>,
+    parts: Vec<Vec<E>>,
+}
+
+// The kernel returns the leading coefficient in slot 3. The third forward
+// difference is six times that coefficient, which recovers the sample at 3.
+fn recover_cubic(msg: &mut [E]) {
+    let three = F::from_canonical_u32(3);
+    let six = F::from_canonical_u32(6);
+    msg[3] = msg[0] - msg[1] * three + msg[2] * three + msg[3] * six;
 }
 
 impl JitGateRows {
@@ -1429,7 +1516,7 @@ impl JitGateRows {
             delay,
             round_k: 0,
             claim: E::zero(),
-            reuse_endpoints: None,
+            reuse_endpoints: Vec::new(),
             first_scale: E::one(),
             last_scale: E::one(),
             index_offset: E::zero(),
@@ -1447,14 +1534,52 @@ impl JitGateRows {
     ) -> Result<GateRoundHandle, &'static str> {
         let spec = self.kernel.spec();
         let first = self.round_k == 0;
-        let known = self.reuse_endpoints.take();
+        let endpoints = std::mem::take(&mut self.reuse_endpoints);
+        let initial_split = first && self.log_height >= 22 && self.delay && spec.first_split;
+        // Only a complete tiled cubic basis can carry extra low pair bits.
+        // Then each new endpoint is a previous bucket evaluated at the challenge.
+        let deep_split = initial_split
+            && spec.raw_tiles != 0
+            && spec.r1_samples != 0
+            && basis.active_rows() == 2usize << bit
+            && self.kernel.uses_cubic_coefficient(2, bit - 2, 1usize << (bit - 2));
+        let bucket_bits = if deep_split {
+            // The shared kernel reduces entirely within each warp. The
+            // non-shared cubic path has room for only two R2 buckets.
+            if self.kernel.tiled_cubic() {
+                4
+            } else {
+                3
+            }
+        } else if initial_split {
+            1
+        } else {
+            endpoints.len().max(1).ilog2() as usize
+        };
+        let buckets = 1usize << bucket_bits;
+        let mut weights = Vec::with_capacity(buckets);
+        weights.push(E::one());
+        for &r in eq_pyr.point()[bit - bucket_bits..bit].iter().rev() {
+            let n = weights.len();
+            for i in 0..n {
+                let hi = weights[i] * r;
+                weights[i] -= hi;
+                weights.push(hi);
+            }
+        }
+        let known = (!endpoints.is_empty()).then(|| {
+            debug_assert_eq!(endpoints.len(), buckets);
+            let mut sums = [E::zero(); 2];
+            for (pair, &w) in endpoints.iter().zip(&weights) {
+                for k in 0..2 {
+                    sums[k] += pair[k] * w;
+                }
+            }
+            sums
+        });
         let start = if first || known.is_some() { 2 } else { 0 };
         let skip = if start == 2 { usize::MAX } else { usize::from(!selector.is_zero()) };
         let points = spec.degree.saturating_sub(1) + usize::from(start == 0);
-        // Large delayed-lift shapes would otherwise replay one of these
-        // Boolean knots in the next round.
-        let split = (first && self.log_height >= 22 && self.delay && spec.first_split)
-            .then(|| eq_pyr.point()[bit - 1]);
         if points == 0 {
             return Ok(GateRoundHandle {
                 offset: 0,
@@ -1463,7 +1588,8 @@ impl JitGateRows {
                 skip,
                 first,
                 degree: spec.degree,
-                split: None,
+                weights,
+                endpoints,
                 known,
                 cubic_coefficient: false,
             });
@@ -1489,9 +1615,13 @@ impl JitGateRows {
         let subwarp =
             !first && !is_replay && spec.subwarp_points && bit <= 9 && (3..=4).contains(&points);
         let pairs_per_block = if subwarp { SUBWARP_PAIRS } else { BLOCK };
-        let tiled_pair = spec.raw_tiles != 0 && (split.is_some() || (is_replay && start == 2));
+        let tiled_pair = spec.raw_tiles != 0 && (initial_split || (is_replay && start == 2));
         let blocks_x = if tiled_pair {
             work_pairs.div_ceil(BLOCK).clamp(1, 4096)
+        } else if cubic_coefficient && self.kernel.tiled_cubic() {
+            // All groups share a CTA. Supply enough independent tiles even
+            // after the row count has halved several times.
+            work_pairs.div_ceil(512)
         } else {
             match self.kernel.pairs_per_tile(self.round_k, bit, start, points) {
                 Some(tile) => work_pairs.div_ceil(tile).max(1),
@@ -1501,11 +1631,13 @@ impl JitGateRows {
                     .min((2048usize / num_groups.max(1)).max(16)),
             }
         };
+        // Keep the same or a smaller partial arena as the one-bit split.
+        let blocks_x = blocks_x.div_ceil(if first { (buckets / 2).max(1) } else { buckets });
         let replay_points = if is_replay { spec.degree + 1 } else { 1 };
         let paired_replay = is_replay && start == 2 && spec.r1_samples != 0;
         let samples = if paired_replay { spec.r1_samples } else { num_groups * replay_points };
         let workers = blocks_x * samples;
-        let lanes = points * (1 + usize::from(split.is_some()));
+        let lanes = points * buckets;
         let (job, offset) = collector.partial(d, workers, lanes)?;
 
         if first || is_replay {
@@ -1573,7 +1705,11 @@ impl JitGateRows {
                     collector.replay_columns.push(projected);
                 }
             }
-            let (eq_bit, pad_eq_mass, split_pad_odd) = if split.is_some() {
+            let full_buckets = deep_split || (is_replay && bucket_bits != 0);
+            let (eq_bit, pad_eq_mass, split_pad_odd) = if full_buckets {
+                debug_assert!(!has_pad && !has_last_pair && total_pairs == work_pairs);
+                (bit - bucket_bits, E::zero(), first.then(E::zero))
+            } else if initial_split {
                 let pad_end = total_pairs - usize::from(has_last_pair);
                 let even = if has_pad {
                     eq_pyr.range_mass(bit - 1, work_pairs.div_ceil(2), pad_end.div_ceil(2))
@@ -1613,7 +1749,11 @@ impl JitGateRows {
                 job,
                 &self.kernel,
                 blocks_x as u32,
-                GateLaunch::Raw(args, split_pad_odd),
+                GateLaunch::Raw(
+                    args,
+                    split_pad_odd,
+                    if deep_split || is_replay { bucket_bits as u32 } else { 0 },
+                ),
             )?;
         } else {
             let args = GateExtLaunchArgs {
@@ -1621,7 +1761,7 @@ impl JitGateRows {
                 const_base: self.const_base.as_ptr().cast(),
                 const_ext: self.const_ext.as_ptr().cast(),
                 weights: self.weights.as_ptr().cast(),
-                eq: eq_pyr.layer_ptr(bit),
+                eq: eq_pyr.layer_ptr(bit - bucket_bits),
                 partial: ptr::null_mut(),
                 pos: PositionalArgs {
                     total_pairs: total_pairs as u32,
@@ -1644,7 +1784,7 @@ impl JitGateRows {
                 job,
                 &self.kernel,
                 blocks_x as u32,
-                GateLaunch::Ext(args, bit <= 14 && points >= 3, subwarp),
+                GateLaunch::Ext(args, bit <= 14 && points >= 3, subwarp, bucket_bits as u32),
             )?;
         }
 
@@ -1655,7 +1795,8 @@ impl JitGateRows {
             skip,
             first,
             degree: spec.degree,
-            split,
+            weights,
+            endpoints,
             known,
             cubic_coefficient,
         })
@@ -1672,19 +1813,29 @@ impl JitGateRows {
             msg[..2].copy_from_slice(&known);
         }
         let samples = &flat[handle.offset..handle.offset + handle.points];
-        let parity = handle.split.map(|_| {
-            let second = &flat[handle.offset + handle.points..handle.offset + 2 * handle.points];
-            let mut parity = [vec![E::zero(); msg.len()], vec![E::zero(); msg.len()]];
-            parity[0][2..].copy_from_slice(samples);
-            parity[1][2..].copy_from_slice(second);
-            parity
-        });
-        for (lane, &val) in samples.iter().enumerate() {
-            let x = handle.start + lane;
-            msg[x + usize::from(x >= handle.skip)] = match (&parity, handle.split) {
-                (Some([even, odd]), Some(next)) => (E::one() - next) * even[x] + next * odd[x],
-                _ => val,
-            };
+        let mut parts = Vec::new();
+        if handle.weights.len() > 1 {
+            debug_assert_eq!(handle.start, 2);
+            for (j, &weight) in handle.weights.iter().enumerate() {
+                let offset = handle.offset + j * handle.points;
+                let mut part = vec![E::zero(); msg.len()];
+                if !handle.first {
+                    part[..2].copy_from_slice(&handle.endpoints[j]);
+                }
+                part[2..].copy_from_slice(&flat[offset..offset + handle.points]);
+                for i in 2..msg.len() {
+                    msg[i] += weight * part[i];
+                }
+                if handle.cubic_coefficient {
+                    recover_cubic(&mut part);
+                }
+                parts.push(part);
+            }
+        } else {
+            for (lane, &val) in samples.iter().enumerate() {
+                let x = handle.start + lane;
+                msg[x + usize::from(x >= handle.skip)] = val;
+            }
         }
         if !handle.first && handle.known.is_none() {
             if selector.is_zero() {
@@ -1694,11 +1845,9 @@ impl JitGateRows {
             }
         }
         if handle.cubic_coefficient {
-            let three = F::from_canonical_u32(3);
-            let six = F::from_canonical_u32(6);
-            msg[3] = msg[0] - msg[1] * three + msg[2] * three + msg[3] * six;
+            recover_cubic(&mut msg);
         }
-        GateRoundSamples { message: msg, parity }
+        GateRoundSamples { message: msg, parts }
     }
 
     pub(crate) fn mix_message(
@@ -1737,11 +1886,8 @@ impl JitGateRows {
                 if i == 0 && handle.skip == 1 {
                     coeff -= reconstruct * (E::one() - selector);
                 }
-                if let Some(next) = handle.split {
-                    value.add(handle.offset + lane, coeff * (E::one() - next));
-                    value.add(handle.offset + handle.points + lane, coeff * next);
-                } else {
-                    value.add(handle.offset + lane, coeff);
+                for (j, &w) in handle.weights.iter().enumerate() {
+                    value.add(handle.offset + j * handle.points + lane, coeff * w);
                 }
             }
         }
@@ -1751,7 +1897,7 @@ impl JitGateRows {
     /// accompany the complete round messages back to the transcript owner.
     pub(crate) fn keep_samples(handle: &mut GateRoundHandle, out: &mut Vec<RoundValue>) {
         let start = out.len();
-        let lanes = handle.points * (1 + usize::from(handle.split.is_some()));
+        let lanes = handle.points * handle.weights.len();
         for lane in handle.offset..handle.offset + lanes {
             let mut value = RoundValue::new();
             value.add(lane, E::one());
@@ -1763,9 +1909,10 @@ impl JitGateRows {
     pub(crate) fn bind(&mut self, challenge: E, samples: &GateRoundSamples) {
         self.claim = evaluate(&samples.message, challenge);
         self.reuse_endpoints = samples
-            .parity
-            .as_ref()
-            .map(|parts| parts.each_ref().map(|values| evaluate(values, challenge)));
+            .parts
+            .chunks_exact(2)
+            .map(|p| [evaluate(&p[0], challenge), evaluate(&p[1], challenge)])
+            .collect();
         self.first_scale *= E::one() - challenge;
         self.last_scale *= challenge;
         self.index_offset += challenge * E::from_canonical_usize(1usize << self.round_k);
@@ -1902,6 +2049,10 @@ fn fold_stride(stored: usize, height: usize, factor: usize) -> usize {
     stored + usize::from(stored < height / factor)
 }
 
+pub(super) fn compact_eq_layers(members: usize, height: usize, bit: usize) -> bool {
+    members >= 4 && height >= 22 && bit + 2 == height
+}
+
 /// Peak of the shared CUDA row phase, beyond the already-resident Main owners.
 pub(crate) fn native_group_row_bytes(
     gates: &GateModules,
@@ -1911,6 +2062,7 @@ pub(crate) fn native_group_row_bytes(
 ) -> Result<usize, &'static str> {
     struct RowsWork {
         height: usize,
+        pyramids: usize,
         basis_width: usize,
         boolean_columns: usize,
         basis_rows: usize,
@@ -1961,7 +2113,7 @@ pub(crate) fn native_group_row_bytes(
         let delayed_degree = spec
             .filter(|spec| JitGateRows::delays_first_fold(spec, height.ilog2() as usize))
             .map(|spec| spec.degree);
-        let boolean_columns = if cuda_kernels::jit::uses_boolean_basis(member.program.main_width)
+        let boolean_columns = if cuda_kernels::jit::uses_paired_basis(member.program)
             && height >= 1 << 18
             && delayed_degree.is_some()
         {
@@ -1987,6 +2139,7 @@ pub(crate) fn native_group_row_bytes(
         stable += auxiliary_stride * inverse_width * size_of::<E>();
         work.push(RowsWork {
             height,
+            pyramids: 1 + member.linear_points,
             basis_width: member.program.main_width + positional_width,
             boolean_columns,
             basis_rows,
@@ -2023,6 +2176,15 @@ pub(crate) fn native_group_row_bytes(
             })
             .sum();
         peak = peak.max(live + replay);
+
+        // Reduction is complete. Retiring the split upper layers does not
+        // need a second copy of the lower layers.
+        for rows in &work {
+            if compact_eq_layers(members.len(), rows.height.ilog2() as usize, bit as usize) {
+                let retained = 1usize << bit;
+                live -= (rows.height - retained) * rows.pyramids * size_of::<E>();
+            }
+        }
 
         // Each member folds in order, keeping its old allocation through the
         // launch and every other member's current allocation throughout.
@@ -2080,7 +2242,14 @@ impl ChipRows {
                     .chain(binding)
                     .flat_map(|form| form.terms.iter().map(|&(var, _)| var)),
             );
-            Some(SourceBasis::new(d, rows, program.main_width, program.prep_width, &extra)?)
+            Some(SourceBasis::new(
+                d,
+                rows,
+                program.main_width,
+                program.prep_width,
+                &extra,
+                cuda_kernels::jit::uses_paired_basis(program),
+            )?)
         } else {
             None
         };
@@ -2163,13 +2332,22 @@ impl AffineBasis {
             terms.extend(
                 form.terms.iter().map(|&(var, weight)| Term { column: column(var) as u32, weight }),
             );
-            offsets.push(terms.len() as u32);
+            offsets
+                .push(u32::try_from(terms.len()).map_err(|_| "CUDA affine term offset overflow")?);
         }
         Ok(Self {
             terms: d.upload(terms)?,
             offsets: d.upload(offsets)?,
-            constants: d.upload(forms.iter().map(|form| form.constant).collect())?,
+            constants: d.upload(forms.iter().map(|form| form.constant).collect::<Vec<_>>())?,
         })
+    }
+
+    fn single(&self, basis: &SourceBasis, form: usize) -> BasisAffine<E> {
+        // pair(0, ...) indexes the chosen form. Term offsets remain absolute.
+        let mut view = self.view(basis, 0);
+        view.offsets = self.offsets.as_ptr().wrapping_add(form);
+        view.constants = self.constants.as_ptr().wrapping_add(form).cast();
+        view
     }
 
     fn view(&self, basis: &SourceBasis, start: usize) -> BasisAffine<E> {
@@ -2309,9 +2487,9 @@ impl<'a> FastAuxiliaryRows<'a> {
             columns,
             factors,
             inverses: None,
-            inverse_weights: d.upload(inverse_weights.to_vec())?,
-            sum_weights: d.upload(sum_weights.to_vec())?,
-            count_weights: count_weights.map(|w| d.upload(w.to_vec())).transpose()?,
+            inverse_weights: d.upload(inverse_weights)?,
+            sum_weights: d.upload(sum_weights)?,
+            count_weights: count_weights.map(|w| d.upload(w)).transpose()?,
             residual_claim: E::zero(),
             total_claim,
         })
@@ -2386,15 +2564,26 @@ impl<'a> FastAuxiliaryRows<'a> {
             let mut staging = None;
             let inverses =
                 self.inverse_window(d, 2 * start, 2 * end + usize::from(pad != 0), &mut staging);
-            let limit = if width == 1 { 4096 } else { (1024 / width).max(16) };
+            // Bands launch separately. Size the common reduction stride for
+            // the widest actual launch, bounding the combined partial buffer.
+            let launch_width = if points == 5 && self.columns.round_bands.len() > 1 {
+                self.columns.round_bands.iter().map(|(band, _)| band.len()).max().unwrap_or(width)
+            } else {
+                width
+            };
+            let limit = if launch_width == 1 {
+                (8192 / width).clamp(16, 4096)
+            } else {
+                (1024 / launch_width).min(8192 / width).max(16)
+            };
             let blocks = pairs.div_ceil(BLOCK).clamp(1, limit);
             let workers = width * blocks;
             let partial = d.alloc::<E>(2 * points * workers)?;
             let eq = unsafe { eq_pyr.layer_ptr(bit).cast::<E>().add(start).cast() };
-            let whole = [(0..width as u32, false)];
+            let whole = [(0..width as u32, 0u8)];
             let bands = if points == 5 { &self.columns.round_bands[..] } else { &whole };
             let factors = self.factors.view(basis, 2 * start);
-            for (band, four_affine) in bands {
+            for (band, affine_count) in bands {
                 cuda_check(unsafe {
                     terminal_auxiliary_round_fused_cuda(
                         &factors,
@@ -2411,7 +2600,7 @@ impl<'a> FastAuxiliaryRows<'a> {
                         width as u32,
                         band.start,
                         band.end - band.start,
-                        *four_affine,
+                        *affine_count,
                         blocks as u32,
                         (&mass as *const E).cast(),
                         pad as u32,
@@ -2576,7 +2765,7 @@ struct GpuLinearTrack {
     source: usize,
     weight: usize,
     kind: LinearWeightKind,
-    col: AffineBasis,
+    form: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -2604,9 +2793,10 @@ impl LinearEq {
         stride_log: usize,
         total: E,
         independent: bool,
+        split: Option<usize>,
     ) -> Result<Self, &'static str> {
         Ok(Self {
-            prefix: EqPyramid::new(d, target)?,
+            prefix: EqPyramid::for_rows(d, target, split)?,
             stride_log,
             total,
             independent,
@@ -2675,25 +2865,30 @@ impl LinearEq {
 
 pub(crate) struct GpuLinearRows {
     tracks: Vec<GpuLinearTrack>,
+    forms: Option<AffineBasis>,
     weights: Vec<LinearEq>,
     scope_height: usize,
 }
 
 impl GpuLinearRows {
+    pub(super) fn retain_lower_layers(&mut self, bit: usize) {
+        for weight in &mut self.weights {
+            weight.prefix.retain_lower_layers(bit);
+        }
+    }
+
     pub(crate) fn new(
         d: &Terminal<'_>,
         scope_height: usize,
         spec: &LinearSpec<'_, E>,
+        split: Option<usize>,
     ) -> Result<Self, &'static str> {
         let mut tracks = Vec::new();
         let mut weights = Vec::new();
-        let mut push_track = |source, weight, kind, form| -> Result<(), &'static str> {
-            let col = AffineBasis::new(d, &[form], |var| {
-                let RowVar::Source(Source::Main(c)) = var else { unreachable!() };
-                c
-            })?;
-            tracks.push(GpuLinearTrack { source, weight, kind, col });
-            Ok(())
+        let mut forms = Vec::new();
+        let mut push_track = |source, weight, kind, form| {
+            tracks.push(GpuLinearTrack { source, weight, kind, form: forms.len() });
+            forms.push(form);
         };
 
         for (claim, coefficients) in spec.claims.iter().zip(spec.weights) {
@@ -2706,6 +2901,7 @@ impl GpuLinearRows {
                 height,
                 claim.homogeneous_claim(coefficients),
                 true,
+                split,
             )?);
             let form = Affine {
                 constant: E::zero(),
@@ -2715,7 +2911,7 @@ impl GpuLinearRows {
                     .map(|(c, w)| (RowVar::Source(Source::Main(c)), w))
                     .collect(),
             };
-            push_track(claim.source, weight, LinearWeightKind::Full, form)?;
+            push_track(claim.source, weight, LinearWeightKind::Full, form);
         }
 
         for &(adjacent, coefficients, target) in &spec.adjacency {
@@ -2725,7 +2921,7 @@ impl GpuLinearRows {
                 continue;
             }
             let weight = weights.len();
-            weights.push(LinearEq::new(d, target, adjacent.stride_log, E::zero(), false)?);
+            weights.push(LinearEq::new(d, target, adjacent.stride_log, E::zero(), false, split)?);
             let scale_i32 = |value: i32| {
                 let mag = F::from_canonical_u32(value.unsigned_abs());
                 if value < 0 {
@@ -2766,7 +2962,7 @@ impl GpuLinearRows {
                 let kind =
                     if terminal_zero { LinearWeightKind::Full } else { LinearWeightKind::MaskLast };
                 // Terms of one adjacency relation enter the scope together.
-                push_track(adjacent.rank, weight, kind, project_forms(terms))?;
+                push_track(adjacent.rank, weight, kind, project_forms(terms));
             }
 
             let incoming: Vec<_> = adjacent
@@ -2775,10 +2971,18 @@ impl GpuLinearRows {
                 .zip(coefficients)
                 .map(|(rel, &w)| (rel.incoming, rel.incoming_constant, -w))
                 .collect();
-            push_track(adjacent.rank, weight, LinearWeightKind::Shifted, project_forms(incoming))?;
+            push_track(adjacent.rank, weight, LinearWeightKind::Shifted, project_forms(incoming));
         }
 
-        Ok(Self { tracks, weights, scope_height })
+        let forms = (!forms.is_empty())
+            .then(|| {
+                AffineBasis::new(d, &forms, |var| {
+                    let RowVar::Source(Source::Main(c)) = var else { unreachable!() };
+                    c
+                })
+            })
+            .transpose()?;
+        Ok(Self { tracks, forms, weights, scope_height })
     }
 
     pub(crate) fn uses(&self, rank: usize) -> bool {
@@ -2792,6 +2996,7 @@ impl GpuLinearRows {
         bit: usize,
         collector: &mut RoundCollector,
     ) -> Result<Vec<Option<usize>>, &'static str> {
+        let Some(forms) = &self.forms else { return Ok(Vec::new()) };
         let mut handles = Vec::with_capacity(self.tracks.len());
         for track in &self.tracks {
             let weight = &self.weights[track.weight];
@@ -2806,7 +3011,7 @@ impl GpuLinearRows {
             cuda_check(unsafe {
                 terminal_linear_round_cuda(
                     &weight.view(track.kind, bit),
-                    &track.col.view(basis(track.source), 0),
+                    &forms.single(basis(track.source), track.form),
                     pairs as u32,
                     blocks_x as u32,
                     weight.independent,

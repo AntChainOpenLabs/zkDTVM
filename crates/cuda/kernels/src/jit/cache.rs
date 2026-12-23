@@ -104,11 +104,8 @@ impl GateCompiler {
         Ok(Self { cache, identity, options })
     }
 
-    pub(super) fn cache_path(&self, source: &str) -> Option<PathBuf> {
-        self.cache.as_ref().map(|dir| {
-            let key = self.identity.clone().update(source.as_bytes()).finalize();
-            dir.join(format!("{key}.cubin"))
-        })
+    pub(super) fn cache_path(&self, key: blake3::Hash) -> Option<PathBuf> {
+        self.cache.as_ref().map(|dir| dir.join(format!("{key}.cubin")))
     }
 
     pub(super) fn read_cached(&self, path: Option<&Path>) -> Result<Option<Vec<u8>>, &'static str> {
@@ -124,6 +121,9 @@ impl GateCompiler {
         &self,
         mut pending: Vec<GateCompileJob<'a>>,
     ) -> Result<Vec<(GateSource<'a>, Vec<u8>)>, &'static str> {
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
         // Bound NVRTC concurrency across clients. Each worker takes the next largest
         // source as soon as it finishes, so a slow compile cannot stall the queue.
         static COMPILE_QUEUE: Mutex<()> = Mutex::new(());
@@ -162,14 +162,14 @@ impl GateCompiler {
     fn compile(&self, job: &GateSource<'_>, path: Option<&Path>) -> Result<Vec<u8>, &'static str> {
         let started = std::time::Instant::now();
         let program = job.program;
-        let lines = job.source.lines().count();
-        if prover_core::diag_enabled() {
+        let lines = prover_core::diag_enabled().then(|| job.source.lines().count());
+        if let Some(lines) = lines {
             tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_CUDA_NVRTC_COMPILE main_w={} prep_w={} gates={} nodes={} groups={} lines={lines}",
                 program.main_width, program.prep_width, program.gates.len(), program.nodes.len(), job.spec.num_groups);
         }
         let image = nvrtc_compile(&job.source, &self.options)?;
         let ms = started.elapsed().as_millis();
-        if ms >= 100 && prover_core::diag_enabled() {
+        if let Some(lines) = lines.filter(|_| ms >= 100) {
             tracing::debug!(target: "zkdtvm::diagnostics",
                 "ZKDTVM_CUDA_NVRTC_COMPILE_SLOW main_w={} prep_w={} gates={} nodes={} groups={} lines={lines} cubin_bytes={} ms={ms}",
                 program.main_width, program.prep_width, program.gates.len(),
@@ -181,6 +181,20 @@ impl GateCompiler {
         }
         Ok(image)
     }
+}
+
+#[test]
+fn concurrent_publication_keeps_one_complete_image() {
+    let cache = tempfile::tempdir().unwrap();
+    let path = cache.path().join("gate.cubin");
+    let image = [7u8; 4096];
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| write_cubin(&path, &image).unwrap());
+        }
+    });
+    assert_eq!(fs::read(&path).unwrap(), image);
+    assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 1);
 }
 
 fn write_cubin(path: &Path, image: &[u8]) -> io::Result<()> {

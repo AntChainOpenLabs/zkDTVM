@@ -1,5 +1,5 @@
-#ifndef RV2X86_NORMALIZED_H
-#define RV2X86_NORMALIZED_H
+#ifndef RV64TOX86_NORMALIZED_H
+#define RV64TOX86_NORMALIZED_H
 
 #include <cstdint>
 #include <iosfwd>
@@ -7,9 +7,9 @@
 
 #include <program/instruction.h>
 
-namespace rv2x86 {
+namespace rv64tox86 {
 
-/// Half-open RV32 address range used by generated runtime checks.
+/// Half-open low-memory address range used by generated runtime checks.
 struct MemoryRange {
     uint64_t lower_bound;
     uint64_t higher_bound;
@@ -30,6 +30,6 @@ struct Program {
 
 Program read_normalized_program(std::istream &input);
 
-} // namespace rv2x86
+} // namespace rv64tox86
 
 #endif

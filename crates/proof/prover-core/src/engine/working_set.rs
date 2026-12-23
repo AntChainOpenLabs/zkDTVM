@@ -339,13 +339,15 @@ pub struct NativeAllocation {
     pub opening_bytes: usize,
     pub base_bytes: usize,
 }
+
 #[derive(Default)]
 pub struct LocalWorkspace {
     pub(crate) phase: Option<(Arc<Lease>, usize, usize, usize)>,
     pub(crate) output: Option<Lease>,
     pub(crate) base: usize,
-    pub(crate) device_algebra: Option<usize>,
+    pub(crate) device_algebra_bytes: Option<usize>,
 }
+
 impl LocalWorkspace {
     pub fn admitted(
         lease: Arc<Lease>,
@@ -356,14 +358,17 @@ impl LocalWorkspace {
     ) -> Self {
         Self { phase: Some((lease, early, rows, opening)), output, ..Default::default() }
     }
+
     pub fn with_limits(mut self, base: usize) -> Self {
         self.base = base;
         self
     }
+
     pub fn with_device_algebra(mut self, bytes: usize) -> Self {
-        self.device_algebra = Some(bytes);
+        self.device_algebra_bytes = Some(bytes);
         self
     }
+
     pub fn admit_shard_rows(
         &mut self,
         budget: &Arc<WorkingSet>,
@@ -376,7 +381,7 @@ impl LocalWorkspace {
         self.output = Some(lease.carve(output)?);
         self.phase = Some((lease, scratch, scratch, scratch));
         self.base = 0;
-        self.device_algebra = None;
+        self.device_algebra_bytes = None;
         Ok(())
     }
 
@@ -388,15 +393,18 @@ impl LocalWorkspace {
         // after this stage's last reader and does not consume live bytes.
         Some(lease.cuda_backing(resident.unwrap_or(self.base)))
     }
-    /// Peak algebra envelope above the original source backing. Optional
-    /// codewords may use device space that this work cannot use.
+
+    /// Bytes to reserve for algebra before retaining optional codewords on the device.
+    /// Without a device-specific estimate, use the larger of the early and row
+    /// reservations, less the original source backing.
     pub fn algebra_bytes(&self) -> usize {
-        self.device_algebra.unwrap_or_else(|| {
+        self.device_algebra_bytes.unwrap_or_else(|| {
             self.phase
                 .as_ref()
                 .map_or(0, |(_, early, rows, _)| (*early).max(*rows).saturating_sub(self.base))
         })
     }
+
     pub fn before_gkr(&self, concrete: u128) -> Result<(), &'static str> {
         if let Some((lease, early, rows, _)) = &self.phase {
             let concrete = usize::try_from(concrete)
@@ -693,7 +701,13 @@ impl SourceWork {
         inventory.auxiliary_degree =
             inventory.auxiliary_degree.max(self.auxiliary_degree).max(self.rows.degree + 1);
         inventory.auxiliary_tracks += n * e * (4 * self.lookups + self.auxiliary_width) as u128;
-        inventory.row_ops += n * (self.rows.operations.max(1) * self.rows.degree.max(1)) as u128;
+        if self.auxiliary_width != 0 {
+            inventory.auxiliary_tracks += (std::mem::size_of::<E::ExtensionPacking>()
+                * (self.auxiliary_width + crate::engine::auxiliary::LOCAL_FINGERPRINTS))
+                as u128;
+        }
+        inventory.row_ops +=
+            crate::engine::rows::weighted_row_ops(self.rows.operations, self.rows.degree, h);
     }
 
     pub fn auxiliary_dimensions(self, height: usize) -> Option<p3_matrix::Dimensions> {

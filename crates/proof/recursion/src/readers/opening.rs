@@ -496,7 +496,7 @@ fn materialize_batches(
             inventory,
             opening,
             original_point: point.iter().map(|v| v.value()).collect(),
-            values: values.to_vec(),
+            values,
             opened_eval_publications: publications,
         },
     )

@@ -24,6 +24,11 @@ use crate::{
 };
 
 extern "C" {
+    fn ntt_cpu_full_group(
+        columns: *const CompactColumn,
+        output: *mut c_void,
+        stream: cudaStream_t,
+    ) -> cudaError_t;
     fn ntt_opt_final_selected(
         inout: *mut c_void,
         log_n: u32,
@@ -145,91 +150,6 @@ extern "C" {
         branch: u32,
         stream: cudaStream_t,
     ) -> cudaError_t;
-    /// Transform base-field columns in place using the selected NTT stages.
-    ///
-    /// # Safety
-    /// inout holds num_poly * 2^(log_n + log_blow_up) base elements for the native stage domain.
-    /// The selected stage range/specialization must match this height and prepared NTT tables;
-    /// no unordered access may overlap the in-place transform.
-    /// Device buffers use the stream device and native KoalaBear/QuinticExt layouts.
-    /// Keep inputs unchanged and outputs exclusively writable until stream completion; the launch
-    /// is queued.
-    pub fn ntt_opt_final_7_stage(
-        inout: *mut c_void,
-        log_n: u32,
-        log_blow_up: u32,
-        num_poly: u32,
-        branch: u32,
-        stream: cudaStream_t,
-    ) -> cudaError_t;
-    /// Transform base-field columns in place using the selected NTT stages.
-    ///
-    /// # Safety
-    /// inout holds num_poly * 2^(log_n + log_blow_up) base elements for the native stage domain.
-    /// The selected stage range/specialization must match this height and prepared NTT tables;
-    /// no unordered access may overlap the in-place transform.
-    /// Device buffers use the stream device and native KoalaBear/QuinticExt layouts.
-    /// Keep inputs unchanged and outputs exclusively writable until stream completion; the launch
-    /// is queued.
-    pub fn ntt_opt_final_8_stage(
-        inout: *mut c_void,
-        log_n: u32,
-        log_blow_up: u32,
-        num_poly: u32,
-        branch: u32,
-        stream: cudaStream_t,
-    ) -> cudaError_t;
-    /// Transform base-field columns in place using the selected NTT stages.
-    ///
-    /// # Safety
-    /// inout holds num_poly * 2^(log_n + log_blow_up) base elements for the native stage domain.
-    /// The selected stage range/specialization must match this height and prepared NTT tables;
-    /// no unordered access may overlap the in-place transform.
-    /// Device buffers use the stream device and native KoalaBear/QuinticExt layouts.
-    /// Keep inputs unchanged and outputs exclusively writable until stream completion; the launch
-    /// is queued.
-    pub fn ntt_opt_final_12_stage(
-        inout: *mut c_void,
-        log_n: u32,
-        log_blow_up: u32,
-        num_poly: u32,
-        branch: u32,
-        stream: cudaStream_t,
-    ) -> cudaError_t;
-    /// Transform base-field columns in place using the selected NTT stages.
-    ///
-    /// # Safety
-    /// inout holds num_poly * 2^(log_n + log_blow_up) base elements for the native stage domain.
-    /// The selected stage range/specialization must match this height and prepared NTT tables;
-    /// no unordered access may overlap the in-place transform.
-    /// Device buffers use the stream device and native KoalaBear/QuinticExt layouts.
-    /// Keep inputs unchanged and outputs exclusively writable until stream completion; the launch
-    /// is queued.
-    pub fn ntt_opt_final_13_stage(
-        inout: *mut c_void,
-        log_n: u32,
-        log_blow_up: u32,
-        num_poly: u32,
-        branch: u32,
-        stream: cudaStream_t,
-    ) -> cudaError_t;
-    /// Transform base-field columns in place using the selected NTT stages.
-    ///
-    /// # Safety
-    /// inout holds num_poly * 2^(log_n + log_blow_up) base elements for the native stage domain.
-    /// The selected stage range/specialization must match this height and prepared NTT tables;
-    /// no unordered access may overlap the in-place transform.
-    /// Device buffers use the stream device and native KoalaBear/QuinticExt layouts.
-    /// Keep inputs unchanged and outputs exclusively writable until stream completion; the launch
-    /// is queued.
-    pub fn ntt_opt_final_14_stage(
-        inout: *mut c_void,
-        log_n: u32,
-        log_blow_up: u32,
-        num_poly: u32,
-        branch: u32,
-        stream: cudaStream_t,
-    ) -> cudaError_t;
 }
 
 type FirstStageKernel = unsafe extern "C" fn(
@@ -243,14 +163,6 @@ type FirstStageKernel = unsafe extern "C" fn(
     slots: *const u32,
     suffix_bits: u32,
     column_stride: usize,
-    branch: u32,
-    stream: cudaStream_t,
-) -> cudaError_t;
-type FinalStageKernel = unsafe extern "C" fn(
-    inout: *mut c_void,
-    log_n: u32,
-    log_blow_up: u32,
-    num_poly: u32,
     branch: u32,
     stream: cudaStream_t,
 ) -> cudaError_t;
@@ -326,17 +238,6 @@ fn first_stage_kernel(stage_count: u32) -> FirstStageKernel {
         8 => ntt_opt_first_8_stage,
         10 => ntt_opt_first_10_stage,
         _ => panic!("invalid ntt_opt first stage count: {stage_count}"),
-    }
-}
-
-fn final_stage_kernel(stage_count: u32) -> FinalStageKernel {
-    match stage_count {
-        7 => ntt_opt_final_7_stage,
-        8 => ntt_opt_final_8_stage,
-        12 => ntt_opt_final_12_stage,
-        13 => ntt_opt_final_13_stage,
-        14 => ntt_opt_final_14_stage,
-        _ => panic!("invalid ntt_opt final stage count: {stage_count}"),
     }
 }
 
@@ -426,6 +327,37 @@ pub struct NttQueries {
     pub column_stride: usize,
 }
 
+/// Branch-relative query rows in request order and the distinct final groups
+/// needed to size the tile.
+pub struct QueryLayout {
+    query_rows: Vec<u32>,
+    groups: Vec<u32>,
+    branch_log_rows: u32,
+}
+
+impl QueryLayout {
+    pub fn new(log_n: u32, log_blowup: u32, branch: NttBranch, queries: &[u32]) -> Self {
+        let branch_rows = branch.rows(log_n, log_blowup, 0);
+        let branch_log_rows = branch_rows.len().ilog2();
+        let query_rows = queries
+            .iter()
+            .map(|&query| {
+                assert!(
+                    branch_rows.contains(&(query as usize)),
+                    "query belongs to another NTT row owner"
+                );
+                query - branch_rows.start as u32
+            })
+            .collect::<Vec<_>>();
+        let groups = required_final_groups(log_n, branch_log_rows - log_n, &query_rows);
+        Self { query_rows, groups, branch_log_rows }
+    }
+
+    pub fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+}
+
 impl NttQueries {
     pub fn new(
         log_n: u32,
@@ -436,34 +368,37 @@ impl NttQueries {
         stream: &Arc<CudaStream>,
         pool: &CudaMemPool,
     ) -> Result<Self, &'static str> {
-        let rows = branch.rows(log_n, log_blowup, 0);
-        let local_log = rows.len().ilog2();
-        let local = queries
-            .iter()
-            .map(|&q| {
-                assert!(rows.contains(&(q as usize)), "query belongs to another NTT row owner");
-                q - rows.start as u32
-            })
-            .collect::<Vec<_>>();
-        let upload = |v: &[u32]| DeviceAllocation::from_host_staged(v, stream, pool);
+        Self::from_layout(
+            QueryLayout::new(log_n, log_blowup, branch, queries),
+            packed,
+            stream,
+            pool,
+        )
+    }
+
+    pub fn from_layout(
+        layout: QueryLayout,
+        packed: bool,
+        stream: &Arc<CudaStream>,
+        pool: &CudaMemPool,
+    ) -> Result<Self, &'static str> {
+        let QueryLayout { mut query_rows, groups, branch_log_rows } = layout;
+        let upload = |indices: &[u32]| DeviceAllocation::from_host_staged(indices, stream, pool);
         let (selected, mapped, column_stride) = if packed {
             let [prefix, suffix] =
-                stage_split(local_log).expect("packed queries require a split NTT");
-            let mut groups = local.iter().map(|q| q >> suffix).collect::<Vec<_>>();
-            groups.sort_unstable();
-            groups.dedup();
+                stage_split(branch_log_rows).expect("packed queries require a split NTT");
             let mut slots = vec![u32::MAX; 1 << prefix];
             for (slot, &group) in groups.iter().enumerate() {
                 slots[group as usize] = slot as u32;
             }
-            let mapped = local
-                .iter()
-                .map(|&q| (slots[(q >> suffix) as usize] << suffix) | (q & ((1 << suffix) - 1)))
-                .collect::<Vec<_>>();
+            // Replace the group ID with its packed slot and keep the row offset.
+            for row in &mut query_rows {
+                *row = (slots[(*row >> suffix) as usize] << suffix) | (*row & ((1 << suffix) - 1));
+            }
             let stride = groups.len() << suffix;
-            (Some((upload(&groups)?, upload(&slots)?)), mapped, stride)
+            (Some((upload(&groups)?, upload(&slots)?)), query_rows, stride)
         } else {
-            (None, local, rows.len())
+            (None, query_rows, 1usize << branch_log_rows)
         };
         Ok(Self { selected, mapped: upload(&mapped)?, column_stride })
     }
@@ -533,6 +468,26 @@ pub fn prefer_selected_final_groups(
 enum NttInput {
     Matrix(DeviceCompressedMatrixRef_),
     Compact(*const CompactColumn),
+}
+
+/// Encode a batch of complete suffix groups with the core 22+2 geometry.
+///
+/// # Safety
+/// Each descriptor must provide 2^22 rows. Output holds count * 2^24 fields
+/// and all input and output storage stays live until stream completion.
+pub unsafe fn ntt_cpu_full(
+    columns: *const CompactColumn,
+    count: usize,
+    output: *mut c_void,
+    stream: cudaStream_t,
+) -> CudaResult<()> {
+    assert!(count > 0 && count % 16 == 0);
+    ensure_ntt_set_up()?;
+    for start in (0..count).step_by(16) {
+        let dst = output.cast::<u32>().add(start << 24).cast();
+        cuda_check(ntt_cpu_full_group(columns.add(start), dst, stream))?;
+    }
+    Ok(())
 }
 
 /// Dispatch optimized blowup NTT from a compressed column-major matrix.
@@ -640,9 +595,11 @@ fn dispatch_ntt(
         };
     }
     let [first, last] = split.unwrap();
-    let (slots, column_stride) = match requested {
-        NttOutput::Full => (std::ptr::null(), 1usize << total_log),
-        NttOutput::Groups { slots, column_stride, .. } => (slots.as_ptr(), column_stride),
+    let (slots, groups, count, column_stride) = match requested {
+        NttOutput::Full => (std::ptr::null(), std::ptr::null(), 0, 1usize << total_log),
+        NttOutput::Groups { slots, groups, column_stride } => {
+            (slots.as_ptr(), groups.as_ptr(), groups.len() as u32, column_stride)
+        }
     };
     // Full-domain transforms need enough columns in flight to saturate the large stages.
     let batch = match requested {
@@ -683,23 +640,18 @@ fn dispatch_ntt(
                     stream,
                 ),
             })?;
-            cuda_check(match requested {
-                NttOutput::Full => {
-                    final_stage_kernel(last)(output, log_n, log_blow_up, width, branch.rank, stream)
-                }
-                NttOutput::Groups { groups, column_stride, .. } => ntt_opt_final_selected(
-                    output,
-                    log_n,
-                    log_blow_up,
-                    width,
-                    last,
-                    groups.as_ptr(),
-                    groups.len() as u32,
-                    column_stride,
-                    branch.rank,
-                    stream,
-                ),
-            })?;
+            cuda_check(ntt_opt_final_selected(
+                output,
+                log_n,
+                log_blow_up,
+                width,
+                last,
+                groups,
+                count,
+                column_stride,
+                branch.rank,
+                stream,
+            ))?;
         }
     }
     Ok(())
@@ -718,6 +670,104 @@ mod test {
     };
     use prover_core::KoalaBear;
     use std::sync::Arc;
+
+    #[test]
+    fn sparse_warp_matches_dense_and_scalar() {
+        use crate::ops::compact::{CompactColumn, MAX_COMPACT_LANES};
+        use p3_field::AbstractField;
+
+        let stream = Arc::new(CudaStream::new().unwrap());
+        let pool = CudaMemPool::create_perf().unwrap();
+        for log_n in 20..=22u32 {
+            let fields = (0..1usize << log_n)
+                .map(|row| KoalaBear::from_canonical_usize((row * 17 + row / 7 + 191) % 65537))
+                .collect::<Vec<_>>();
+            let device_fields =
+                DeviceAllocation::from_host_slice(&fields, Some(stream.clone()), Some(&pool))
+                    .unwrap();
+            let columns = (0..9)
+                .map(|column| CompactColumn {
+                    lane: [device_fields.as_ptr().cast(); MAX_COMPACT_LANES],
+                    row_stride: [1; MAX_COMPACT_LANES],
+                    true_height: [(1 << log_n) - 1 - 1021 * column; MAX_COMPACT_LANES],
+                    prefix_bits: log_n,
+                    tail_bits: 0,
+                    suffix: 0,
+                })
+                .collect::<Vec<_>>();
+            let descriptors =
+                DeviceAllocation::from_host_slice(&columns, Some(stream.clone()), Some(&pool))
+                    .unwrap();
+
+            let suffix = log_n - 8;
+            let queries = [
+                0u32, 1, 2, 3, 4, 7, 11, 15, 16, 30, 31, 31, 32, 33, 62, 65, 128, 511, 512, 900,
+                1023,
+            ]
+            .map(|group| group << suffix);
+            let groups = super::required_final_groups(log_n, 2, &queries);
+            let plan = super::NttQueries::new(
+                log_n,
+                2,
+                super::NttBranch::FULL,
+                &queries,
+                true,
+                &stream,
+                &pool,
+            )
+            .unwrap();
+
+            let packed = DeviceAllocation::<KoalaBear>::alloc_async_from_pool(
+                columns.len() * plan.column_stride,
+                stream.clone(),
+                &pool,
+            )
+            .unwrap();
+            super::dispatch_ntt(
+                super::NttInput::Compact(descriptors.as_ptr()),
+                log_n,
+                columns.len() as u32,
+                packed.as_mut_ptr().cast(),
+                2,
+                super::NttBranch::FULL,
+                plan.output(),
+                stream.as_raw(),
+            )
+            .unwrap();
+            let packed_values = packed.to_host_vec_on(&stream).unwrap();
+
+            let dense = DeviceAllocation::<KoalaBear>::alloc_async_from_pool(
+                4 << log_n,
+                stream.clone(),
+                &pool,
+            )
+            .unwrap();
+            for column in 0..columns.len() {
+                super::dispatch_ntt(
+                    super::NttInput::Compact(unsafe { descriptors.as_ptr().add(column) }),
+                    log_n,
+                    1,
+                    dense.as_mut_ptr().cast(),
+                    2,
+                    super::NttBranch::FULL,
+                    super::NttOutput::Full,
+                    stream.as_raw(),
+                )
+                .unwrap();
+                let dense_values = dense.to_host_vec_on(&stream).unwrap();
+                for (slot, &group) in groups.iter().enumerate() {
+                    let packed_start = column * plan.column_stride + (slot << suffix);
+                    let dense_start = (group as usize) << suffix;
+                    assert!(
+                        packed_values[packed_start..packed_start + (1 << suffix)]
+                            == dense_values[dense_start..dense_start + (1 << suffix)],
+                        "h={log_n} col={column} group={group}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn matrix_and_compact_readers_match_native_stage_splits() {
         use crate::ops::compact::CompactColumn;

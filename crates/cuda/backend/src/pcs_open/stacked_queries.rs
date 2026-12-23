@@ -38,16 +38,13 @@ pub(super) fn open_stacked_inputs(
                         .map(|row| vec![row])
                         .collect());
                 }
-                Ok(cuda_kernels::ops::iopp::get_leaves_value(
-                    &[tree],
+                cuda_kernels::ops::iopp::get_leaves_value(
+                    tree,
                     tree.max_log_n as u32,
                     &unique.iter().map(|&p| p as u32).collect::<Vec<_>>(),
                     stream,
                     mem_pool,
-                )?
-                .into_iter()
-                .map(|mut row| row.remove(0))
-                .collect())
+                )
             },
         )?;
         for row in &mut rows {

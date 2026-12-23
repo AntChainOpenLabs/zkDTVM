@@ -1,7 +1,7 @@
 [package]
 publish = false
 name = "aot"
-description = "rv2x86 window compilation, loading, and replay."
+description = "RV64 window compilation, loading, and replay."
 version.workspace = true
 edition = { workspace = true }
 license = { workspace = true }
@@ -11,8 +11,8 @@ include = ["Cargo.toml", "README.md", "src/**", "native/CMakeLists.txt", "native
 [dependencies]
 tracing = { workspace = true }
 abi = { workspace = true }
-rv32 = { workspace = true }
-rv32-vm = { workspace = true }
+rv64 = { workspace = true }
+rv64-vm = { workspace = true }
 sha2 = { workspace = true }
 thiserror = "1.0.63"
 tempfile = "3"
@@ -20,6 +20,8 @@ tempfile = "3"
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 libloading = "0.8.8"
 memfd = "0.6.5"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [lints]

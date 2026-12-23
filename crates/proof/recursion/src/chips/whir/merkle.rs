@@ -23,9 +23,7 @@ fn f(n: usize) -> F {
 fn c<AB: NativeAirBuilder>(n: usize) -> AB::VarMaybeExt {
     AB::VarMaybeExt::from(AB::F::from_canonical_usize(n))
 }
-fn bits<const N: usize>(n: usize) -> [F; N] {
-    core::array::from_fn(|i| f((n >> i) & 1))
-}
+use super::common::bits;
 #[repr(C)]
 #[derive(Clone, Debug, AlignedBorrow)]
 pub struct CoreMerkleCols<T> {
@@ -43,19 +41,15 @@ const WIDTH: usize = CoreMerkleCols::<u8>::width();
 const _: () = assert!(WIDTH == 56);
 impl<T: AbstractField> CoreMerkleCols<T> {
     fn unit(&self) -> T {
-        self.heights
-            .iter()
-            .enumerate()
-            .fold(self.commit.clone() * T::from_canonical_usize(32), |sum, (height, flag)| {
-                sum + flag.clone() * T::from_canonical_usize(height)
-            })
+        self.heights.iter().enumerate().fold(
+            self.commit.clone()
+                * T::from_canonical_usize(super::twiddle::WHIR_UNIT_KEY_SLOT_STRIDE),
+            |sum, (height, flag)| sum + flag.clone() * T::from_canonical_usize(height),
+        )
     }
 
     fn index(&self) -> T {
-        self.index_bits
-            .iter()
-            .enumerate()
-            .fold(T::zero(), |sum, (i, bit)| sum + bit.clone() * T::from_canonical_usize(1 << i))
+        super::common::bit_value(&self.index_bits)
     }
 }
 fn denoms<AB: NativeAirBuilder<F = F>>(
@@ -166,7 +160,7 @@ impl AirSchema<F> for CoreMerkleAir {
 
 impl RecursionAirRows for CoreMerkleAir {
     fn included(&self, r: &RecursionRecord) -> bool {
-        r.proof_records.iter().any(|p| p.merkle_path.row_count() != 0)
+        r.proof_records.iter().any(|p| !p.merkle_path.rows().is_empty())
     }
 
     fn num_rows(&self, r: &RecursionRecord) -> Option<usize> {
@@ -198,7 +192,8 @@ impl RecursionAirRows for CoreMerkleAir {
                 )));
             q.width = f(row.length as usize / 4);
             if row.is_leaf_last {
-                q.heights[row.unit_key - row.commit_id * 32] = F::one();
+                q.heights[row.unit_key - super::twiddle::whir_unit_key(row.commit_id, 0)] =
+                    F::one();
             }
         }
         crate::chips::whir::common::compressed_values(data, WIDTH, rows.next_power_of_two())

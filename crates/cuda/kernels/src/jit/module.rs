@@ -24,6 +24,7 @@ use std::{
 
 const BLOCK_THREADS: u32 = 256;
 pub const SUBWARP_PAIRS: usize = 8;
+
 #[repr(C)]
 struct CuModOpaque {
     _unused: [u8; 0],
@@ -91,6 +92,7 @@ impl GateTarget<'_> {
         function: CUfunction,
         grid: [u32; 3],
         block: [u32; 3],
+        shared_bytes: u32,
         params: *mut *mut c_void,
     ) -> CUresult {
         match self {
@@ -102,7 +104,7 @@ impl GateTarget<'_> {
                 block[0],
                 block[1],
                 block[2],
-                0,
+                shared_bytes,
                 stream,
                 params,
                 ptr::null_mut(),
@@ -114,7 +116,7 @@ impl GateTarget<'_> {
                     grid,
                     block,
                     params,
-                    shared_bytes: 0,
+                    shared_bytes,
                     extra: ptr::null_mut(),
                 };
                 cuGraphAddKernelNode(&mut node, batch.0, ptr::null(), 0, &spec)
@@ -128,6 +130,7 @@ unsafe extern "C" {
     fn cuModuleUnload(hmod: CUmodule) -> CUresult;
     fn cuModuleGetFunction(hfunc: *mut CUfunction, hmod: CUmodule, name: *const c_char)
         -> CUresult;
+    fn cuFuncSetAttribute(function: CUfunction, attribute: c_int, value: c_int) -> CUresult;
     fn cuFuncGetAttribute(value: *mut c_int, attribute: c_int, function: CUfunction) -> CUresult;
     fn cuGraphCreate(graph: *mut *mut c_void, flags: u32) -> CUresult;
     fn cuGraphAddKernelNode(
@@ -174,6 +177,12 @@ pub struct RawView {
     pub replay_width: u32,
 }
 
+cuda_layout!(
+    RawView, 40, 8,
+    ptr: 0, packed: 8, stride: 16, active_rows: 20, replay: 24, replay_pairs: 32,
+    replay_width: 36,
+);
+cuda_layout!(FoldedView, 48, 8, ptr: 0, stride: 8, active_rows: 12, padded: 16, boolean: 24);
 impl RawView {
     pub const EMPTY: Self = Self {
         ptr: ptr::null(),
@@ -281,6 +290,7 @@ pub struct GateStaticSpec {
     pub raw_tiles: u32,
     pub(super) affine_pair: bool,
     pub(super) full_cubic: bool,
+    pub(super) cubic_bytes: u32,
     pub(super) parallel_points: bool,
     pub subwarp_points: bool,
 }
@@ -351,9 +361,13 @@ impl CompiledGateKernel {
 
     pub fn uses_cubic_coefficient(&self, round: usize, bit: usize, work_pairs: usize) -> bool {
         self.inner.cubic_fn.is_some()
-            && (2..=4).contains(&round)
+            && ((2..=4).contains(&round) || (self.tiled_cubic() && (5..=7).contains(&round)))
             && bit >= 15
             && work_pairs == 1 << bit
+    }
+
+    pub fn tiled_cubic(&self) -> bool {
+        self.inner.spec.cubic_bytes != 0
     }
 
     /// Submit the raw (round 0 / delayed-lift round 1) gate kernel to `target`.
@@ -364,13 +378,15 @@ impl CompiledGateKernel {
         args: &GateRawLaunchArgs,
         blocks_x: u32,
         mut split_pad_odd: Option<E>,
+        mut bucket_bits: u32,
         target: GateTarget<'_>,
     ) -> Result<(), &'static str> {
         if blocks_x == 0 || self.inner.spec.num_groups == 0 {
             return Ok(());
         }
         let mut arg_copy = *args;
-        let mut params = [(&mut arg_copy as *mut GateRawLaunchArgs).cast(), ptr::null_mut()];
+        let mut params =
+            [(&mut arg_copy as *mut GateRawLaunchArgs).cast(), ptr::null_mut(), ptr::null_mut()];
         let paired = args.replay.count == 4
             && args.point_start == 2
             && args.points == 2
@@ -385,6 +401,9 @@ impl CompiledGateKernel {
         } else {
             self.inner.raw_fn
         };
+        if tiled {
+            params[1 + usize::from(first_pair)] = (&mut bucket_bits as *mut u32).cast();
+        }
         let res = target.submit(
             function,
             [
@@ -401,6 +420,7 @@ impl CompiledGateKernel {
                 if tiled && paired { 4 } else { 1 },
             ],
             [BLOCK_THREADS, 1, 1],
+            0,
             params.as_mut_ptr(),
         );
         if res != 0 {
@@ -418,6 +438,7 @@ impl CompiledGateKernel {
         blocks_x: u32,
         parallel_points: bool,
         subwarp_points: bool,
+        mut bucket_bits: u32,
         target: GateTarget<'_>,
     ) -> Result<(), &'static str> {
         if blocks_x == 0 || self.inner.spec.num_groups == 0 {
@@ -433,13 +454,19 @@ impl CompiledGateKernel {
             if affine_pair.is_some() && affine_pair == full_ext_pair { 128 } else { BLOCK_THREADS };
         let groups = self.inner.spec.num_groups as u32;
         let mut arg_copy = *args;
-        let mut params: [*mut c_void; 1] = [(&mut arg_copy as *mut GateExtLaunchArgs).cast()];
+        let mut params: [*mut c_void; 2] = [
+            (&mut arg_copy as *mut GateExtLaunchArgs).cast(),
+            (&mut bucket_bits as *mut u32).cast(),
+        ];
         if args.cubic_coefficient != 0 {
             let kernel = self.inner.cubic_fn.ok_or("CUDA cubic gate kernel unavailable")?;
+            let shared_bytes = self.inner.spec.cubic_bytes;
+            let (grid_x, threads) = if shared_bytes == 0 { (groups, 128) } else { (1, 256) };
             let result = target.submit(
                 kernel,
-                [groups, blocks_x, args.points],
-                [128, 1, 1],
+                [grid_x, blocks_x, args.points],
+                [threads, 1, 1],
+                shared_bytes,
                 params.as_mut_ptr(),
             );
             return if result == 0 { Ok(()) } else { Err("CUDA cubic gate kernel launch failed") };
@@ -462,6 +489,7 @@ impl CompiledGateKernel {
                 if subwarp_points { 32 / SUBWARP_PAIRS as u32 } else { 1 },
                 1,
             ],
+            0,
             params.as_mut_ptr(),
         );
         if res != 0 {
@@ -549,7 +577,7 @@ impl GateModules {
                 prepared.extend(self.load(gate, &image)?);
                 continue;
             }
-            let cache_path = compiler.cache_path(&gate.source);
+            let cache_path = compiler.cache_path(gate.key.source);
             match compiler.read_cached(cache_path.as_deref())? {
                 Some(image) => {
                     let image: Arc<[u8]> = image.into();
@@ -682,6 +710,10 @@ fn load_module(
     spec: GateStaticSpec,
     image: &[u8],
 ) -> Result<CompiledGateKernel, &'static str> {
+    const LOCAL_SIZE_BYTES: c_int = 3;
+    const NUM_REGS: c_int = 4;
+    const MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
+
     let mut module: CUmodule = ptr::null_mut();
     let res = unsafe { cuModuleLoadData(&mut module, image.as_ptr().cast()) };
     if res != 0 {
@@ -710,7 +742,6 @@ fn load_module(
     } else {
         None
     };
-    const LOCAL_SIZE_BYTES: c_int = 3;
     let r1_pair_fn = if spec.r1_samples != 0 {
         let mut function = ptr::null_mut();
         unsafe {
@@ -722,7 +753,6 @@ fn load_module(
     } else {
         None
     };
-    const NUM_REGS: c_int = 4;
     let attr = |function, code| {
         let mut value = 0;
         (unsafe { cuFuncGetAttribute(&mut value, code, function) } == 0).then_some(value)
@@ -740,7 +770,7 @@ fn load_module(
         if prover_core::diag_enabled() {
             tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_CUDA_GATE_FULL_AFFINE_PAIR local={local:?} regs={regs:?}");
         }
-        (local == Some(0) && regs.is_some_and(|r| r <= 168)).then_some(function)
+        (local == Some(0) && regs.is_some_and(|r| r <= 255)).then_some(function)
     } else {
         None
     };
@@ -756,7 +786,16 @@ fn load_module(
         if prover_core::diag_enabled() {
             tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_CUDA_GATE_CUBIC_FULL local={local:?} regs={regs:?}");
         }
-        (local == Some(0) && regs.is_some_and(|r| r <= 168)).then_some(function)
+        let shared_memory_available = spec.cubic_bytes == 0
+            || unsafe {
+                cuFuncSetAttribute(
+                    function,
+                    MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    spec.cubic_bytes as c_int,
+                ) == 0
+            };
+        (shared_memory_available && local == Some(0) && regs.is_some_and(|r| r <= 255))
+            .then_some(function)
     } else {
         None
     };

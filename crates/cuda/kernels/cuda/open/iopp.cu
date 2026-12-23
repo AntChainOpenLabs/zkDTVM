@@ -1,74 +1,45 @@
 // Batched IOPP leaf and Merkle-path queries over base-field storage.
 // Rust FFI: src/ops/iopp.rs.
-// open_matrices extracts each query's matrix leaf values; open_merkle extracts each query's tree
-// authentication paths.
 #include "../field.cuh"
 using field::Field;
 
 static constexpr unsigned DIGEST_ELEMS = 8;
 
-__global__ void open_matrices_kernel(const Field **ptrs, const unsigned *num_polys, const unsigned *log_ns,
-                                    const unsigned *offsets, const unsigned num_matrix,
-                                    const unsigned *query_indexes, unsigned max_log_n,
-                                    unsigned length_per_query, Field *results)
+__global__ void open_matrix_kernel(const Field *matrix, unsigned width, unsigned log_n,
+                                   const unsigned *queries, unsigned query_log, Field *output)
 {
-    unsigned qid = blockIdx.x;
-    for (size_t pid = threadIdx.x; pid < num_matrix; pid += blockDim.x)
-    {
-        const Field *mat_ptr = ptrs[pid];
-        unsigned num_poly = num_polys[pid];
-        unsigned log_n = log_ns[pid];
-        unsigned offset = offsets[pid];
-        unsigned query_index = query_indexes[qid] >> (max_log_n - log_n);
-        Field *temp_result = results + (size_t(qid) * length_per_query) + offset;
-        for (unsigned i = 0; i < num_poly; i++)
-            *(temp_result + i) = mat_ptr[query_index + (size_t(i) << log_n)];
-    }
+    const unsigned q = blockIdx.x;
+    const unsigned row = queries[q] >> (query_log - log_n);
+    for (size_t col = threadIdx.x; col < width; col += blockDim.x)
+        output[size_t(q) * width + col] = matrix[row + (col << log_n)];
 }
 
-extern "C" cudaError_t open_matrices(const Field **ptrs, const unsigned *num_polys, const unsigned *log_ns,
-                                    const unsigned *offsets, const unsigned num_matrix,
-                                    const unsigned *query_indexes, unsigned num_query, unsigned max_log_n,
-                                    unsigned length_per_query, Field *results, cudaStream_t stream)
+extern "C" cudaError_t open_matrix(const Field *matrix, unsigned width, unsigned log_n,
+                                    const unsigned *queries, unsigned count, unsigned query_log,
+                                    Field *output, cudaStream_t stream)
 {
-    if (num_query == 0 || num_matrix == 0) return cudaSuccess;
-    open_matrices_kernel<<<num_query, min(num_matrix, 1024u), 0, stream>>>(
-        ptrs, num_polys, log_ns, offsets, num_matrix, query_indexes, max_log_n,
-        length_per_query, results);
+    if (!count || !width) return cudaSuccess;
+    open_matrix_kernel<<<count, min(width, 256u), 0, stream>>>(
+        matrix, width, log_n, queries, query_log, output);
     return cudaGetLastError();
 }
 
-__global__ void open_merkle_kernel(const Field **ptrs, const unsigned *log_ns, const unsigned *offsets,
-                                   const unsigned num_merkle, const unsigned *query_indexes,
-                                   unsigned max_log_n, unsigned length_per_query,
-                                   Field *results)
+__global__ void open_merkle_kernel(const unsigned *digests, unsigned depth, const unsigned *queries,
+                                   unsigned query_log, unsigned *output)
 {
-    unsigned qid = blockIdx.x;
-    for (size_t mid = threadIdx.x; mid < num_merkle; mid += blockDim.x)
-    {
-        const Field *digest_ptr = ptrs[mid];
-        unsigned log_n = log_ns[mid];
-        unsigned offset = offsets[mid];
-        const size_t hash_stride = size_t(2) << log_n;
-        unsigned query_index = query_indexes[qid] >> (max_log_n - log_n);
-        Field *temp_result = results + ((size_t(qid) * length_per_query) + offset) * DIGEST_ELEMS;
-        for (unsigned i = log_n; i >= 1; i--)
-        {
-            size_t temp = (size_t(1) << i) + ((query_index >> (log_n - i)) ^ 1);
-            for (unsigned j = 0; j < DIGEST_ELEMS; j++)
-                *(temp_result + (log_n - i) * DIGEST_ELEMS + j) = digest_ptr[temp + j * hash_stride];
-        }
-    }
+    const unsigned q = blockIdx.x;
+    const unsigned row = queries[q] >> (query_log - depth);
+    const size_t stride = size_t(2) << depth;
+    const unsigned level = threadIdx.x;
+    const size_t sibling = (size_t(1) << (depth - level)) + ((row >> level) ^ 1);
+    for (unsigned j = 0; j < DIGEST_ELEMS; ++j)
+        output[(size_t(q) * depth + level) * DIGEST_ELEMS + j] = digests[sibling + j * stride];
 }
 
-extern "C" cudaError_t open_merkle(const Field **ptrs, const unsigned *log_ns, const unsigned *offsets,
-                                   const unsigned num_merkle, const unsigned *query_indexes,
-                                   unsigned num_query, unsigned max_log_n, unsigned length_per_query,
-                                   Field *results, cudaStream_t stream)
+extern "C" cudaError_t open_merkle(const unsigned *digests, unsigned depth, const unsigned *queries,
+                                    unsigned count, unsigned query_log, unsigned *output, cudaStream_t stream)
 {
-    if (num_query == 0 || num_merkle == 0) return cudaSuccess;
-    open_merkle_kernel<<<num_query, min(num_merkle, 1024u), 0, stream>>>(
-        ptrs, log_ns, offsets, num_merkle, query_indexes, max_log_n, length_per_query,
-        results);
+    if (!count || !depth) return cudaSuccess;
+    open_merkle_kernel<<<count, depth, 0, stream>>>(digests, depth, queries, query_log, output);
     return cudaGetLastError();
 }

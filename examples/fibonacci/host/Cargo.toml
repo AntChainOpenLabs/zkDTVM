@@ -7,14 +7,14 @@ publish = false
 [dependencies]
 zkdtvm = { workspace = true, features = ["cpu"] }
 aot = { workspace = true, optional = true }
-rv32 = { workspace = true, optional = true }
-rv32-vm = { workspace = true, optional = true }
+rv64 = { workspace = true, optional = true }
+rv64-vm = { workspace = true, optional = true }
 clap = { version = "4.5", features = ["derive"] }
 
 
 [features]
 default = []
-aot = ["dep:aot", "dep:rv32", "dep:rv32-vm"]
+aot = ["dep:aot", "dep:rv64", "dep:rv64-vm"]
 cuda = ["zkdtvm/cuda"]
 
 [[bin]]

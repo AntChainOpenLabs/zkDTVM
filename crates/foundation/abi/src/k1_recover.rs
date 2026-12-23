@@ -39,11 +39,3 @@ const _: () = {
 /// Replay saves the canonical root (or the nonresidue certificate) after the RAM image.
 pub const ROOT_WORDS: usize = 8;
 pub const EVENT_WORDS: usize = INPUT_WORDS + OUTPUT_WORDS + ROOT_WORDS + 1;
-
-/// Both spans have an aligned, non-overlapping ABI. The machine checks their word bounds.
-pub fn separated(output: u32, input: u32) -> bool {
-    output.is_multiple_of(8)
-        && input.is_multiple_of(8)
-        && (output.checked_add(OUTPUT_BYTES as u32).is_some_and(|end| end <= input)
-            || input.checked_add(INPUT_BYTES as u32).is_some_and(|end| end <= output))
-}

@@ -196,7 +196,7 @@ impl SourceCatalog {
 
 impl SourceInventory {
     /// Additional workspace beyond the admitted controller record and immutable Prep.
-    /// Returns `[peak, early, rows, opening, base, device_algebra]`.
+    /// Returns byte counts for `[peak, early, rows, opening, base, device_algebra]`.
     pub fn workspace<S: ProofProtocol>(
         &self,
         config: &S,
@@ -204,6 +204,7 @@ impl SourceInventory {
     ) -> Result<[usize; 6], &'static str> {
         self.workspace_for(config, &[self.prep.as_slice()], bounded_host)
     }
+
     pub fn workspace_for<S: ProofProtocol>(
         &self,
         config: &S,
@@ -220,12 +221,8 @@ impl SourceInventory {
         let aux_options = config.batch_commit_options(PairedBatchKind::P, None);
         let raw = self.main.iter().map(|d| d.width as u128 * d.height as u128 * 4).sum::<u128>();
         if bounded_host {
-            // The GPU streams encoded columns and retains codewords on device.
-            // Host storage covers packed Main (including GPU-written BLAKE3 spill),
-            // parked authentication digests, auxiliary coefficient spill, opening
-            // generations, and (for terminal Seal) GKR host generation spill.
-            // Device-side algebra scratch is returned separately so ReadyEncoding
-            // keeps its VRAM reserve without billing CPU-only row tracks to host RAM.
+            // Encoded columns stay on the GPU. Account for host spills and opening
+            // buffers here, and report the device algebra workspace separately.
             let main = pcs.cpu_batch_work(&self.main, main_options)?;
             let auxiliary = pcs.cpu_batch_work(&self.auxiliary, aux_options)?;
             let prep_height = prep.iter().try_fold(0, |height, &dims| {
@@ -233,13 +230,13 @@ impl SourceInventory {
             })?;
             let height = main.height.max(auxiliary.height).max(prep_height);
             let rounds = pcs.cpu_iopp_work(height, !S::SEAL_TERMINAL_GKR)?;
-            let heap = |work: &pcs::whir::mlpcs::CpuPcsWork| {
+            let digest_heap_bytes = |work: &pcs::whir::mlpcs::CpuPcsWork| {
                 64 * work.writer_leaves.iter().map(|&(_, leaves)| leaves as u128).max().unwrap_or(0)
             };
-            let base = raw + heap(&main) + (16 << 20);
+            let base = raw + digest_heap_bytes(&main) + (16 << 20);
             let coefficients =
                 self.auxiliary.iter().map(|d| d.width as u128 * d.height as u128 * 4).sum::<u128>();
-            let opening = heap(&auxiliary)
+            let opening_scratch = digest_heap_bytes(&auxiliary)
                 + rounds.encoded_fields as u128 * 4
                 + rounds.writer_nodes as u128 * 64;
             let device_algebra = if S::SEAL_TERMINAL_GKR {
@@ -247,13 +244,13 @@ impl SourceInventory {
             } else {
                 self.phase.auxiliary_rows()
             };
-            let open = base + coefficients + opening;
+            let host_opening = base + coefficients + opening_scratch;
             let host_early = if S::SEAL_TERMINAL_GKR {
-                base + coefficients + opening.max(self.phase.gkr::<E>() + (256 << 20))
+                base + coefficients + opening_scratch.max(self.phase.gkr::<E>() + (256 << 20))
             } else {
-                open + (256 << 20)
+                host_opening + (256 << 20)
             };
-            return [host_early, host_early, host_early, open, base, device_algebra]
+            return [host_early, host_early, host_early, host_opening, base, device_algebra]
                 .map(|bytes| usize::try_from(bytes).map_err(|_| "GPU recursive workspace size"))
                 .into_iter()
                 .collect::<Result<Vec<_>, _>>()
@@ -370,7 +367,7 @@ impl OriginalDirectory {
         root: ByteDigest,
         sources: &[SourceLayout],
     ) -> Result<(), &'static str> {
-        auxiliary::append_compact::<S>(&mut self.context, sources, false)?;
+        auxiliary::append_compact::<S>(&mut self.context, sources, None)?;
         self.roots.push(root);
         self.dimensions.push(sources.iter().map(SourceLayout::dimensions).collect());
         Ok(())

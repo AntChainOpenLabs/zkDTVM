@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Move guest execution and proving to RV64IM/LP64 and use `rv64tox86` for ahead-of-time execution on Linux x86-64.
+- Add a BLAKE2F compression precompile for RV64 Guests with CPU and CUDA proving paths.
+
 ## 1.0.0-alpha
 
 Initial public release.

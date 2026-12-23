@@ -157,12 +157,7 @@ pub(crate) fn prove_encoded_many<F: Field, E: ExtensionField<F>>(
             chips
                 .iter()
                 .map(|chip| {
-                    GatePlan::joint::<F>(
-                        chip.program,
-                        chip.gate_weights.clone(),
-                        spec.beta,
-                        spec.public,
-                    )
+                    GatePlan::joint::<F>(chip.program, chip.gate_weights, spec.beta, spec.public)
                 })
                 .collect::<Vec<_>>()
         })
@@ -231,40 +226,33 @@ pub(crate) fn prove_encoded_many<F: Field, E: ExtensionField<F>>(
                 gate_scale: spec.eta * gate_suffix[member],
                 count_mix: spec.count_mix,
             };
-            let messages = chips
-                .iter()
-                .zip(plans)
-                .map(|(chip, plan)| {
-                    let (gate, binding) = if idx < chip.height {
-                        let gate = chip.gate_round(plan, idx, &gate_eq, spec.t[idx], inv);
-                        let binding = if chip.q.is_empty() {
-                            [E::zero(); 2]
-                        } else {
-                            let q = &chip.q[..idx];
-                            let (_, eq) = binding_eq.iter().find(|(point, _)| *point == q).unwrap();
-                            chip.binding_round(idx, eq)
-                        };
-                        (gate, binding)
-                    } else {
-                        (vec![E::zero()], [chip.binding_root, E::zero()])
-                    };
-                    let count = chip
-                        .program
-                        .step_count
-                        .as_ref()
-                        .filter(|(_, columns)| !columns.is_empty())
-                        .map(|_| {
-                            if idx < chip.height {
-                                chip.count_round(idx)
-                            } else {
-                                [chip.count_sum, E::zero()]
-                            }
-                        });
-                    (gate, binding, count)
-                })
-                .collect::<Vec<_>>();
             let mut gate_rounds = Vec::with_capacity(chips.len());
-            for (chip, (gate, binding, count)) in chips.iter().zip(messages) {
+            for (chip, plan) in chips.iter().zip(plans) {
+                let (gate, binding) = if idx < chip.height {
+                    let gate = chip.gate_round(plan, idx, &gate_eq, spec.t[idx], inv);
+                    let binding = if chip.q.is_empty() {
+                        [E::zero(); 2]
+                    } else {
+                        let q = &chip.q[..idx];
+                        let (_, eq) = binding_eq.iter().find(|(point, _)| *point == q).unwrap();
+                        chip.binding_round(idx, eq)
+                    };
+                    (gate, binding)
+                } else {
+                    (vec![E::zero()], [chip.binding_root, E::zero()])
+                };
+                let count = chip
+                    .program
+                    .step_count
+                    .as_ref()
+                    .filter(|(_, columns)| !columns.is_empty())
+                    .map(|_| {
+                        if idx < chip.height {
+                            chip.count_round(idx)
+                        } else {
+                            [chip.count_sum, E::zero()]
+                        }
+                    });
                 mixer.add(
                     &mut values,
                     RowMessage {
@@ -393,12 +381,12 @@ impl<'a, F> PublicRows<'a, F> {
     }
 }
 
-struct LocalLookupTrack<'a, F, E> {
+struct LocalLookupTrack<'a, F: Field, E: ExtensionField<F>> {
     layout: &'a SourceLayout,
     auxiliary: &'a LocalColumns<'a, E, CpuSource<F, E>>,
     rows: Option<CpuRowTracks<E>>,
-    weights: Vec<E>,
-    site_weights: &'a [E],
+    weights: Vec<E::ExtensionPacking>,
+    site_weights: Vec<E::ExtensionPacking>,
     initial: E,
 }
 
@@ -417,7 +405,7 @@ pub fn prove_auxiliary_many<F: Field, E: ExtensionField<F>>(
                 .zip(input.sources)
                 .zip(&input.mix.gates)
                 .map(|((program, &rows), weights)| {
-                    RowChip::with_optional_binding(program, rows, None, Vec::new(), weights.clone())
+                    RowChip::with_optional_binding(program, rows, None, Vec::new(), weights)
                 })
                 .collect::<Vec<_>>();
             let plans = chips
@@ -426,7 +414,7 @@ pub fn prove_auxiliary_many<F: Field, E: ExtensionField<F>>(
                 .map(|(rank, chip)| {
                     GatePlan::joint::<F>(
                         chip.program,
-                        chip.gate_weights.clone(),
+                        chip.gate_weights,
                         input.beta,
                         input.public.source(rank),
                     )
@@ -460,20 +448,31 @@ pub fn prove_auxiliary_many<F: Field, E: ExtensionField<F>>(
                         layout,
                         auxiliary,
                         rows: None,
-                        weights: weights.clone(),
-                        site_weights,
+                        weights: weights.iter().copied().map(E::ExtensionPacking::from_f).collect(),
+                        site_weights: site_weights
+                            .iter()
+                            .copied()
+                            .map(E::ExtensionPacking::from_f)
+                            .collect(),
                     })
                 })
                 .collect::<Vec<_>>();
             let rounds = JointRounds::new(input.count_claim, input.layout.height, true);
-            (chips, plans, lookup, rounds, input.layout.degree, E::one(), input.linear.take())
+            let sums = if input.layout.sources.is_empty() {
+                Vec::new()
+            } else {
+                input.mix.sums.iter().copied().map(E::ExtensionPacking::from_f).collect::<Vec<_>>()
+            };
+            (chips, plans, lookup, rounds, input.layout.degree, E::one(), input.linear.take(), sums)
         })
         .collect::<Vec<_>>();
     let height = inputs.iter().map(|input| input.mix.point.len()).max().unwrap_or(0);
     for bit in (0..height).rev() {
         let mut pending = Vec::new();
-        for (member, (input, (chips, plans, lookup, rounds, degree, suffix, linear))) in
-            inputs.iter().zip(&mut states).enumerate()
+        for (
+            member,
+            (input, (chips, plans, lookup, rounds, degree, suffix, linear, sum_weights)),
+        ) in inputs.iter().zip(&mut states).enumerate()
         {
             let point = &input.mix.point;
             if bit >= point.len() {
@@ -489,110 +488,93 @@ pub fn prove_auxiliary_many<F: Field, E: ExtensionField<F>>(
                 gate_scale: *suffix,
                 count_mix: input.count_mix,
             };
-            let pack = E::ExtensionPacking::from_f;
-            let sum_weights = input.mix.sums.iter().copied().map(pack).collect::<Vec<_>>();
-            let messages = chips
-                .iter_mut()
-                .zip(plans.iter())
-                .zip(lookup.iter())
-                .map(|((chip, plan), lookup)| {
-                    let mut values = vec![E::zero(); *degree + 1];
-                    let active = bit < chip.height;
-                    if bit + 1 == chip.height {
-                        chip.prepare_gate(plan);
-                    }
-                    let gate = if active {
-                        chip.gate_round(plan, bit, &eq_table, target, inverse)
-                    } else {
-                        vec![E::zero()]
-                    };
-                    let count = chip.count_values.as_ref().map(|_| {
-                        if active {
-                            chip.count_round(bit)
-                        } else {
-                            [chip.count_sum, E::zero()]
-                        }
-                    });
-                    mixer.add(
-                        &mut values,
-                        RowMessage { height: chip.height, gate: &gate, binding: None, count },
-                    );
-                    let Some(lookup) = lookup else {
-                        return (gate, values);
-                    };
-                    if !active {
-                        let value =
-                            auxiliary::row_normalization::<E>(point.len(), bit) * lookup.initial;
-                        values.iter_mut().for_each(|v| *v += value);
-                        return (gate, values);
-                    }
-                    let source = lookup.auxiliary;
-                    let layout = lookup.layout;
-                    let local_degree =
-                        layout.batches.iter().map(auxiliary::Batch::row_degree).max().unwrap();
-                    let weights = lookup.weights.iter().copied().map(pack).collect::<Vec<_>>();
-                    let offset = source.factors.forms().len();
-                    let stride = layout.fingerprints() + 1;
-                    let site_weights =
-                        lookup.site_weights.iter().copied().map(pack).collect::<Vec<_>>();
-                    let relation = |row: &[_]| {
-                        let (residual, total) = auxiliary::row_terms(
-                            layout,
-                            &weights,
-                            &sum_weights,
-                            &row[offset..],
-                            |f, site| match source.factors {
-                                RowFactors::Ordinary(_) => {
-                                    auxiliary::local_term(site, f, |i, j| row[stride * i + j])
-                                }
-                                RowFactors::Native(plan) => plan.fraction(f, site, row),
-                            },
-                        );
-                        let counts = match source.factors {
-                            RowFactors::Ordinary(_) => E::ExtensionPacking::zero(),
-                            RowFactors::Native(plan) => plan
-                                .sites
-                                .iter()
-                                .zip(&site_weights)
-                                .filter(|(site, _)| site.counted.is_some())
-                                .map(|(site, &weight)| {
-                                    weight * site.numerator.unsigned(&row[site.factors.clone()])
-                                })
-                                .sum(),
-                        };
-                        (residual, total + counts)
-                    };
-                    let (residual, total) = match &lookup.rows {
-                        Some(tracks) => tracks.round::<F>(&point[..bit], local_degree, relation),
-                        None => {
-                            let (stored, pad, read) = source.original_tracks(layout, chip.rows);
-                            CpuRowTracks::round_from::<F>(
-                                stored,
-                                &pad,
-                                read,
-                                &point[..bit],
-                                local_degree,
-                                relation,
-                            )
-                        }
-                    };
-                    auxiliary::add_source_round(
-                        &mut values,
-                        &residual[..=local_degree],
-                        &total[..=local_degree],
-                        target,
-                        *suffix,
-                        auxiliary::row_normalization(point.len(), chip.height),
-                    );
-                    (gate, values)
-                })
-                .collect::<Vec<_>>();
             let mut gate_rounds = Vec::with_capacity(chips.len());
-            for (gate, contribution) in messages {
-                gate_rounds.push(gate);
-                for (target, value) in values.iter_mut().zip(contribution) {
-                    *target += value;
+            for ((chip, plan), lookup) in chips.iter_mut().zip(plans.iter()).zip(lookup.iter()) {
+                let active = bit < chip.height;
+                if bit + 1 == chip.height {
+                    chip.prepare_gate(plan);
                 }
+                let gate = if active {
+                    chip.gate_round(plan, bit, &eq_table, target, inverse)
+                } else {
+                    vec![E::zero()]
+                };
+                let count = chip.count_values.as_ref().map(|_| {
+                    if active {
+                        chip.count_round(bit)
+                    } else {
+                        [chip.count_sum, E::zero()]
+                    }
+                });
+                mixer.add(
+                    &mut values,
+                    RowMessage { height: chip.height, gate: &gate, binding: None, count },
+                );
+                gate_rounds.push(gate);
+                let Some(lookup) = lookup else {
+                    continue;
+                };
+                if !active {
+                    let value =
+                        auxiliary::row_normalization::<E>(point.len(), bit) * lookup.initial;
+                    values.iter_mut().for_each(|v| *v += value);
+                    continue;
+                }
+                let source = lookup.auxiliary;
+                let layout = lookup.layout;
+                let local_degree =
+                    layout.batches.iter().map(auxiliary::Batch::row_degree).max().unwrap();
+                let offset = source.factors.forms().len();
+                let stride = layout.fingerprints() + 1;
+                let relation = |row: &[_]| {
+                    let (residual, total) = auxiliary::row_terms(
+                        layout,
+                        &lookup.weights,
+                        sum_weights,
+                        &row[offset..],
+                        |f, site| match source.factors {
+                            RowFactors::Ordinary(_) => {
+                                auxiliary::local_term(site, f, |i, j| row[stride * i + j])
+                            }
+                            RowFactors::Native(plan) => plan.fraction(f, site, row),
+                        },
+                    );
+                    let counts = match source.factors {
+                        RowFactors::Ordinary(_) => E::ExtensionPacking::zero(),
+                        RowFactors::Native(plan) => plan
+                            .sites
+                            .iter()
+                            .zip(&lookup.site_weights)
+                            .filter(|(site, _)| site.counted.is_some())
+                            .map(|(site, &weight)| {
+                                weight * site.numerator.unsigned(&row[site.factors.clone()])
+                            })
+                            .sum(),
+                    };
+                    (residual, total + counts)
+                };
+                let (residual, total) = match &lookup.rows {
+                    Some(tracks) => tracks.round::<F>(&point[..bit], local_degree, relation),
+                    None => {
+                        let (stored, pad, read) = source.original_tracks(layout, chip.rows);
+                        CpuRowTracks::round_from::<F>(
+                            stored,
+                            &pad,
+                            read,
+                            &point[..bit],
+                            local_degree,
+                            relation,
+                        )
+                    }
+                };
+                auxiliary::add_source_round(
+                    &mut values,
+                    &residual[..=local_degree],
+                    &total[..=local_degree],
+                    target,
+                    *suffix,
+                    auxiliary::row_normalization(point.len(), chip.height),
+                );
             }
             if let Some(linear) = linear {
                 linear.add_round(bit, &mut values);
@@ -602,7 +584,7 @@ pub fn prove_auxiliary_many<F: Field, E: ExtensionField<F>>(
         }
         let r = tape.sample();
         for (member, values, gate_rounds) in pending {
-            let (chips, plans, lookup, rounds, _, suffix, linear) = &mut states[member];
+            let (chips, plans, lookup, rounds, _, suffix, linear, _) = &mut states[member];
             rounds.accept(values, r);
             if let Some(linear) = linear {
                 linear.fold(bit, r);
@@ -638,7 +620,7 @@ pub fn prove_auxiliary_many<F: Field, E: ExtensionField<F>>(
     }
     Ok(states
         .into_iter()
-        .map(|(_, _, lookup, rounds, _, _, _)| {
+        .map(|(_, _, lookup, rounds, _, _, _, _)| {
             let (proof, point, endpoint) = rounds.finish();
             let inverses = lookup
                 .into_iter()
@@ -689,7 +671,7 @@ mod gate_beta_tests {
         assert_eq!(program.fingerprint_degree(), 1);
         let beta = E::from_base_fn(|i| F::from_canonical_usize(3 + 2 * i));
         let evaluate = |beta: E, coefficient: F| {
-            let plan = GatePlan::compile::<F>(&program, vec![E::one()], beta, &[], false);
+            let plan = GatePlan::compile::<F>(&program, &[E::one()], beta, &[], false);
             let layout = &plan.first_layout;
             let mut scratch = Scratch {
                 base: vec![F::zero(); layout.base_len],
@@ -769,9 +751,10 @@ mod gate_beta_tests {
             PaddingRow::Zero { width: 2 },
             16,
         );
-        let plan = GatePlan::compile::<F>(&program, vec![mix], E::zero(), &[], true);
+        let plan = GatePlan::compile::<F>(&program, &[mix], E::zero(), &[], true);
         let binding = Affine { constant: E::zero(), terms: Vec::new() };
-        let mut chip = RowChip::new(&program, &main, None, binding, Vec::new(), vec![mix]);
+        let weights = [mix];
+        let mut chip = RowChip::new(&program, &main, None, binding, Vec::new(), &weights);
         assert!(delayed_lift(program.gate_degree(), chip.height, plan.base_gates));
         chip.prepare_gate(&plan);
         chip.bind(3, past, true);

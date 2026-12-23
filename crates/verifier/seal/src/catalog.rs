@@ -15,7 +15,7 @@ use crate::{
 const MAGIC: &[u8; 8] = b"DT_AIR\0\0";
 const VERSION: u16 = 2;
 const CATALOG_CONTEXT: &str = "zkdtvm/seal-catalog";
-const MAX_PUBLIC_WIDTH: u8 = 101;
+const MAX_PUBLIC_WIDTH: u8 = crate::StatementSlots::<u8>::WIDTH as u8;
 
 #[cfg(all(test, feature = "catalog"))]
 #[test]
@@ -488,11 +488,10 @@ impl BakedCatalog {
         proof: &[u8],
         public_bytes: Option<&[u8]>,
     ) -> Result<VerifiedSeal, crate::VerifyError> {
-        let chips = self.chips.iter().map(BakedChip::chip).collect::<Vec<_>>();
         let catalog = SealCatalog {
             protocol_id: self.protocol_id,
             table_digest: self.table_digest,
-            chips: &chips,
+            chips: &self.chips,
         };
         verify_seal(&catalog, expected, proof, public_bytes)
     }

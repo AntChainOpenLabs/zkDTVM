@@ -1,9 +1,8 @@
 //! Instruction-ordered CPU shards and their shared Twist register file.
-use super::{
-    packet::{CommitPass, NativeSink, Registry, Sealed},
-    unit::Pending,
-};
+
+use super::{packet::CommitPass, unit::Pending};
 use crate::backend::CoreBackend;
+use aot::window::WindowBoundary;
 use p3_field::{AbstractField, PrimeField32};
 use prover_core::{
     engine::{
@@ -16,23 +15,92 @@ use prover_core::{
     schema::manifest::{profile::Profile, MemberDescription, MemberKind, SourceDescription},
     AirSet, Chip,
 };
-use rv32::{native_record::CpuStepRecord, witness::Rv32DeviceWitness};
-use rv32_air::cpu::{self, NAME, PUBLIC_WIDTH};
+use rv64::{
+    native_record::CpuStepRecord,
+    semantics,
+    syscalls::SyscallCode,
+    witness::{CpuWitnessSpec, DeviceWitness, ReplayBuffer},
+    ArchitecturalRegister, Image, Operands,
+};
+use rv64_air::cpu::{
+    self,
+    record::Record,
+    witness::{Fact, MainFact},
+    NAME, PUBLIC_WIDTH,
+};
 use std::sync::{Arc, Mutex};
 
-fn make_cut(step: u32, microstep: bool, regs: &[u32; 32]) -> twist::Cut<F> {
+fn window_cut(step: u32, registers: &[u64; twist::REGISTERS]) -> twist::Cut<F> {
     twist::Cut {
         step: [F::from_canonical_u16(step as u16), F::from_canonical_u16((step >> 16) as u16)],
-        microstep: F::from_bool(microstep),
-        words: regs
-            .map(|w| [F::from_canonical_u16(w as u16), F::from_canonical_u16((w >> 16) as u16)]),
+        microstep: F::zero(),
+        words: registers
+            .map(|word| std::array::from_fn(|i| F::from_canonical_u16((word >> (16 * i)) as u16))),
     }
 }
 
-pub(super) fn full_clock_range(rows: usize, first: u32, end: u32) -> bool {
+pub(super) fn full_clock_range(rows: usize, first_step: u32, end_step: u32) -> bool {
     rows.is_power_of_two()
-        && end < cpu::FULL_CLOCK_LIMIT
-        && first.checked_add(rows as u32) == Some(end)
+        && end_step < cpu::FULL_CLOCK_LIMIT
+        && first_step.checked_add(rows as u32) == Some(end_step)
+}
+
+/// Replay stores the old destination and the input operands. Reconstruct the
+/// writeback before the AIR writer checks the instruction and its successor.
+fn replay_fact(image: &Image, record: &CpuStepRecord) -> Result<Fact, &'static str> {
+    let CpuStepRecord { pc_and_micro, step, lhs, rhs_or_before, old: mut previous_register } =
+        *record;
+    let pc = pc_and_micro & !1;
+    let offset = pc.checked_sub(image.pc_base).ok_or("RV64 CPU below ROM")?;
+    if pc & 3 != 0 {
+        return Err("unaligned RV64 CPU PC");
+    }
+    let instruction = *image.instructions.get(offset as usize / 4).ok_or("RV64 CPU outside ROM")?;
+    if pc_and_micro & 1 != 0 {
+        return Ok(Fact::U256Micro { pc, step, values: [lhs, rhs_or_before] });
+    }
+
+    let mut memory_before = None;
+    let writeback =
+        |destination, value| if destination == ArchitecturalRegister::X0 { 0 } else { value };
+    let after = match instruction.operands {
+        Operands::Binary { destination, .. } => {
+            writeback(destination, semantics::alu(instruction.kind, lhs, rhs_or_before))
+        }
+        Operands::Load { destination, .. } => {
+            memory_before = Some(rhs_or_before);
+            let address = semantics::decoded::memory_address(instruction, lhs)
+                .ok_or("invalid RV64 load address")?;
+            writeback(destination, semantics::load(instruction.kind, address, rhs_or_before))
+        }
+        Operands::Store { .. } => {
+            memory_before = Some(rhs_or_before);
+            previous_register
+        }
+        Operands::Branch { .. } => previous_register,
+        Operands::Jump { destination, .. } => writeback(destination, u64::from(pc) + 4),
+        Operands::PcRelative { destination, .. } => writeback(destination, lhs),
+        Operands::GuestCall => {
+            // HINT_LEN packs the signed result above the selector. A missing
+            // input frame returns all 64 bits set.
+            let length = (previous_register >> 32) as u32;
+            previous_register = u64::from(previous_register as u32);
+            if previous_register == SyscallCode::HINT_LEN as u64 {
+                semantics::sext(length)
+            } else {
+                previous_register
+            }
+        }
+        _ => return Err("nonexecuting RV64 CPU opcode"),
+    };
+    Ok(Fact::Main(MainFact {
+        instruction,
+        pc,
+        step,
+        reads: [lhs, rhs_or_before, previous_register],
+        after,
+        memory_before,
+    }))
 }
 
 pub struct CpuKeys<P = ProvingKey<S>> {
@@ -65,20 +133,15 @@ impl CpuKeys {
         packet: &CpuPacket<B::Witness>,
         backend: &B,
         pass: CommitPass,
-        device_bytes: Option<&<B::Witness as Rv32DeviceWitness>::ByteCounts>,
+        device_bytes: Option<&<B::Witness as DeviceWitness>::ByteCounts>,
     ) -> Result<Pending<B>, &'static str> {
-        let mut spec = cpu::device_witness_spec(
-            packet.pc_base,
-            packet.end_pc,
-            &packet.initial,
-            &packet.final_,
-        );
-        // Each synthetic row is paid by a nonadvancing head. Exact cuts and
-        // a full domain therefore select the clock-free layout without a new scan.
-        let (name, height) = packet.shape(&spec);
-        let full = name == cpu::FULL_NAME;
-        spec.full = u32::from(full);
-        let shapes = [(name.to_string(), height)];
+        let spec = &packet.spec;
+        let (name, height) = packet.main_shape();
+        if height > self.log_capacity {
+            return Err("CPU capacity exceeded");
+        }
+        let full = spec.full != 0;
+        let shapes = [(name.clone(), height)];
         let mut pending = Pending::commit(
             Profile::Cpu,
             packet.ordinal,
@@ -88,41 +151,38 @@ impl CpuKeys {
             backend,
             pass,
             |_| {
-                if let Some((rom, program_counts)) = &packet.device {
-                    let counts = pass.collects_bytes().then_some(program_counts);
-                    let (widths, padding) = if full {
-                        (cpu::full_storage_widths(), vec![F::zero(); cpu::FULL_WIDTH])
-                    } else {
-                        (cpu::storage_widths(), cpu::padding_cut(packet.end_pc, &packet.final_))
-                    };
-                    let trace = backend.cpu_witness(
-                        rom,
-                        &packet.records,
-                        &spec,
-                        widths,
-                        padding,
-                        counts,
-                        device_bytes,
-                    )?;
-                    let start_pc = packet.pc_base + 4 * packet.records[0].pc_idx;
-                    let public =
-                        cpu::public_cuts(start_pc, packet.end_pc, &packet.initial, &packet.final_)?;
-                    return Ok((vec![(name.to_string(), trace)], public.to_vec(), None));
-                }
-                let rec = cpu::Record::trace(
-                    &packet.records,
-                    &packet.rom,
-                    packet.pc_base,
-                    packet.end_pc,
+                let public = cpu::public_cuts(
+                    packet.records[0].pc_and_micro,
+                    spec.end_pc,
                     &packet.initial,
                     &packet.final_,
-                    full,
                 )?;
-                Ok((
-                    vec![(name.to_string(), rec.main.into())],
-                    rec.public.to_vec(),
-                    Some(rec.bytes),
-                ))
+                let Some((rom, program_counts)) = &packet.device else {
+                    let facts = packet.records.iter().map(|row| replay_fact(&packet.rom, row));
+                    let record = Record::trace_iter(facts, &public)?;
+                    return Ok((
+                        vec![(name, record.main.into())],
+                        public.to_vec(),
+                        Some(record.bytes),
+                    ));
+                };
+                let padding = if full || packet.records.len().is_power_of_two() {
+                    vec![F::zero(); if full { cpu::FULL_WIDTH } else { cpu::WIDTH }]
+                } else {
+                    Fact::Padding { pc: spec.end_pc, step: spec.end_step, previous_active: false }
+                        .main_row::<F>(false, &mut Vec::new())?
+                        .to_vec()
+                };
+                let trace = backend.cpu_witness(
+                    rom,
+                    &packet.records,
+                    spec,
+                    cpu::storage_widths(full),
+                    padding,
+                    pass.collects_bytes().then_some(program_counts),
+                    device_bytes,
+                )?;
+                Ok((vec![(name, trace)], public.to_vec(), None))
             },
         )?;
         pending.register_cuts = Some([packet.initial.clone(), packet.final_.clone()]);
@@ -206,94 +266,177 @@ impl<P> CpuKeys<P> {
     }
 }
 
-pub struct CpuPacket<W: Rv32DeviceWitness> {
+pub struct CpuPacket<W: DeviceWitness> {
     pub ordinal: u64,
-    pub records: Vec<CpuStepRecord>,
+    pub records: ReplayBuffer<CpuStepRecord>,
     pub initial: twist::Cut<F>,
     pub final_: twist::Cut<F>,
-    rom: Arc<[cpu::RomRow]>,
+    rom: Arc<Image>,
     device: Option<(W::CpuRom, W::ProgramCounts)>,
-    pub pc_base: u32,
-    pub end_pc: u32,
+    spec: CpuWitnessSpec,
     payload: Mutex<Payload>,
 }
 
-impl<W: Rv32DeviceWitness> CpuPacket<W> {
-    fn shape(&self, spec: &rv32::witness::CpuWitnessSpec) -> (&'static str, usize) {
-        let count = self.records.len();
-        let full = self.initial.microstep == F::zero()
-            && self.final_.microstep == F::zero()
-            && full_clock_range(count, spec.first_step, spec.end_step);
-        (if full { cpu::FULL_NAME } else { NAME }, count.next_power_of_two().ilog2() as usize)
+pub struct CpuBuilder<W: DeviceWitness> {
+    pub rom: Arc<Image>,
+    pub device: Option<(W::CpuRom, W::ProgramCounts)>,
+}
+
+impl<W: DeviceWitness> CpuBuilder<W> {
+    pub fn submit_window(
+        &self,
+        ordinal: usize,
+        records: ReplayBuffer<CpuStepRecord>,
+        start: WindowBoundary,
+        end: WindowBoundary,
+        mut payload: Payload,
+    ) -> Result<CpuPacket<W>, String> {
+        let rows = records.len();
+        let first = records.first().ok_or("empty RV64 CPU packet")?;
+        if u64::from(first.pc_and_micro) != start.pc
+            || first.step != start.step
+            || end.step <= start.step
+            || (end.step - start.step) as usize > rows
+        {
+            return Err("invalid RV64 CPU packet boundary".into());
+        }
+        payload.ensure(records.capacity() * size_of::<CpuStepRecord>())?;
+        let initial = window_cut(start.step, &start.registers);
+        let final_ = window_cut(end.step, &end.registers);
+        let spec = CpuWitnessSpec {
+            pc_base: self.rom.pc_base,
+            end_pc: u32::try_from(end.pc).map_err(|_| "RV64 end PC outside ROM")?,
+            first_step: start.step,
+            end_step: end.step,
+            u256_code: SyscallCode::U256XU2048_MUL as u32,
+            full: u32::from(full_clock_range(rows, start.step, end.step)),
+        };
+        Ok(CpuPacket {
+            ordinal: ordinal as u64,
+            records,
+            initial,
+            final_,
+            rom: self.rom.clone(),
+            device: self.device.clone(),
+            spec,
+            payload: Mutex::new(payload),
+        })
+    }
+}
+
+impl<W: DeviceWitness> CpuPacket<W> {
+    pub fn main_shape(&self) -> (String, usize) {
+        let name = if self.spec.full != 0 { cpu::FULL_NAME } else { NAME };
+        (name.to_owned(), self.records.len().next_power_of_two().ilog2() as usize)
     }
 
-    pub(super) fn main_shape(&self) -> (String, usize) {
-        let spec = cpu::device_witness_spec(self.pc_base, self.end_pc, &self.initial, &self.final_);
-        let (name, height) = self.shape(&spec);
-        (name.to_owned(), height)
-    }
-
-    pub(super) fn transfer(&self, ingress: &Arc<Ingress>) -> Result<(), String> {
+    pub fn transfer(&self, ingress: &Arc<Ingress>) -> Result<(), String> {
         self.payload.lock().unwrap().transfer(ingress)
     }
 
-    pub(super) fn retire_ingress(&self) -> Result<(), String> {
+    pub fn retire_ingress(&self) -> Result<(), String> {
         self.payload.lock().unwrap().retire_ingress()
     }
 }
 
-/// Whole-request instruction-ordered CPU shard builder.
-pub struct CpuBuilder<W: Rv32DeviceWitness> {
-    rom: Arc<[cpu::RomRow]>,
-    device: Option<(W::CpuRom, W::ProgramCounts)>,
-    pc_base: u32,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rv64::{Inst, Opcode};
 
-impl<W: Rv32DeviceWitness> CpuBuilder<W> {
-    pub fn new(
-        rom: Arc<[cpu::RomRow]>,
-        pc_base: u32,
-        device: Option<(W::CpuRom, W::ProgramCounts)>,
-    ) -> Self {
-        Self { rom, device, pc_base }
+    const PC: u32 = 0x20_0800;
+
+    #[test]
+    fn host_replay_preserves_hint_and_microstep() {
+        let call = Inst::new(Opcode::ECALL, 0, 0, 0, false, false);
+        let code = SyscallCode::U256XU2048_MUL as u32;
+        let select = Inst::new(Opcode::ADD, 5, 0, code, false, true);
+        let image = Image::new(vec![call, select, call], PC, PC);
+        let hint = CpuStepRecord {
+            pc_and_micro: PC,
+            step: 65535,
+            lhs: 0x1_0000_8004,
+            rhs_or_before: 0x2_0000_1004,
+            old: SyscallCode::HINT_LEN as u64 | (u64::from(u32::MAX) << 32),
+        };
+        let Fact::Main(fact) = replay_fact(&image, &hint).unwrap() else { unreachable!() };
+        assert_eq!(fact.reads[2], SyscallCode::HINT_LEN as u64);
+        assert_eq!(fact.after, u64::MAX);
+        let set_selector = CpuStepRecord {
+            pc_and_micro: PC + 4,
+            step: 65536,
+            lhs: 0,
+            rhs_or_before: u64::from(code),
+            old: fact.after,
+        };
+        let primary =
+            CpuStepRecord { pc_and_micro: PC + 8, step: 65537, old: u64::from(code), ..hint };
+        let micro = CpuStepRecord {
+            pc_and_micro: primary.pc_and_micro | 1,
+            step: primary.step,
+            lhs: 0x3_0000_4004,
+            rhs_or_before: 0x4_0000_2004,
+            old: 0,
+        };
+        let mut regs = [0; 32];
+        regs[5] = fact.reads[2];
+        regs[10..14].copy_from_slice(&[
+            hint.lhs,
+            hint.rhs_or_before,
+            micro.lhs,
+            micro.rhs_or_before,
+        ]);
+        let start = window_cut(hint.step, &regs);
+        regs[5] = u64::from(code);
+        let end = window_cut(primary.step + 1, &regs);
+        let public = cpu::public_cuts(PC, PC + 12, &start, &end).unwrap();
+        let trace = |rows: &[CpuStepRecord]| {
+            Record::trace_iter(rows.iter().map(|r| replay_fact(&image, r)), &public)
+        };
+        let tail = trace(&[hint, set_selector, primary, micro]).unwrap();
+        assert_eq!(tail.main.width(), cpu::WIDTH);
+        assert_eq!(tail.main.height(), 4);
+        assert!(trace(&[hint, set_selector, primary]).is_err());
+        assert!(trace(&[hint, set_selector, micro, primary]).is_err());
     }
 
-    pub(super) fn device_program_counts(&self) -> Option<&W::ProgramCounts> {
-        self.device.as_ref().map(|(_, counts)| counts)
-    }
-
-    pub(super) fn submit_window(
-        &self,
-        ordinal: usize,
-        records: Vec<CpuStepRecord>,
-        start: aot::window::WindowBoundary,
-        end: aot::window::WindowBoundary,
-        mut payload: Payload,
-        program_counts: &mut [u32],
-        registry: &Registry,
-        emit: &mut impl NativeSink<Witness = W>,
-    ) -> Result<(), String> {
-        if self.device.is_none() {
-            for record in &records {
-                if !record.is_micro() {
-                    program_counts[record.pc_idx as usize] += 1;
-                }
-            }
+    #[test]
+    fn host_replay_loads_above_four_gib_and_discards_x0() {
+        let image = Image::new(
+            vec![
+                Inst::new(Opcode::LB, 3, 6, u32::MAX, false, true),
+                Inst::new(Opcode::ADD, 0, 3, 1, false, true),
+            ],
+            PC,
+            PC,
+        );
+        let load = CpuStepRecord {
+            pc_and_micro: PC,
+            step: 1,
+            lhs: 0x1_0000_0008,
+            rhs_or_before: 0x8000_0000_0000_0000,
+            old: 0,
+        };
+        let add = CpuStepRecord {
+            pc_and_micro: PC + 4,
+            step: 2,
+            lhs: (-128i64) as u64,
+            rhs_or_before: 1,
+            old: 0,
+        };
+        let Fact::Main(fact) = replay_fact(&image, &load).unwrap() else { unreachable!() };
+        assert_eq!(fact.after, add.lhs);
+        let mut regs = [0; 32];
+        regs[6] = load.lhs;
+        let start = window_cut(1, &regs);
+        regs[3] = add.lhs;
+        let end = window_cut(3, &regs);
+        let public = cpu::public_cuts(PC, PC + 8, &start, &end).unwrap();
+        let full = Record::trace_iter([load, add].iter().map(|r| replay_fact(&image, r)), &public)
+            .unwrap();
+        assert_eq!(full.main.width(), cpu::FULL_WIDTH);
+        for pc_and_micro in [PC - 4, PC + 2, PC + 8] {
+            assert!(replay_fact(&image, &CpuStepRecord { pc_and_micro, ..load }).is_err());
         }
-        payload.ensure(records.capacity() * size_of::<CpuStepRecord>())?;
-        emit.submit(
-            registry,
-            Sealed::Cpu(CpuPacket {
-                ordinal: ordinal as u64,
-                records,
-                initial: make_cut(start.step, false, &start.registers),
-                final_: make_cut(end.step, false, &end.registers),
-                rom: Arc::clone(&self.rom),
-                device: self.device.clone(),
-                pc_base: self.pc_base,
-                end_pc: end.pc,
-                payload: Mutex::new(payload),
-            }),
-        )
     }
 }

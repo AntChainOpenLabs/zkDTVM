@@ -1,14 +1,6 @@
-// Derived from musl-libc memset commit 37e18b7bf307fa4a8c745feebfcba54a0ba74f30.
-// The RV32 body uses disjoint stores to avoid repeated memory trace events.
-// 
-// src/string/memset.c
-// 
-// This was compiled into assembly with:
-// 
-// clang-14 -target riscv32 -march=rv32im -O3 -S memset.c -nostdlib -fno-builtin -funroll-loops
-// 
-// and labels manually updated to not conflict.
-// 
+// RV64IM memset. Aligned doubleword stores and byte stores write each destination byte once.
+// Derived from musl's src/string/memset.c at commit 37e18b7bf307fa4a8c745feebfcba54a0ba74f30.
+//
 // musl as a whole is licensed under the following standard MIT license:
 // 
 // ----------------------------------------------------------------------
@@ -204,51 +196,59 @@
 // obstacle to adoption, that text has been removed.
 	.text
 	.attribute	4, 16
-	.attribute	5, "rv32im"
 	.file	"memset.s"
 	.globl	memset
 	.p2align	2
 	.type	memset,@function
 memset:
 	beqz	a2, .Lmemset_done
+	// Advance a3 to the next eight-byte boundary. Keep a0 for the return value.
 	mv	a3, a0
-	andi	a4, a3, 3
+	andi	a4, a3, 7
 	beqz	a4, .Lmemset_aligned
 .Lmemset_align:
 	sb	a1, 0(a3)
 	addi	a3, a3, 1
 	addi	a2, a2, -1
 	beqz	a2, .Lmemset_done
-	andi	a4, a3, 3
+	andi	a4, a3, 7
 	bnez	a4, .Lmemset_align
+
 .Lmemset_aligned:
-	li	a4, 4
+	li	a4, 8
 	bltu	a2, a4, .Lmemset_bytes
+	// Repeat the low byte of a1 across all eight bytes of each doubleword.
 	andi	a1, a1, 255
-	li	a4, 0x01010101
+	li	a4, 0x0101010101010101
+	.option	push
+	.option	arch, +m
 	mul	a1, a1, a4
-	li	a4, 32
+	.option	pop
+
+	li	a4, 64
 	bltu	a2, a4, .Lmemset_words
 .Lmemset_block:
-	sw	a1, 0(a3)
-	sw	a1, 4(a3)
-	sw	a1, 8(a3)
-	sw	a1, 12(a3)
-	sw	a1, 16(a3)
-	sw	a1, 20(a3)
-	sw	a1, 24(a3)
-	sw	a1, 28(a3)
-	addi	a2, a2, -32
-	addi	a3, a3, 32
+	sd	a1, 0(a3)
+	sd	a1, 8(a3)
+	sd	a1, 16(a3)
+	sd	a1, 24(a3)
+	sd	a1, 32(a3)
+	sd	a1, 40(a3)
+	sd	a1, 48(a3)
+	sd	a1, 56(a3)
+	addi	a2, a2, -64
+	addi	a3, a3, 64
 	bgeu	a2, a4, .Lmemset_block
+
 .Lmemset_words:
-	li	a4, 4
+	li	a4, 8
 	bltu	a2, a4, .Lmemset_bytes
 .Lmemset_word:
-	sw	a1, 0(a3)
-	addi	a3, a3, 4
-	addi	a2, a2, -4
+	sd	a1, 0(a3)
+	addi	a3, a3, 8
+	addi	a2, a2, -8
 	bgeu	a2, a4, .Lmemset_word
+
 .Lmemset_bytes:
 	beqz	a2, .Lmemset_done
 .Lmemset_byte:

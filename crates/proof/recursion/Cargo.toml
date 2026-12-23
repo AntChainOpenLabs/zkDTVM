@@ -19,8 +19,8 @@ derive = { workspace = true }
 blake3-air = { workspace = true }
 prover-core = { workspace = true }
 protocol = { workspace = true, features = ["p3", "serde"] }
-rv32-air = { workspace = true }
-rv32 = { workspace = true }
+rv64-air = { workspace = true }
+rv64 = { workspace = true }
 pcs = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 bincode = { workspace = true }

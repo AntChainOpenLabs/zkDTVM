@@ -91,15 +91,12 @@ fn open_original(
                 owner.open_rows(&unique, height, stream, pool)?.into_iter().unzip()
             } else {
                 let mut paths = cuda_kernels::ops::iopp::get_merkle_paths(
-                    &[tree],
+                    tree,
                     height as u32,
                     &unique.iter().map(|&q| q as u32).collect::<Vec<_>>(),
                     stream,
                     pool,
-                )?
-                .into_iter()
-                .map(|mut p| p.remove(0))
-                .collect::<Vec<_>>();
+                )?;
                 (read_device_rows(tree, &unique, &mut paths)?, paths)
             };
             let proof = open_whir::build_pruned_batch_proof_from_paths(&unique, &paths);

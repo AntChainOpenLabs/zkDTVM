@@ -81,7 +81,7 @@ pub fn aligned_borrow_derive(input: TokenStream) -> TokenStream {
         .into()
 }
 
-fn borrow_implementation(ast: &DeriveInput) -> syn::Result<impl ToTokens> {
+fn aligned_borrow_implementation(ast: &DeriveInput) -> syn::Result<impl ToTokens> {
     validate_column_repr(ast)?;
     let name = &ast.ident;
     let (type_generic, non_first_generics) = column_generics(ast)?;
@@ -89,10 +89,10 @@ fn borrow_implementation(ast: &DeriveInput) -> syn::Result<impl ToTokens> {
     // clause (`where T: Clone`)
     let (impl_generics, type_generics, where_clause) = ast.generics.split_for_impl();
 
-    let methods = quote! {
+    Ok(quote! {
         impl #impl_generics core::borrow::Borrow<#name #type_generics> for [#type_generic] #where_clause {
             fn borrow(&self) -> &#name #type_generics {
-                debug_assert_eq!(self.len(), ::core::mem::size_of::<#name<u8 #(, #non_first_generics)*>>());
+                debug_assert_eq!(self.len(), <#name #type_generics>::width());
                 let (prefix, shorts, _suffix) = unsafe { self.align_to::<#name #type_generics>() };
                 debug_assert!(prefix.is_empty(), "Alignment should match");
                 debug_assert_eq!(shorts.len(), 1);
@@ -102,16 +102,34 @@ fn borrow_implementation(ast: &DeriveInput) -> syn::Result<impl ToTokens> {
 
         impl #impl_generics core::borrow::BorrowMut<#name #type_generics> for [#type_generic] #where_clause {
             fn borrow_mut(&mut self) -> &mut #name #type_generics {
-                debug_assert_eq!(self.len(), ::core::mem::size_of::<#name<u8 #(, #non_first_generics)*>>());
+                debug_assert_eq!(self.len(), <#name #type_generics>::width());
                 let (prefix, shorts, _suffix) = unsafe { self.align_to_mut::<#name #type_generics>() };
                 debug_assert!(prefix.is_empty(), "Alignment should match");
                 debug_assert_eq!(shorts.len(), 1);
                 &mut shorts[0]
             }
         }
-    };
 
-    Ok(methods)
+        impl #impl_generics #name #type_generics #where_clause {
+            /// Number of contiguous column elements in this layout.
+            pub const fn width() -> usize {
+                ::core::mem::size_of::<#name<u8 #(, #non_first_generics)*>>()
+            }
+
+            #[inline]
+            /// Borrows this homogeneous column layout in declaration order.
+            pub fn as_slice(&self) -> &[#type_generic] {
+                debug_assert_eq!(core::mem::align_of::<#name #type_generics>(), core::mem::align_of::<#type_generic>());
+                debug_assert_eq!(::core::mem::size_of::<#name #type_generics>() % ::core::mem::size_of::<#type_generic>(), 0);
+                unsafe {
+                    core::slice::from_raw_parts(
+                        (self as *const Self).cast::<#type_generic>(),
+                        Self::width(),
+                    )
+                }
+            }
+        }
+    })
 }
 
 fn validate_column_repr(ast: &DeriveInput) -> syn::Result<()> {
@@ -119,20 +137,21 @@ fn validate_column_repr(ast: &DeriveInput) -> syn::Result<()> {
         return Err(syn::Error::new_spanned(ast, "column layouts must be structs"));
     }
     let mut stable = false;
-    for attr in ast.attrs.iter().filter(|attr| attr.path.is_ident("repr")) {
-        if let syn::Meta::List(repr) = attr.parse_meta()? {
-            for item in repr.nested {
+    for attr in ast.attrs.iter().filter(|attr| attr.path().is_ident("repr")) {
+        if let syn::Meta::List(repr) = &attr.meta {
+            let items = repr.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )?;
+            for item in items {
                 match item {
-                    syn::NestedMeta::Meta(syn::Meta::Path(path))
-                        if path.is_ident("C") || path.is_ident("transparent") =>
-                    {
-                        stable = true;
+                    syn::Meta::Path(path) if path.is_ident("C") || path.is_ident("transparent") => {
+                        stable = true
                     }
                     other => {
                         return Err(syn::Error::new_spanned(
                             other,
                             "column layouts support only repr(C) or repr(transparent)",
-                        ));
+                        ))
                     }
                 }
             }
@@ -264,33 +283,4 @@ mod column_repr_tests {
             assert_eq!(error.to_string(), expected);
         }
     }
-}
-
-fn aligned_borrow_implementation(ast: &DeriveInput) -> syn::Result<impl ToTokens> {
-    let borrow = borrow_implementation(ast)?;
-    let name = &ast.ident;
-    let (type_generic, non_first_generics) = column_generics(ast)?;
-    let (impl_generics, type_generics, where_clause) = ast.generics.split_for_impl();
-    let helpers = quote! {
-        impl #impl_generics #name #type_generics #where_clause {
-            /// Number of contiguous column elements in this layout.
-            pub const fn width() -> usize {
-                ::core::mem::size_of::<#name<u8 #(, #non_first_generics)*>>()
-            }
-
-            #[inline]
-            /// Borrows this homogeneous column layout in declaration order.
-            pub fn as_slice(&self) -> &[#type_generic] {
-                debug_assert_eq!(core::mem::align_of::<#name #type_generics>(), core::mem::align_of::<#type_generic>());
-                debug_assert_eq!(::core::mem::size_of::<#name #type_generics>() % ::core::mem::size_of::<#type_generic>(), 0);
-                unsafe {
-                    core::slice::from_raw_parts(
-                        (self as *const Self).cast::<#type_generic>(),
-                        Self::width(),
-                    )
-                }
-            }
-        }
-    };
-    Ok(quote! { #borrow #helpers })
 }

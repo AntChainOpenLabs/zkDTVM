@@ -23,7 +23,10 @@ pub const JUMPDEST_FSM_HEIGHT: usize = 14;
 impl Table {
     pub fn dimensions(self) -> Dimensions {
         match self {
-            Self::Byte => Dimensions { width: 24 + BYTE_XOR_SPLITS, height: 1 << 16 },
+            Self::Byte => Dimensions {
+                width: 24 + BYTE_XOR_SPLITS,
+                height: ::protocol::native_request::BYTE_ROWS,
+            },
             Self::Register => Dimensions { width: 1, height: 32 },
             Self::BlakeConstants => {
                 Dimensions { width: CONSTANT_PREP_WIDTH, height: CONSTANT_HEIGHT }

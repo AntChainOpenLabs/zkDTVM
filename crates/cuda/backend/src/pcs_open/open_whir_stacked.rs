@@ -1,6 +1,6 @@
 //! Product-owned stacked GPU opening schedule.
 //!
-//! `open_stacked_functional` binds the functional reduction before committing
+//! `pcs_open_functional_cuda` binds the functional reduction before committing
 //! the scalar IOPP and opening its query rounds.
 //!
 //! Retained reduction reads committed base SOA directly and materializes Ext
@@ -1317,32 +1317,13 @@ where
         .map_err(|_| "scalar driver device")?;
         use crate::pcs_open::open_whir::DeviceMultilinearPolynomial;
         use pcs::merkle::PrunedBatchProof;
-        let stack_height = 1usize << stack_log_height;
         let committed_groups = round_schedule.len();
 
         // current_polys[0]=combined_evals(device),[1]=eq(u)(device).u = reduction opening_point.
         let u_dev = host2device_ef_stacked(&u, stream, mem_pool)?;
-        let eq_dev = DeviceAllocation::<prover_core::Challenge>::alloc_async_from_pool(
-            stack_height,
-            stream.clone(),
-            mem_pool,
-        )
-        .map_err(|_| "stacked eq allocation")?;
-        unsafe {
-            cuda_kernels::ops::common::get_evals_serial_ext_cuda(
-                stack_height as u32,
-                stack_log_height as u32,
-                0,
-                u_dev.as_ptr() as *const std::ffi::c_void,
-                eq_dev.as_mut_ptr() as *mut std::ffi::c_void,
-                stream,
-                mem_pool,
-            )
-            .map_err(|_| "CUDA equality polynomial launch")?;
-        }
         let mut current_polys: [DeviceMultilinearPolynomial; 2] = [
             DeviceMultilinearPolynomial::new(combined_dev, stack_log_height),
-            DeviceMultilinearPolynomial::new(eq_dev, stack_log_height),
+            super::open_whir::equality_polynomial(stack_log_height, &u_dev, stream, mem_pool)?,
         ];
         let mut running_claim_host = running_claim;
         let scalar_scratch =
@@ -1559,6 +1540,9 @@ where
             )?;
             pruned_rounds.push((pruned_proof, opened_rows, slots));
         }
+
+        drop(iopp_trees);
+        drop(mirrors);
 
         // Assemble the WhirProof for the stacked round-IOPP route.
         let sumcheck_transcript = pcs::whir::sumcheck::SumcheckInstanceProof::new(sumcheck_polys);

@@ -43,7 +43,7 @@ impl XorByteBuses {
                     schema,
                 })
                 .to_vec(),
-            entries: 65536 * 3,
+            entries: XOR_ENTRIES * 3,
         }
     }
 
@@ -274,10 +274,11 @@ pub(crate) fn populate_rounds<F: Field>(
 
 /// Authenticated dense XOR table. The five fixed columns are (a,b,a^b,lo4,lo7);
 /// main columns are independent multiplicities for the three projections.
+const XOR_ENTRIES: usize = 1 << 16;
 pub const XOR_TABLE_LANES: usize = 8;
 pub const XOR_TABLE_WIDTH: usize = 3 * XOR_TABLE_LANES;
 pub const XOR_TABLE_PREP_WIDTH: usize = 5 * XOR_TABLE_LANES;
-pub const XOR_TABLE_HEIGHT: usize = 65536 / XOR_TABLE_LANES;
+pub const XOR_TABLE_HEIGHT: usize = XOR_ENTRIES / XOR_TABLE_LANES;
 
 #[derive(Debug, Clone, Copy)]
 pub struct XorByteTableAir {
@@ -325,7 +326,7 @@ impl<AB: NativeAirBuilder> NativeAir<AB> for XorByteTableAir {
 }
 
 pub fn xor_fixed_trace<F: Field>() -> RowMajorMatrix<F> {
-    let mut values = Vec::with_capacity(65536 * 5);
+    let mut values = Vec::with_capacity(XOR_TABLE_HEIGHT * XOR_TABLE_PREP_WIDTH);
     for a in 0..=255u8 {
         for b in 0..=255u8 {
             let z = a ^ b;
@@ -343,7 +344,7 @@ pub struct XorByteCounts {
 }
 impl Default for XorByteCounts {
     fn default() -> Self {
-        Self { counts: vec![[0; 3]; 65536] }
+        Self { counts: vec![[0; 3]; XOR_ENTRIES] }
     }
 }
 impl XorByteCounts {

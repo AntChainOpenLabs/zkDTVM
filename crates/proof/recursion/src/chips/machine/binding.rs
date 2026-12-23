@@ -60,15 +60,15 @@ impl BindingAir {
     fn pw(&self) -> usize {
         4 + 2 * self.operands()
     }
-    pub(super) fn bindings<'a>(&self, p: &'a Program) -> Vec<&'a crate::dsl::circuit::Binding> {
-        self.0
-            .iter()
-            .flat_map(|schema| {
-                p.bindings
-                    .iter()
-                    .filter(move |b| b.schema == schema.interaction_idx.0 && b.kind == self.1)
-            })
-            .collect()
+    pub(super) fn bindings<'a>(
+        &'a self,
+        p: &'a Program,
+    ) -> impl Iterator<Item = &'a crate::dsl::circuit::Binding> {
+        self.0.iter().flat_map(move |schema| {
+            p.bindings
+                .iter()
+                .filter(move |b| b.schema == schema.interaction_idx.0 && b.kind == self.1)
+        })
     }
     fn rows(&self, r: &VerifierRecord) -> usize {
         self.0
@@ -222,11 +222,11 @@ impl RecursionAirRows for BindingAir {
     }
 
     fn preprocessed_num_rows(&self, p: &VerifierProgram, _: usize) -> Option<usize> {
-        Some(self.bindings(p.arithmetic()).len().max(2).next_power_of_two())
+        Some(self.bindings(p.arithmetic()).count().max(2).next_power_of_two())
     }
 
     fn generate_preprocessed_trace(&self, p: &VerifierProgram) -> Option<CompressedMatrix<F>> {
-        let bindings = self.bindings(p.arithmetic());
+        let bindings = self.bindings(p.arithmetic()).collect::<Vec<_>>();
         let pw = self.pw();
         let mut values = vec![F::zero(); bindings.len() * pw];
         for (row, binding) in values.chunks_exact_mut(pw).zip(&bindings) {

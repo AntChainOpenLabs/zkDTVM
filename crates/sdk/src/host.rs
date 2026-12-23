@@ -4,35 +4,83 @@ use prover::{
     pipeline::{CpuApplication, Output},
     proof::SealProof,
 };
-use rv32::execution::{RunPolicy, RunRequest};
-use rv32_vm::{ExecutionConfig, FastInterpreter, Image};
+use rv64::execution::{HostServices, RunPolicy, RunRequest};
+use rv64_vm::{rv64::run_with_host, ExecutionConfig, Image, RunReport};
 
 use crate::{
-    CpuConfig, ExecutionError, Input, OutputHash, ProveError, ProverError, Receipt, SealKey,
+    config::ExecutionLimits, CpuConfig, ExecutionError, Input, OutputHash, ProveError, ProverError,
+    Receipt, SealKey,
 };
 
 /// Result of executing a guest without constructing a proof.
 #[derive(Clone, Debug)]
 pub struct ExecutionReport {
-    /// Guest instruction count reported by the interpreter.
+    /// Executed instructions including HALT. This runtime count is unauthenticated.
     pub cycles: u64,
-    /// Exit code supplied by the guest.
+    /// Zero on success. Nonzero HALT returns an execution error.
     pub exit_code: u32,
     /// Bytes written to the program's public output.
     pub public_output: Vec<u8>,
-    /// Interpreter counters, including syscall counts.
-    pub profile: rv32_vm::RunReport,
+    /// Digest committed by the guest. Compare it to the agreed hash of `public_output`.
+    pub committed_digest: [u8; 32],
+    /// Interpreter counters grouped by decoded opcode, so ADD includes ADDI,
+    /// LUI and basic FENCE. Memory counts final 8-byte RAM cells, including
+    /// preloaded cells and imports.
+    pub profile: RunReport,
 }
 
-/// Execute an RV32IM ELF with the interpreter's default policy.
+/// Interpret an RV64IM ELF and send guest diagnostics to debug-level tracing.
+///
+/// This uses the default run policy and ELF limits. The machine allows at most
+/// 4,294,967,294 instructions including HALT. For stricter instruction, ELF or
+/// I/O limits, constrain standalone runs externally or configure a CPU or CUDA
+/// prover with `with_cycle_limit`, `with_max_elf_words` and `with_io_limits`.
+/// The interpreter reports the guest commitment without choosing a hash.
 pub fn execute(elf: &[u8], input: Input) -> Result<ExecutionReport, ProveError> {
-    let image = Image::from_elf_bytes(elf).map_err(ExecutionError::from)?;
+    execute_with_host(elf, input, ExecutionConfig::default())
+}
+
+/// Interpret with the same limits as [`execute`] and send guest diagnostics to
+/// this writer. Both guest streams share one channel. Complete lines are sent
+/// during execution and a final fragment at HALT, including nonzero HALT.
+/// The guest must flush buffered stdout to deliver text without a newline.
+/// Public bytes remain separate in the report.
+pub fn execute_with_debug(
+    elf: &[u8],
+    input: Input,
+    writer: impl std::io::Write,
+) -> Result<ExecutionReport, ProveError> {
+    struct DebugOutput<W>(W);
+
+    impl<W: std::io::Write> HostServices for DebugOutput<W> {
+        type Error = std::io::Error;
+
+        fn write_stdout(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.write_all(bytes)
+        }
+
+        fn write_stderr(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.write_all(bytes)
+        }
+    }
+
+    execute_with_host(elf, input, DebugOutput(writer))
+}
+
+fn execute_with_host(
+    elf: &[u8],
+    input: Input,
+    host: impl HostServices<Error = std::io::Error>,
+) -> Result<ExecutionReport, ProveError> {
     let request = RunRequest { input: input.frames, policy: RunPolicy::default() };
-    let session = FastInterpreter::new(image, request, ExecutionConfig::default());
-    let (outcome, profile) = session.run().map_err(ExecutionError::from)?;
+    let (image, cells) = Image::from_rv64_elf_bytes(elf, CpuConfig::default().limits.max_elf_words)
+        .map_err(ExecutionError::from)?;
+    let (outcome, profile) =
+        run_with_host(&image, &cells, request, host).map_err(ExecutionError::from)?;
     Ok(ExecutionReport {
         cycles: outcome.cycles,
         exit_code: outcome.status.exit_code,
+        committed_digest: outcome.committed_digest_bytes(),
         public_output: outcome.public_output,
         profile,
     })
@@ -40,11 +88,14 @@ pub fn execute(elf: &[u8], input: Input) -> Result<ExecutionReport, ProveError> 
 
 /// Derive the trusted application key from the ELF and the output digest algorithm.
 pub fn derive_seal_key(elf: &[u8], output_hash: OutputHash) -> Result<SealKey, ProveError> {
-    let image =
-        Image::from_elf_bytes_with_max_words(elf, CpuConfig::default().limits.max_elf_words)
-            .map_err(|err| ProveError::Prepare(err.to_string()))?;
-    prover::application::derive_seal_key(image, OutputHash::Sha256.digest(elf), output_hash)
-        .map_err(ProveError::Prepare)
+    let (image, cells) = Image::from_rv64_elf_bytes(elf, CpuConfig::default().limits.max_elf_words)
+        .map_err(|err| ProveError::Prepare(err.to_string()))?;
+    prover::application::derive_seal_key(
+        (Arc::new(image), cells.into()),
+        OutputHash::Sha256.digest(elf),
+        output_hash,
+    )
+    .map_err(ProveError::Prepare)
 }
 
 /// Reusable local proving resources.
@@ -87,12 +138,12 @@ impl Prover {
         let elf_sha256 = OutputHash::Sha256.digest(elf);
         let (key, prepared) = match &self.backend {
             Backend::Cpu(config) => {
-                let image = Image::from_elf_bytes_with_max_words(elf, config.limits.max_elf_words)
+                let (image, cells) = Image::from_rv64_elf_bytes(elf, config.limits.max_elf_words)
                     .map_err(|err| ProveError::Prepare(err.to_string()))?;
                 let pk = CpuApplication::prepare_with_output_hash(
-                    Arc::new(image),
+                    (Arc::new(image), cells.into()),
                     elf_sha256,
-                    config.memory_gb(),
+                    config.try_memory_gb()?,
                     output_hash,
                 )
                 .map_err(ProveError::Prepare)?;
@@ -103,7 +154,7 @@ impl Prover {
                     pk
                 };
                 let key = pk.seal_key();
-                (key, Prepared::Cpu { pk: Arc::new(pk), config: config.clone() })
+                (key, Prepared::Cpu { pk: Arc::new(pk), limits: config.limits.clone() })
             }
             #[cfg(feature = "cuda")]
             Backend::Cuda(worker) => {
@@ -127,7 +178,7 @@ pub struct App {
 enum Prepared {
     Cpu {
         pk: Arc<CpuApplication>,
-        config: CpuConfig,
+        limits: ExecutionLimits,
     },
     #[cfg(feature = "cuda")]
     Cuda(Arc<crate::gpu::Slot>),
@@ -157,12 +208,8 @@ impl App {
         let started = Instant::now();
         let stdin = input.frames;
         match &self.prepared {
-            Prepared::Cpu { pk, config } => {
-                let context = ExecutionConfig {
-                    max_write_bytes: config.limits.max_write_bytes,
-                    remaining_write_bytes: config.limits.total_write_bytes,
-                };
-                let policy = RunPolicy { max_cycles: config.limits.max_cycles };
+            Prepared::Cpu { pk, limits } => {
+                let (context, policy) = limits.request();
                 let result = pk
                     .prove_seal_from(stdin, context, policy, started)
                     .map_err(ProverError::Generation)?;

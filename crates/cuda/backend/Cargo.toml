@@ -7,24 +7,25 @@ license = { workspace = true }
 edition.workspace = true
 
 [dependencies]
-rv32 = { workspace = true }
-cuda-kernels = { workspace = true, default-features = false }
+rv64 = { workspace = true, optional = true }
+cuda-kernels = { workspace = true, default-features = false, optional = true }
 blake3-air = { workspace = true, optional = true }
-prover-core = { workspace = true }
+prover-core = { workspace = true, optional = true }
 
-p3-field = { workspace = true }
-p3-util = { workspace = true }
-p3-matrix = { workspace = true }
-pcs = { workspace = true }
-rayon = { workspace = true }
+p3-field = { workspace = true, optional = true }
+p3-util = { workspace = true, optional = true }
+p3-matrix = { workspace = true, optional = true }
+pcs = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
 
-tracing = { workspace = true }
+tracing = { workspace = true, optional = true }
 
 [features]
 default = []
-cuda = ["cuda-kernels/cuda", "dep:blake3-air"]
+cuda = ["dep:rv64", "dep:prover-core", "dep:p3-field", "dep:p3-util", "dep:p3-matrix", "dep:pcs", "dep:rayon", "dep:tracing", "dep:cuda-kernels", "cuda-kernels/cuda", "dep:blake3-air"]
 
 [dev-dependencies]
+rv64-air = { workspace = true }
 p3-dft = { workspace = true }
 rand = { workspace = true }
 rand_core = "0.6"

@@ -1,0 +1,15 @@
+**
+!Cargo.toml
+!Cargo.lock
+!LICENSE-*
+!crates/
+!crates/**
+!examples/
+!examples/**
+!xtask/
+!xtask/**
+**/.git
+**/target
+**/*.elf
+**/.env*
+**/.DS_Store

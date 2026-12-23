@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     env, fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -8,16 +9,18 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use cargo_metadata::camino::Utf8PathBuf;
+use cargo_metadata::{camino::Utf8PathBuf, PackageId};
 use sha2::{Digest, Sha256};
 
-use crate::{BuildArgs, WarningLevel, HELPER_TARGET_SUBDIR};
+use crate::{
+    build::{hash_file, sha256},
+    BuildArgs, HELPER_TARGET_SUBDIR,
+};
 
 use super::utils::{command_output, get_rust_compiler_flags};
 
-const TARGET_ENV_SUFFIX: &str = "riscv32im_risc0_zkvm_elf";
-const TARGET_CFLAGS: &str =
-    "--target=riscv32-unknown-none-elf -march=rv32im -mabi=ilp32 -D__ILP32__";
+const TARGET_ENV_SUFFIX: &str = "riscv64im_antchain_zkvm_elf";
+const TARGET_CFLAGS: &str = "--target=riscv64-unknown-none-elf -march=rv64im -mabi=lp64";
 
 fn toolchain_command(args: &[&str]) -> Command {
     let mut command = Command::new("rustup");
@@ -31,6 +34,7 @@ fn component_is_installed(installed: &str, component: &str) -> bool {
 
 fn ensure_toolchain() -> Result<()> {
     let available = toolchain_command(&["run", super::TOOLCHAIN_NAME, "rustc", "--version"])
+        .stdout(std::process::Stdio::null())
         .status()
         .context("rustup is required to install the upstream zkVM Rust toolchain")?
         .success();
@@ -43,6 +47,7 @@ fn ensure_toolchain() -> Result<()> {
             "--profile",
             "minimal",
         ])
+        .stdout(std::io::stderr())
         .status()
         .context("failed to install the upstream zkVM Rust toolchain")?;
         if !status.success() {
@@ -73,7 +78,7 @@ fn ensure_build_components(install: bool) -> Result<()> {
         anyhow::ensure!(install, "missing Rust components: {}", missing.join(", "));
         let mut command =
             toolchain_command(&["component", "add", "--toolchain", super::TOOLCHAIN_NAME]);
-        command.args(&missing);
+        command.args(&missing).stdout(std::io::stderr());
         let status = command.status().context("failed to install Rust toolchain components")?;
         if !status.success() {
             anyhow::bail!("failed to install Rust components: {}", missing.join(", "));
@@ -126,27 +131,38 @@ pub(crate) struct GuestClang {
 static RUSTC_WRAPPER: OnceLock<(PathBuf, [u8; 32])> = OnceLock::new();
 static RUSTC_WRAPPER_BUILD: Mutex<()> = Mutex::new(());
 
+fn executable(path: &Path) -> bool {
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: name is a live, NUL-terminated pathname.
+    unsafe { libc::access(name.as_ptr(), libc::X_OK) == 0 }
+}
+
 fn path_binary(name: &str, path: &std::ffi::OsStr) -> Result<PathBuf> {
     env::split_paths(path)
         .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-        .with_context(|| format!("required tool {name} was not found in PATH"))?
-        .canonicalize()
-        .with_context(|| format!("resolve tool {name} from PATH"))
+        .find(|candidate| candidate.is_file() && executable(candidate))
+        .with_context(|| format!("required executable {name} was not found in PATH"))
 }
 
 pub(crate) fn resolve_guest_clang() -> Result<GuestClang> {
-    let clang = if let Some(path) = env::var_os("ZKDTVM_GUEST_CLANG").filter(|v| !v.is_empty()) {
-        PathBuf::from(path).canonicalize().context("resolve ZKDTVM_GUEST_CLANG")?
-    } else {
-        path_binary("clang", &env::var_os("PATH").context("PATH is not set")?)?
-    };
+    if let Some(path) = env::var_os("ZKDTVM_GUEST_CLANG") {
+        return inspect_clang(Path::new(&path))
+            .with_context(|| format!("ZKDTVM_GUEST_CLANG={path:?}"));
+    }
+    let path = path_binary("clang", &env::var_os("PATH").context("PATH is not set")?)?;
+    inspect_clang(&path)
+}
+
+fn inspect_clang(path: &Path) -> Result<GuestClang> {
+    let clang = path.canonicalize()?;
     let mut command = Command::new(&clang);
     command.arg("--version");
     let version = command_output(command, "guest clang --version")?;
     let major = version.split("clang version ").nth(1).and_then(|v| v.split('.').next());
     anyhow::ensure!(major == Some("14"), "guest builds require Clang 14, got {version:?}");
-    let sha256 = format!("{:x}", Sha256::digest(fs::read(&clang)?));
+    let sha256 = format!("{:x}", sha256(&clang)?);
     let cache_key =
         format!("{:x}", Sha256::digest(format!("{}\n{version}\n{sha256}", clang.display())));
     Ok(GuestClang { path: clang, version, sha256, cache_key })
@@ -160,7 +176,7 @@ fn verify_private_wrapper(path: &Path, expected_hash: &[u8; 32]) -> Result<()> {
     if metadata.permissions().mode() & 0o077 != 0 {
         anyhow::bail!("rustc wrapper permissions are not private");
     }
-    let actual = Sha256::digest(fs::read(path)?);
+    let actual = sha256(path)?;
     if actual[..] != expected_hash[..] {
         anyhow::bail!("rustc wrapper changed after its private atomic build");
     }
@@ -240,14 +256,14 @@ fn build_private_rustc_wrapper(
     let mut identity = Sha256::new();
     const WRAPPER_SOURCE: &str = include_str!("../rustc_wrapper_bin.rs");
     identity.update(WRAPPER_SOURCE.as_bytes());
-    identity.update(fs::read(rustc)?);
+    hash_file(&mut identity, rustc)?;
     identity.update(rustc_version.as_bytes());
     let identity = format!("{:x}", identity.finalize());
 
     let cache_dir = private_wrapper_cache_dir()?;
     let rustc_wrapper = cache_dir.join(format!("zkdtvm-rustc-wrapper-{identity}"));
     if rustc_wrapper.exists() {
-        let digest: [u8; 32] = Sha256::digest(fs::read(&rustc_wrapper)?).into();
+        let digest: [u8; 32] = sha256(&rustc_wrapper)?.into();
         verify_private_wrapper(&rustc_wrapper, &digest)?;
         RUSTC_WRAPPER
             .set((rustc_wrapper.clone(), digest))
@@ -280,6 +296,7 @@ fn build_private_rustc_wrapper(
         .arg(format!("{}=/dtvm/rust-toolchain", rustc_sysroot.display()))
         .arg("-o")
         .arg(&temporary)
+        .stdout(std::io::stderr())
         .status()
         .context("failed to compile deterministic rustc wrapper")?;
     if !status.success() {
@@ -287,7 +304,7 @@ fn build_private_rustc_wrapper(
     }
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o700))?;
     fs::rename(&temporary, &rustc_wrapper)?;
-    let digest: [u8; 32] = Sha256::digest(fs::read(&rustc_wrapper)?).into();
+    let digest: [u8; 32] = sha256(&rustc_wrapper)?.into();
     verify_private_wrapper(&rustc_wrapper, &digest)?;
     RUSTC_WRAPPER
         .set((rustc_wrapper.clone(), digest))
@@ -343,9 +360,17 @@ pub(crate) fn pinned_metadata(
     let mut command = cargo_metadata::MetadataCommand::new();
     command
         .cargo_path(&rust.cargo)
-        .manifest_path(manifest_path.as_ref())
         .env("RUSTC", &rust.rustc)
         .env("RUSTUP_TOOLCHAIN", super::TOOLCHAIN_NAME);
+    Ok((locked_metadata(command, manifest_path.as_ref(), args)?, rust))
+}
+
+fn locked_metadata(
+    mut command: cargo_metadata::MetadataCommand,
+    manifest_path: &Path,
+    args: &BuildArgs,
+) -> Result<cargo_metadata::Metadata> {
+    command.manifest_path(manifest_path);
     if let Some(directory) = &args.workspace_target_directory {
         command.env("CARGO_TARGET_DIR", directory);
     }
@@ -371,21 +396,106 @@ pub(crate) fn pinned_metadata(
         .lines()
         .find(|line| line.starts_with('{'))
         .context("guest cargo metadata did not return JSON")?;
-    Ok((cargo_metadata::MetadataCommand::parse(json)?, rust))
+    Ok(cargo_metadata::MetadataCommand::parse(json)?)
 }
 
-pub(crate) fn remapped_rustflags(
+pub(crate) struct GuestCompilation<'a> {
+    pub rustflags: String,
+    pub packages: HashSet<&'a PackageId>,
+    pub reachable: HashSet<&'a PackageId>,
+}
+
+pub(crate) fn guest_compilation<'a>(
     args: &BuildArgs,
-    metadata: &cargo_metadata::Metadata,
+    metadata: &'a cargo_metadata::Metadata,
     sysroot: &Path,
-) -> Result<String> {
+) -> Result<GuestCompilation<'a>> {
+    let home = dirs::home_dir();
+    let cargo_home = env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|path| path.join(".cargo")));
+    let rustup_home = env::var_os("RUSTUP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|path| path.join(".rustup")));
+    guest_compilation_with_homes(args, metadata, sysroot, cargo_home, rustup_home)
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return path.to_path_buf();
+        };
+        cursor = parent;
+        if let Ok(mut canonical) = cursor.canonicalize() {
+            for component in tail.into_iter().rev() {
+                canonical.push(component);
+            }
+            return canonical;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn virtual_order(stable: &str) -> (u8, usize, &str) {
+    let tier = if stable == "/dtvm/cargo-home" || stable == "/dtvm/rustup-home" {
+        0
+    } else if stable == "/dtvm/rust-toolchain" {
+        1
+    } else if stable.starts_with("/dtvm/cargo-sources/") {
+        2
+    } else if stable.starts_with("/dtvm/path-deps/") {
+        3
+    } else if stable.starts_with("/zkdtvm/workspace") {
+        4
+    } else if stable == "/dtvm/target" {
+        5
+    } else {
+        6
+    };
+    let depth = if tier == 4 { Path::new(stable).components().count() } else { 0 };
+    (tier, depth, stable)
+}
+
+fn emit_remap(
+    index: usize,
+    roots: &[(String, PathBuf)],
+    visited: &mut [bool],
+    ordered: &mut Vec<usize>,
+) {
+    if visited[index] {
+        return;
+    }
+    visited[index] = true;
+    for (candidate, (_, parent_root)) in roots.iter().enumerate() {
+        if candidate != index && !visited[candidate] && roots[index].1.starts_with(parent_root) {
+            emit_remap(candidate, roots, visited, ordered);
+        }
+    }
+    ordered.push(index);
+}
+
+fn guest_compilation_with_homes<'a>(
+    args: &BuildArgs,
+    metadata: &'a cargo_metadata::Metadata,
+    sysroot: &Path,
+    cargo_home: Option<PathBuf>,
+    rustup_home: Option<PathBuf>,
+) -> Result<GuestCompilation<'a>> {
     let mut flags = get_rust_compiler_flags(args)?;
     // Cargo metadata covers the entire workspace. Unrelated host packages must not grow
     // the guest's encoded flags past the OS environment-string limit.
     let resolve = metadata.resolve.as_ref().context("guest metadata has no dependency graph")?;
     let nodes: HashMap<_, _> = resolve.nodes.iter().map(|node| (&node.id, node)).collect();
-    let mut pending = if args.packages.is_empty() {
-        metadata.workspace_default_members.iter().collect::<Vec<_>>()
+    let packages: HashSet<_> = if args.packages.is_empty() {
+        metadata.workspace_default_members.iter().collect()
     } else {
         args.packages
             .iter()
@@ -396,15 +506,18 @@ pub(crate) fn remapped_rustflags(
                 anyhow::ensure!(matches.next().is_none(), "package name {name} is ambiguous");
                 Ok(&package.id)
             })
-            .collect::<Result<Vec<_>>>()?
+            .collect::<Result<_>>()?
     };
-    let mut selected = HashSet::new();
+    let mut pending = packages.iter().copied().collect::<Vec<_>>();
+    let mut reachable = HashSet::new();
     while let Some(id) = pending.pop() {
-        if !selected.insert(id) {
+        if !reachable.insert(id) {
             continue;
         }
-        let node =
-            nodes.get(id).with_context(|| format!("missing dependency graph node for {id}"))?;
+        let node = nodes
+            .get(id)
+            .copied()
+            .with_context(|| format!("missing dependency graph node for {id}"))?;
         pending.extend(node.deps.iter().filter_map(|dependency| {
             dependency
                 .dep_kinds
@@ -415,7 +528,7 @@ pub(crate) fn remapped_rustflags(
     }
     if metadata.packages.iter().any(|package| {
         package.name == "zkdtvm-guest"
-            && selected.contains(&package.id)
+            && reachable.contains(&package.id)
             && nodes[&package.id].features.iter().any(|feature| feature == "memory-precompiles")
     }) {
         // The guest target links through rust-lld directly.
@@ -427,24 +540,15 @@ pub(crate) fn remapped_rustflags(
     // remapped.  Since `target_directory` follows an outer `CARGO_TARGET_DIR`, omitting this
     // mapping makes otherwise identical checkouts produce different dependency metadata and,
     // transitively, different linked ELFs.
-    let target_root = metadata.target_directory.as_std_path();
-    flags.push('\x1f');
-    flags.push_str("--remap-path-prefix");
-    flags.push('\x1f');
-    flags.push_str(&format!("{}=/dtvm/target", target_root.display()));
-    let mut roots = vec![("/dtvm/rust-toolchain".to_owned(), sysroot.to_path_buf())];
-    let home = dirs::home_dir();
-    let cargo_home = env::var_os("CARGO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|path| path.join(".cargo")));
-    let rustup_home = env::var_os("RUSTUP_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|path| path.join(".rustup")));
+    let workspace_root = canonicalize_best_effort(metadata.workspace_root.as_std_path());
+    let target_root = canonicalize_best_effort(metadata.target_directory.as_std_path());
+    let mut roots = vec![
+        ("/dtvm/rust-toolchain".to_owned(), canonicalize_best_effort(sysroot)),
+        ("/dtvm/target".to_owned(), target_root),
+    ];
     for (path, stable) in [(cargo_home, "/dtvm/cargo-home"), (rustup_home, "/dtvm/rustup-home")] {
         if let Some(path) = path {
-            roots.push((stable.to_owned(), path));
+            roots.push((stable.to_owned(), canonicalize_best_effort(&path)));
         }
     }
     let shared_workspace = args.workspace_target_directory.is_some();
@@ -455,12 +559,11 @@ pub(crate) fn remapped_rustflags(
             if package.source.is_some() {
                 return None;
             }
-        } else if !selected.contains(&package.id) {
+        } else if !reachable.contains(&package.id) {
             return None;
         }
         let root = package.manifest_path.parent()?.as_std_path().canonicalize().ok()?;
-        let stable = if let Ok(relative) = root.strip_prefix(metadata.workspace_root.as_std_path())
-        {
+        let stable = if let Ok(relative) = root.strip_prefix(&workspace_root) {
             format!("/zkdtvm/workspace/{}", relative.display())
         } else if let Some(source) = &package.source {
             let digest = format!("{:x}", Sha256::digest(source.to_string().as_bytes()));
@@ -471,22 +574,29 @@ pub(crate) fn remapped_rustflags(
         Some((stable, root))
     }));
     roots.sort_by(|left, right| {
-        right.1.components().count().cmp(&left.1.components().count()).then(left.0.cmp(&right.0))
+        left.1
+            .cmp(&right.1)
+            .then_with(|| Reverse(virtual_order(&left.0)).cmp(&Reverse(virtual_order(&right.0))))
     });
     roots.dedup_by(|left, right| left.1 == right.1);
-    for (stable, root) in roots {
+    roots.sort_by(|left, right| virtual_order(&left.0).cmp(&virtual_order(&right.0)));
+    let mut visited = vec![false; roots.len()];
+    let mut ordered = Vec::with_capacity(roots.len());
+    for index in 0..roots.len() {
+        emit_remap(index, &roots, &mut visited, &mut ordered);
+    }
+    for index in ordered {
+        let (stable, root) = &roots[index];
         flags.push('\x1f');
         flags.push_str("--remap-path-prefix");
         flags.push('\x1f');
         flags.push_str(&format!("{}={stable}", root.display()));
     }
-    Ok(flags)
+    Ok(GuestCompilation { rustflags: flags, packages, reachable })
 }
 
 /// Get the command to build the program locally.
-#[allow(clippy::print_stdout)] // Cargo reads the build-script directive from stdout.
 pub(crate) fn create_local_command(
-    args: &BuildArgs,
     program_dir: &Utf8PathBuf,
     program_metadata: &cargo_metadata::Metadata,
     tools: &ToolchainPaths,
@@ -497,11 +607,6 @@ pub(crate) fn create_local_command(
     let canonicalized_program_dir = program_dir
         .canonicalize()
         .with_context(|| format!("failed to canonicalize program directory {program_dir}"))?;
-
-    let version = tools.rustc_verbose.lines().next().unwrap_or_default();
-    if matches!(args.warning_level, WarningLevel::All) && std::env::var_os("OUT_DIR").is_some() {
-        println!("cargo:warning=rustc +{} --version: {}", super::TOOLCHAIN_NAME, version);
-    }
 
     // Remove host wrappers, linkers, compiler flags and Cargo config environment before setting
     // the complete guest toolchain. This keeps production builds independent of the caller shell.
@@ -516,6 +621,8 @@ pub(crate) fn create_local_command(
             || key.starts_with("CC_")
             || key.starts_with("AR_")
             || key.starts_with("CFLAGS_")
+            || key.starts_with("CXX_")
+            || key.starts_with("CXXFLAGS_")
         {
             command.env_remove(name);
         }
@@ -561,10 +668,44 @@ pub(crate) fn create_local_command(
 mod tests {
     use std::{
         fs,
+        os::unix::fs::symlink,
+        path::Path,
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use super::pinned_metadata;
+    use super::{guest_compilation_with_homes, locked_metadata, TempDirGuard};
+
+    fn redact_remaps(flags: &str) -> Vec<String> {
+        let mut sanitized = Vec::new();
+        let mut redact_next = false;
+        for flag in flags.split('\x1f') {
+            if redact_next {
+                redact_next = false;
+                if let Some((_, destination)) = flag.split_once('=') {
+                    sanitized.push(format!("<redacted>={destination}"));
+                } else {
+                    sanitized.push(flag.to_owned());
+                }
+                continue;
+            }
+            if flag == "--remap-path-prefix" {
+                redact_next = true;
+            }
+            sanitized.push(flag.to_owned());
+        }
+        sanitized
+    }
+
+    #[test]
+    fn clang_search_skips_non_executable_files() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = root.path().join("tools");
+        fs::create_dir(&tools).unwrap();
+        fs::write(root.path().join("clang"), "").unwrap();
+        symlink("/bin/sh", tools.join("clang")).unwrap();
+        let path = std::env::join_paths([root.path(), &tools]).unwrap();
+        assert_eq!(super::path_binary("clang", &path).unwrap(), tools.join("clang"));
+    }
 
     #[test]
     fn preseeded_wrapper_directory_is_rejected() {
@@ -585,7 +726,8 @@ mod tests {
             root.join("Cargo.toml"),
             "[workspace]\nresolver='2'\n\
              members=['guest','shared','leaf','build-helper','dev-only','unused/*']\n\
-             default-members=['guest']\n",
+             default-members=['guest']\n\
+             [patch.crates-io]\nleaf={path='leaf'}\n",
         )
         .unwrap();
         let package = |directory: &str, name: &str, dependencies: &str| {
@@ -603,12 +745,13 @@ mod tests {
         package(
             "guest",
             "guest",
-            "[dependencies]\nrenamed={package='shared',path='../shared'}\n\
+            "build='tools/prepare.rs'\n[dependencies]\nrenamed={package='shared',path='../shared'}\n\
              [build-dependencies]\nbuild-helper={path='../build-helper'}\n\
              [dev-dependencies]\ndev-only={path='../dev-only'}\n",
         );
-        fs::write(root.join("guest/build.rs"), "fn main() {}\n").unwrap();
-        package("shared", "shared", "[dependencies]\nleaf={path='../leaf'}\n");
+        fs::create_dir(root.join("guest/tools")).unwrap();
+        fs::write(root.join("guest/tools/prepare.rs"), "fn main() {}\n").unwrap();
+        package("shared", "shared", "[dependencies]\nleaf='=0.1.0'\n");
         for name in ["leaf", "build-helper", "dev-only"] {
             package(name, name, "");
         }
@@ -622,7 +765,20 @@ mod tests {
             .exec()
             .unwrap();
         let args = crate::BuildArgs { packages: vec!["guest".to_owned()], ..Default::default() };
-        let flags = super::remapped_rustflags(&args, &metadata, &root.join("sysroot")).unwrap();
+        let sysroot = root.join("sysroot");
+        let compilation = super::guest_compilation(&args, &metadata, &sysroot).unwrap();
+        let flags = compilation.rustflags;
+        let watched = crate::build::guest_inputs(&metadata, &compilation.reachable);
+        for name in ["guest", "shared", "leaf", "build-helper"] {
+            assert!(watched.contains(&metadata.workspace_root.join(name).join("Cargo.toml")));
+        }
+        let unused = metadata.workspace_root.join("unused");
+        assert!(!watched.iter().any(|path| path.starts_with(&unused)));
+        assert!(watched.contains(&metadata.workspace_root.join("Cargo.toml")));
+        assert!(watched.contains(&metadata.workspace_root.join("Cargo.lock")));
+        assert!(watched.contains(&metadata.workspace_root.join("leaf/src")));
+        assert!(watched.contains(&metadata.workspace_root.join("guest/tools/prepare.rs")));
+        assert!(!watched.contains(&metadata.workspace_root.join("dev-only/Cargo.toml")));
         assert!(flags.len() < 128 * 1024);
         for name in ["guest", "shared", "leaf", "build-helper"] {
             let mapping = format!(
@@ -636,14 +792,13 @@ mod tests {
         assert!(flags.contains("=/dtvm/target"));
         assert!(flags.contains("=/dtvm/rust-toolchain"));
         let defaults =
-            super::remapped_rustflags(&Default::default(), &metadata, &root.join("sysroot"))
-                .unwrap();
+            super::guest_compilation(&Default::default(), &metadata, &sysroot).unwrap().rustflags;
         assert_eq!(flags, defaults);
         let all = crate::BuildArgs {
             packages: metadata.packages.iter().map(|package| package.name.clone()).collect(),
             ..Default::default()
         };
-        let wide_flags = super::remapped_rustflags(&all, &metadata, &root.join("sysroot")).unwrap();
+        let wide_flags = super::guest_compilation(&all, &metadata, &sysroot).unwrap().rustflags;
         assert!(
             wide_flags.len() > 128 * 1024,
             "fixture must reproduce the full-workspace flag overflow"
@@ -657,8 +812,9 @@ mod tests {
             .exec()
             .unwrap();
         let member_flags =
-            super::remapped_rustflags(&Default::default(), &member_metadata, &root.join("sysroot"))
-                .unwrap();
+            super::guest_compilation(&Default::default(), &member_metadata, &sysroot)
+                .unwrap()
+                .rustflags;
         assert!(member_flags.contains("=/zkdtvm/workspace/shared"));
         assert!(member_flags.contains("=/zkdtvm/workspace/leaf"));
         assert!(!member_flags.contains("=/zkdtvm/workspace/guest"));
@@ -670,22 +826,176 @@ mod tests {
     fn locked_metadata_rejects_manifest_lock_mismatch_without_rewriting_lock() {
         let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("zkdtvm-build-locked-{unique}"));
+        let _cleanup = TempDirGuard(root.clone());
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(
             root.join("Cargo.toml"),
             "[package]\nname='locked-negative'\nversion='0.0.0'\nedition='2021'\n\
-             [dependencies]\nserde='1'\n",
+             [dependencies]\nlocal={path='local'}\n",
         )
         .unwrap();
         fs::write(root.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+        fs::create_dir_all(root.join("local/src")).unwrap();
+        fs::write(root.join("local/src/lib.rs"), "").unwrap();
+        fs::write(
+            root.join("local/Cargo.toml"),
+            "[package]\nname='local'\nversion='0.0.0'\nedition='2021'\n",
+        )
+        .unwrap();
         let lock = root.join("Cargo.lock");
         fs::write(&lock, "version = 3\n").unwrap();
         let before = fs::read(&lock).unwrap();
 
-        let result = pinned_metadata(root.join("Cargo.toml"), &Default::default());
-        assert!(result.is_err());
+        let Err(err) = locked_metadata(
+            cargo_metadata::MetadataCommand::new(),
+            &root.join("Cargo.toml"),
+            &Default::default(),
+        ) else {
+            panic!("stale Cargo.lock must be rejected under --locked");
+        };
+        let Some(cargo_metadata::Error::CargoMetadata { stderr }) =
+            err.downcast_ref::<cargo_metadata::Error>()
+        else {
+            panic!("expected cargo_metadata::Error::CargoMetadata, got: {err:#}");
+        };
+        assert!(
+            stderr.contains("--locked")
+                && stderr.contains("lock file")
+                && stderr.contains("update"),
+            "unexpected cargo metadata --locked stderr: {stderr}"
+        );
         assert_eq!(fs::read(&lock).unwrap(), before);
+    }
 
-        fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn remapped_rustflags_order_is_depth_and_symlink_invariant_with_parent_before_child() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("zkdtvm-build-remap-order-{unique}"));
+        let _cleanup = TempDirGuard(root.clone());
+
+        let cargo_home = root.join("cargo-home");
+        let rustup_home = root.join("rustup-home");
+        let sysroot = rustup_home.join("toolchains/nightly-2026-06-30-host");
+        let ext_crate = cargo_home.join("registry/src/mirror-1234/ext-crate-0.1.0");
+        fs::create_dir_all(&sysroot).unwrap();
+        fs::create_dir_all(ext_crate.join("src")).unwrap();
+        fs::write(
+            ext_crate.join("Cargo.toml"),
+            "[package]\nname='ext-crate'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fs::write(ext_crate.join("src/lib.rs"), "").unwrap();
+
+        let create_workspace = |ws: &Path| {
+            fs::create_dir_all(ws.join("src")).unwrap();
+            fs::create_dir_all(ws.join("nested/leaf/src")).unwrap();
+            fs::write(
+                ws.join("Cargo.toml"),
+                format!(
+                    "[package]\nname='guest-root'\nversion='0.1.0'\nedition='2021'\n\
+                     [dependencies]\nleaf={{path='nested/leaf'}}\next-crate={{path='{}'}}\n\
+                     [workspace]\nresolver='2'\nmembers=['nested/leaf']\n",
+                    ext_crate.display()
+                ),
+            )
+            .unwrap();
+            fs::write(ws.join("src/lib.rs"), "").unwrap();
+            fs::write(
+                ws.join("nested/leaf/Cargo.toml"),
+                "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .unwrap();
+            fs::write(ws.join("nested/leaf/src/lib.rs"), "").unwrap();
+        };
+
+        let shallow_ws = root.join("a/ws");
+        let deep_ws = root.join("x/y/z/ws");
+        let symlink_parent = root.join("link");
+        let symlink_ws = symlink_parent.join("ws");
+        create_workspace(&shallow_ws);
+        create_workspace(&deep_ws);
+        fs::create_dir_all(&symlink_parent).unwrap();
+        symlink(&shallow_ws, &symlink_ws).unwrap();
+
+        let load_metadata_with_registry_source = |ws: &Path| {
+            let output = cargo_metadata::MetadataCommand::new()
+                .manifest_path(ws.join("Cargo.toml"))
+                .other_options(vec!["--offline".to_owned()])
+                .cargo_command()
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let json = String::from_utf8(output.stdout).unwrap();
+            let ext_pos = json.find("\"name\":\"ext-crate\"").expect("ext-crate in metadata");
+            let null_rel =
+                json[ext_pos..].find("\"source\":null").expect("ext-crate null source field");
+            let null_start = ext_pos + null_rel;
+            let patched = format!(
+                "{}\"source\":\"registry+https://github.com/rust-lang/crates.io-index\"{}",
+                &json[..null_start],
+                &json[null_start + "\"source\":null".len()..]
+            );
+            let metadata = cargo_metadata::MetadataCommand::parse(&patched).unwrap();
+            assert!(
+                metadata.packages.iter().any(|p| p.name == "ext-crate" && p.source.is_some()),
+                "patched metadata must classify ext-crate as registry source"
+            );
+            metadata
+        };
+
+        let args =
+            crate::BuildArgs { packages: vec!["guest-root".to_owned()], ..Default::default() };
+        let shallow_flags = guest_compilation_with_homes(
+            &args,
+            &load_metadata_with_registry_source(&shallow_ws),
+            &sysroot,
+            Some(cargo_home.clone()),
+            Some(rustup_home.clone()),
+        )
+        .unwrap()
+        .rustflags;
+        let deep_flags = guest_compilation_with_homes(
+            &args,
+            &load_metadata_with_registry_source(&deep_ws),
+            &sysroot,
+            Some(cargo_home.clone()),
+            Some(rustup_home.clone()),
+        )
+        .unwrap()
+        .rustflags;
+        let symlink_flags = guest_compilation_with_homes(
+            &args,
+            &load_metadata_with_registry_source(&symlink_ws),
+            &sysroot,
+            Some(cargo_home),
+            Some(rustup_home),
+        )
+        .unwrap()
+        .rustflags;
+
+        let shallow_redacted = redact_remaps(&shallow_flags);
+        let deep_redacted = redact_remaps(&deep_flags);
+        let symlink_redacted = redact_remaps(&symlink_flags);
+        assert_eq!(shallow_redacted, deep_redacted);
+        assert_eq!(shallow_redacted, symlink_redacted);
+        assert!(
+            !symlink_redacted.iter().any(|flag| flag.contains("/dtvm/path-deps/")),
+            "symlinked workspace members must stay under /zkdtvm/workspace: {symlink_redacted:?}"
+        );
+
+        let pos = |needle: &str| {
+            shallow_redacted
+                .iter()
+                .position(|flag| flag.starts_with(needle))
+                .unwrap_or_else(|| panic!("missing remap {needle} in {shallow_redacted:?}"))
+        };
+        assert!(pos("<redacted>=/dtvm/rustup-home") < pos("<redacted>=/dtvm/rust-toolchain"));
+        assert!(
+            pos("<redacted>=/dtvm/cargo-home") < pos("<redacted>=/dtvm/cargo-sources/ext-crate-")
+        );
+        assert!(
+            pos("<redacted>=/zkdtvm/workspace/") < pos("<redacted>=/zkdtvm/workspace/nested/leaf")
+        );
+        assert!(pos("<redacted>=/zkdtvm/workspace/") < pos("<redacted>=/dtvm/target"));
     }
 }

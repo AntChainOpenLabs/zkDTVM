@@ -1,22 +1,40 @@
 name: Release build and guest checks
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  pull_request:
 permissions:
   contents: read
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       ZKDTVM_GUEST_CLANG: /usr/bin/clang-14
     steps:
-      - name: Check out the public release
-        run: git clone --depth 1 --branch v1.0.0-alpha https://github.com/AntChainOpenLabs/zkDTVM.git .
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require a protected release ref for device acceptance
+        if: github.event_name == 'workflow_dispatch' && !github.ref_protected
+        run: |
+          echo "Select a protected release ref to run device acceptance." >&2
+          exit 1
+      - name: Check the source distribution
+        run: |
+          bash scripts/release-source.sh "$RUNNER_TEMP/zkdtvm.tar"
+          mkdir "$RUNNER_TEMP/source"
+          tar xf "$RUNNER_TEMP/zkdtvm.tar" -C "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          for workspace in . tests/e2e tests/guests benches/host benches/guests examples/fibonacci/program examples/batch-settlement/program examples/tendermint/program; do
+            cargo metadata --manifest-path "$workspace/Cargo.toml" --locked --format-version 1 > /dev/null
+          done
       - name: Install guest compiler
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y clang-14
       - name: Build host CLI and verifier
         run: |
+          cargo xtask check
           cargo build --release --locked -p zkdtvm-cli -p zkdtvm-verify
           cargo test --release --locked -p zkdtvm-verifier --lib
           echo "$PWD/target/release" >> "$GITHUB_PATH"
@@ -31,3 +49,165 @@ jobs:
       - name: Build the batch settlement guest
         working-directory: examples/batch-settlement/program
         run: zkdtvm build --elf-name settlement.elf --output-directory "$RUNNER_TEMP/guest"
+      - name: Check native RV64 execution
+        run: |
+          cmake -S crates/runtime/aot/native -B build/aot -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/aot --parallel 2
+          export PATH="$PWD/build/aot:$PATH"
+          (cd examples/fibonacci/program && zkdtvm build --elf-name fibonacci.elf --output-directory ../elf)
+          cargo run --release --locked -p fibonacci-host --features aot --bin fibonacci-aot -- 100
+          zkdtvm execute --elf examples/fibonacci/elf/fibonacci.elf --u32 100 --public-out "$RUNNER_TEMP/fib.bin"
+          python3 examples/fibonacci/expected.py 100 | cmp - "$RUNNER_TEMP/fib.bin"
+
+  release-cpu:
+    if: github.event_name == 'workflow_dispatch' && github.ref_protected
+    needs: linux
+    environment: release
+    runs-on: [self-hosted, linux, x64, large-memory]
+    timeout-minutes: 120
+    env:
+      ZKDTVM_GUEST_CLANG: /usr/bin/clang-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Exercise the archived release
+        run: |
+          set -eo pipefail
+          RELEASE_TREE=$(bash scripts/release-source.sh "$RUNNER_TEMP/zkdtvm.tar")
+          mkdir "$RUNNER_TEMP/source"
+          tar xf "$RUNNER_TEMP/zkdtvm.tar" -C "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/host"
+          export ZKDTVM_BUILD_CACHE_DIR="$RUNNER_TEMP/guest-cache"
+          export ZKDTVM_AOT_CACHE_DIR="$RUNNER_TEMP/aot"
+          cargo build --release --locked -p zkdtvm-cli -p zkdtvm-verify -p prover --bin zkdtvm --bin zkdtvm-verify --bin inspect-witness
+          cmake -S crates/runtime/aot/native -B build/aot -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/aot --target rv64tox86 --parallel 2
+          export PATH="$CARGO_TARGET_DIR/release:$PWD/build/aot:$PATH"
+          zkdtvm setup
+          python3 scripts/release-guests.py build "$RUNNER_TEMP/guests" "$RUNNER_TEMP/release.json" --tree "$RELEASE_TREE"
+          mkdir -p "$RUNNER_TEMP/rebuild/deeper/source"
+          tar xf "$RUNNER_TEMP/zkdtvm.tar" -C "$RUNNER_TEMP/rebuild/deeper/source"
+          (
+            cd "$RUNNER_TEMP/rebuild/deeper/source"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/rebuild-target"
+            export ZKDTVM_BUILD_CACHE_DIR="$RUNNER_TEMP/rebuild-cache"
+            python3 scripts/release-guests.py build "$RUNNER_TEMP/rebuilt" "$RUNNER_TEMP/rebuilt.json" --tree "$RELEASE_TREE"
+            python3 scripts/release-guests.py verify "$RUNNER_TEMP/rebuilt" "$RUNNER_TEMP/release.json" --tree "$RELEASE_TREE"
+          )
+          cmp "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/rebuilt.json"
+          diff -rq "$RUNNER_TEMP/guests" "$RUNNER_TEMP/rebuilt"
+          cp "$RUNNER_TEMP/guests/minimal" "$RUNNER_TEMP/original"
+          printf x >> "$RUNNER_TEMP/guests/minimal"
+          if python3 scripts/release-guests.py verify "$RUNNER_TEMP/guests" "$RUNNER_TEMP/release.json" --tree "$RELEASE_TREE"; then
+            echo "An altered guest passed verification" >&2
+            exit 1
+          fi
+          mv "$RUNNER_TEMP/original" "$RUNNER_TEMP/guests/minimal"
+          export ZKDTVM_PREBUILT_ELF_DIR="$RUNNER_TEMP/guests"
+          source scripts/require-passed-tests.sh
+          LOG_DIR="$RUNNER_TEMP"
+          cargo test --release --locked --manifest-path tests/e2e/Cargo.toml \
+            --test execution --test cpu_seal -- --format pretty --color never 2>&1 | tee "$LOG_DIR/cpu-e2e.log"
+          require_passed_tests "$LOG_DIR/cpu-e2e.log" ordinary_guest_execution_and_precompiles \
+            frames_and_successive_windows_match_the_reference_output \
+            settlement_executes_all_four_syscalls \
+            tendermint_accepts_update_and_rejects_mismatches \
+            cpu_proving_and_key_only_agree_for_each_output_hash
+          cargo test --release --locked -p zkdtvm-cli --test guest \
+            -- --ignored --format pretty --color never 2>&1 | tee "$LOG_DIR/cli-guest.log"
+          require_passed_tests "$LOG_DIR/cli-guest.log" program_key_stdout_is_a_single_readable_key \
+            execute_keeps_diagnostics_and_failed_output_separate
+          elf="$ZKDTVM_PREBUILT_ELF_DIR/minimal"
+          zkdtvm execute --elf "$elf" --public-out "$RUNNER_TEMP/minimal.bin"
+          inspect-witness "$elf" "$RUNNER_TEMP/capture.json"
+          RV64_TEST_ELF="$elf" cargo test --release --locked -p rv64 --test elf64 -- --ignored \
+            --format pretty --color never 2>&1 | tee "$LOG_DIR/loader.log"
+          require_passed_tests "$LOG_DIR/loader.log" decode_guest_image
+          unset ZKDTVM_TEST_AOT_INPUT
+          ZKDTVM_TEST_AOT_ELF="$elf" cargo test --release --locked -p aot --test rv64 --test window \
+            -- --include-ignored --test-threads=1 --format pretty --color never 2>&1 | tee "$LOG_DIR/aot.log"
+          require_passed_tests "$LOG_DIR/aot.log" real_elf_matches_interpreter native::replay_native_window
+          cargo xtask seal-modes
+          cargo xtask verify-wasm
+          python3 -c 'import json,sys,pathlib; pathlib.Path(sys.argv[2]).write_bytes(bytes.fromhex(json.load(open(sys.argv[1]))["guests"]["minimal"]["seal_key"]))' "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/minimal.id"
+          for mode in direct single pair multi; do
+            result="$CARGO_TARGET_DIR/seal-modes/$mode"
+            cmp "$RUNNER_TEMP/minimal.id" "$result/application.id"
+            zkdtvm-verify "$RUNNER_TEMP/minimal.id" "$result/proof.seal" "$RUNNER_TEMP/minimal.bin"
+          done
+      - name: Retain guest identities and binaries for device verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-guests
+          path: |
+            ${{ runner.temp }}/release.json
+            ${{ runner.temp }}/guests
+
+  cuda:
+    if: github.event_name == 'workflow_dispatch' && github.ref_protected
+    needs: release-cpu
+    environment: release
+    runs-on: [self-hosted, linux, x64, dual-cuda]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-guests
+          path: ${{ runner.temp }}/artifacts
+      - name: Check all guest identities and verify minimal and hash on one and two GPUs
+        run: |
+          set -eo pipefail
+          cmake -S crates/runtime/aot/native -B build/aot -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/aot --target rv64tox86 --parallel 2
+          cargo build --release --locked -p zkdtvm-cli --bin zkdtvm
+          export PATH="$PWD/target/release:$PWD/build/aot:$PATH"
+          export ZKDTVM_AOT_CACHE_DIR="$RUNNER_TEMP/aot"
+          export ZKDTVM_PREBUILT_ELF_DIR="$RUNNER_TEMP/artifacts/guests"
+          RELEASE_TREE=$(bash scripts/release-source.sh --tree)
+          python3 scripts/release-guests.py verify "$ZKDTVM_PREBUILT_ELF_DIR" "$RUNNER_TEMP/artifacts/release.json" --tree "$RELEASE_TREE"
+          cargo check --release --locked -p fibonacci-host --features cuda --bin fibonacci-gpu
+          cargo check --release --locked -p sdk-workflows --features cuda --bin local_gpu
+          cargo check --release --locked -p batch-settlement-host --features cuda --bin batch-gpu
+          source scripts/require-passed-tests.sh
+          LOG_DIR="$RUNNER_TEMP"
+          cargo test --release --locked -p cuda-backend --features cuda --lib device::witness::cpu_tests:: \
+            -- --include-ignored --test-threads=1 --format pretty --color never 2>&1 | tee "$LOG_DIR/cuda-witness.log"
+          require_passed_tests "$LOG_DIR/cuda-witness.log" \
+            device::witness::cpu_tests::prefetch_reservations_share_capacity \
+            device::witness::cpu_tests::cpu_fetch_bounds \
+            device::witness::cpu_tests::cpu_columns_and_byte_counts \
+            device::witness::cpu_tests::foreign_program_counts
+          cargo test --release --locked -p cuda-backend --features cuda --lib twist::tests:: \
+            -- --test-threads=1 --format pretty --color never 2>&1 | tee "$LOG_DIR/cuda-twist.log"
+          require_passed_tests "$LOG_DIR/cuda-twist.log" \
+            twist::tests::packed_twist_matches_original \
+            twist::tests::packed_twist_offset_padding_and_distinct_members \
+            twist::tests::packed_twist_minimum_gpu_height \
+            twist::tests::packed_twist_eight_row_boundary
+          cargo test --release --locked -p zkdtvm --features cuda --test blake2f_gpu_parity \
+            -- --format pretty --color never 2>&1 | tee "$LOG_DIR/cuda-parity.log"
+          require_passed_tests "$LOG_DIR/cuda-parity.log" blake2f_gpu_witness_matches_cpu_byte_for_byte
+          for devices in 0 0,1; do
+            log="$LOG_DIR/cuda-seal-$devices.log"
+            ZKDTVM_TEST_CUDA_DEVICES="$devices" cargo test --release --locked \
+              --manifest-path tests/e2e/Cargo.toml --features cuda --test cuda_seal \
+              -- --format pretty --color never 2>&1 | tee "$log"
+            require_passed_tests "$log" cuda_proving_uses_the_cpu_derived_key
+          done
+          cargo test --release --locked -p zkdtvm --features cuda --test cpu_modes high_pc_and_sparse_memory \
+            -- --ignored --exact --format pretty --color never 2>&1 | tee "$LOG_DIR/cuda-high-pc.log"
+          require_passed_tests "$LOG_DIR/cuda-high-pc.log" high_pc_and_sparse_memory

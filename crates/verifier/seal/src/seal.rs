@@ -194,7 +194,7 @@ impl SealModeVk {
 pub(crate) struct SealCatalog<'a> {
     pub protocol_id: Digest,
     pub table_digest: Digest,
-    pub chips: &'a [Chip<'a>],
+    pub chips: &'a [crate::catalog::BakedChip],
 }
 
 /// Fields authenticated by successful Seal verification.
@@ -410,14 +410,14 @@ pub(crate) fn verify_seal(
     {
         return Err(VerifyError::Shape.into());
     }
-    let authorize = |id: u8, mask: &mut u64| -> Result<&Chip<'_>, VerifyError> {
+    let authorize = |id: u8, mask: &mut u64| -> Result<Chip<'_>, VerifyError> {
         let rank = allowed.binary_search(&id).map_err(|_| VerifyError::Shape)?;
         let bit = 1u64 << rank;
         if *mask & bit != 0 {
             return Err(VerifyError::Shape);
         }
         *mask |= bit;
-        Ok(&catalog.chips[usize::from(id)])
+        Ok(catalog.chips[usize::from(id)].chip())
     };
     let mut mask = 0u64;
     let preprocessing = mode_vk

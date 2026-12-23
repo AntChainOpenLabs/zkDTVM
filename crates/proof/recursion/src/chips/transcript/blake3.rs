@@ -225,7 +225,7 @@ impl DemandTraces for BlakeDemand {
     ) -> [Option<CompressedMatrix<F>>; 6] {
         let mut traces = compressions
             .spans()
-            .map(|(span, height)| blake3::compression_trace(span, height, &mut self.xor));
+            .map(|(span, height)| blake3::compression_trace(span, height, Some(&mut self.xor)));
         let head = traces.next();
         let tail = traces.next();
         let remainder = traces.next();
@@ -252,8 +252,11 @@ impl DemandTraces for BlakeDemand {
         Ok(traces)
     }
     fn finish(mut self, compressions: &[(CompressionInput, u32)]) -> [CompressedMatrix<F>; 4] {
-        let compression =
-            blake3::compression_trace(compressions, padded(compressions.len()), &mut self.xor);
+        let compression = blake3::compression_trace(
+            compressions,
+            padded(compressions.len()),
+            Some(&mut self.xor),
+        );
         let xor_trace = self.xor.trace::<F>();
         let mask_trace = self.masks.trace::<F>();
         [
@@ -338,20 +341,23 @@ impl BlakeRecord {
         (0..=bounds.len())
             .into_par_iter()
             .flat_map_iter(|partition| {
-                let mut heap = std::collections::BinaryHeap::new();
-                let high = bounds.get(partition).copied();
-                for (id, run) in runs.iter().enumerate() {
+                let mut heap = std::collections::BinaryHeap::with_capacity(runs.len());
+                let upper_bound = bounds.get(partition).copied();
+                for (run_index, run) in runs.iter().enumerate() {
                     let start = partition.checked_sub(1).map_or(0, |i| run.lower_bound(bounds[i]));
                     if start == run.len() {
                         continue;
                     }
                     let (key, count) = run.get(start);
-                    if high.is_none_or(|bound| key < bound) {
-                        heap.push(std::cmp::Reverse((key, id, start, count)));
+                    if upper_bound.is_none_or(|bound| key < bound) {
+                        heap.push(std::cmp::Reverse((key, run_index, start, count)));
                     }
                 }
                 let mut output: Vec<(CompressionInput, u32)> = Vec::new();
-                while let Some(std::cmp::Reverse((key, id, at, count))) = heap.pop() {
+                // Replacing the head in place takes one sift. Pop the run
+                // only when it has no more keys in this partition.
+                while let Some(mut head) = heap.peek_mut() {
+                    let std::cmp::Reverse((key, run_index, cursor, count)) = *head;
                     if let Some((_, total)) =
                         output.last_mut().filter(|(previous, _)| previous == key)
                     {
@@ -359,12 +365,14 @@ impl BlakeRecord {
                     } else {
                         output.push((*key, count));
                     }
-                    if at + 1 < runs[id].len() {
-                        let (key, count) = runs[id].get(at + 1);
-                        if high.is_none_or(|bound| key < bound) {
-                            heap.push(std::cmp::Reverse((key, id, at + 1, count)));
+                    if cursor + 1 < runs[run_index].len() {
+                        let (key, count) = runs[run_index].get(cursor + 1);
+                        if upper_bound.is_none_or(|bound| key < bound) {
+                            *head = std::cmp::Reverse((key, run_index, cursor + 1, count));
+                            continue;
                         }
                     }
+                    std::collections::binary_heap::PeekMut::pop(head);
                 }
                 output
             })
@@ -601,16 +609,20 @@ impl BlakeRecord {
             .take()
             .expect("BLAKE trace consumed twice")
     }
-    pub fn queue_compression(self) -> (CompressedMatrix<F>, rv32::byte::ByteCounts) {
-        use rv32::{
+    pub fn queue_compression(
+        self,
+        collect_bytes: bool,
+    ) -> (CompressedMatrix<F>, Option<rv64::byte::ByteCounts>) {
+        use rv64::{
             byte::{ByteCounts, ByteLookupEvent},
             ByteOpcode,
         };
 
         let layout = self.layout(&[]);
-        let mut xor = XorByteCounts::default();
+        let mut xor = collect_bytes.then(XorByteCounts::default);
         let compression =
-            blake3::compression_trace(&layout.compressions, layout.heights[0], &mut xor);
+            blake3::compression_trace(&layout.compressions, layout.heights[0], xor.as_mut());
+        let Some(xor) = xor else { return (compression, None) };
         let mut counts = ByteCounts::default();
         xor.visit(|a, b, projection, count| {
             let z = a ^ b;
@@ -622,7 +634,7 @@ impl BlakeRecord {
             };
             counts.add_count(ByteLookupEvent::new(op, u16::from(high), low, a, b), count);
         });
-        (compression, counts)
+        (compression, Some(counts))
     }
     fn build_traces(&self, proofs: &[RecursionProofRecord]) -> BlakeTraceCache {
         let layout = self.layout(proofs);

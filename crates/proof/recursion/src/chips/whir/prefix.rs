@@ -26,20 +26,13 @@ fn c<AB: NativeAirBuilder>(n: usize) -> AB::VarMaybeExt {
 fn boolean<AB: NativeAirBuilder>(b: &mut AB, v: AB::VarMaybeExt) {
     b.assert_zero(v.clone() * (v - AB::one_maybe()));
 }
-fn unpack<AB: NativeAirBuilder>(bits: &[AB::VarMaybeExt]) -> AB::VarMaybeExt {
-    bits.iter()
-        .enumerate()
-        .fold(AB::zero_maybe(), |s, (i, v)| s + v.clone() * AB::F::from_canonical_usize(1 << i))
-}
 fn range<AB: NativeAirBuilder>(b: &mut AB, v: AB::VarMaybeExt, bits: &[AB::VarMaybeExt]) {
     for bit in bits {
         boolean(b, bit.clone());
     }
     b.assert_eq(v, unpack::<AB>(bits));
 }
-fn bits<const N: usize>(n: usize) -> [F; N] {
-    core::array::from_fn(|i| f((n >> i) & 1))
-}
+use super::common::{bits, unpack};
 #[repr(C)]
 #[derive(Clone, Debug, AlignedBorrow)]
 pub struct CorePrefixCols<T> {

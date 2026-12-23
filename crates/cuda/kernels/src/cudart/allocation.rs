@@ -1,3 +1,4 @@
+use rv64::native_record::CpuStepRecord;
 use std::{
     alloc::Layout,
     ops::Range,
@@ -292,6 +293,88 @@ impl<T: DevicePlain> PinnedParkPool<T> {
     }
 }
 
+struct ReplayRange(ParkRange<u8>);
+
+// SAFETY: checkout gives this owner an exclusive, aligned range of whole CPU step records.
+unsafe impl rv64::witness::ReplayStorage<CpuStepRecord> for ReplayRange {
+    fn slots(&self) -> &[std::mem::MaybeUninit<CpuStepRecord>] {
+        let start = unsafe { self.0.slab.data.as_raw_ptr().add(self.0.start) };
+        let rows = self.0.len / size_of::<CpuStepRecord>();
+        unsafe { std::slice::from_raw_parts(start.cast(), rows) }
+    }
+
+    fn slots_mut(&mut self) -> &mut [std::mem::MaybeUninit<CpuStepRecord>] {
+        let rows = self.0.len / size_of::<CpuStepRecord>();
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), rows) }
+    }
+}
+
+// Parked matrices can have odd byte lengths. Check the actual candidate
+// address and leave both pieces of the unused span available for DMA.
+fn take_replay_span(
+    free: &mut Vec<Range<usize>>,
+    base: *const u8,
+    bytes: usize,
+    first_misaligned: &mut bool,
+) -> Option<usize> {
+    for i in 0..free.len() {
+        let span = &free[i];
+        if span.len() < bytes {
+            continue;
+        }
+        let pad = base.wrapping_add(span.start).align_offset(std::mem::align_of::<CpuStepRecord>());
+        // An aligned first fit would have succeeded immediately.
+        *first_misaligned |= pad != 0;
+        if pad > span.len() - bytes {
+            continue;
+        }
+        let start = span.start + pad;
+        let end = start + bytes;
+        let limit = span.end;
+        if pad == 0 {
+            free[i].start = end;
+            if end == limit {
+                free.remove(i);
+            }
+        } else {
+            free[i].end = start;
+            if end < limit {
+                free.insert(i + 1, end..limit);
+            }
+        }
+        return Some(start);
+    }
+    None
+}
+
+impl PinnedParkPool<u8> {
+    /// Borrow idle pinned space for replay without waiting for a parked matrix or growing the pool.
+    pub fn try_replay(&self, rows: usize) -> Option<rv64::witness::ReplayBuffer<CpuStepRecord>> {
+        let bytes = rows.checked_mul(size_of::<CpuStepRecord>())?;
+        if bytes == 0 {
+            return None;
+        }
+        let mut first_misaligned = false;
+        let range = self.slabs.lock().unwrap().iter().find_map(|slab| {
+            let start = take_replay_span(
+                &mut slab.free.lock().unwrap(),
+                slab.data.as_raw_ptr(),
+                bytes,
+                &mut first_misaligned,
+            )?;
+            Some(ParkRange { slab: Arc::clone(slab), start, len: bytes })
+        });
+        if prover_core::witness_diagnostics() {
+            tracing::debug!(target: "zkdtvm::diagnostics",
+                "CPU_REPLAY_ALLOC bytes={bytes} first_misaligned={first_misaligned} pinned={}",
+                range.is_some()
+            );
+        }
+        let range = range?;
+        Some(rv64::witness::ReplayBuffer::pinned(Arc::new(ReplayRange(range))))
+    }
+}
+
 pub struct ParkRange<T: DevicePlain> {
     slab: Arc<ParkSlab<T>>,
     start: usize,
@@ -312,21 +395,23 @@ impl<T: DevicePlain> ParkRange<T> {
 
 impl<T: DevicePlain> Drop for ParkRange<T> {
     fn drop(&mut self) {
-        let mut free = self.slab.free.lock().unwrap();
-        let at = free.partition_point(|span| span.start < self.start);
-        let mut range = self.start..self.start + self.len;
-        let mut begin = at;
-        let mut end = at;
-        if at > 0 && free[at - 1].end == range.start {
-            begin -= 1;
-            range.start = free[begin].start;
-        }
-        if at < free.len() && free[at].start == range.end {
-            end += 1;
-            range.end = free[at].end;
-        }
-        free.splice(begin..end, [range]);
+        return_park_span(&mut self.slab.free.lock().unwrap(), self.start..self.start + self.len);
     }
+}
+
+fn return_park_span(free: &mut Vec<Range<usize>>, mut range: Range<usize>) {
+    let at = free.partition_point(|span| span.start < range.start);
+    let mut begin = at;
+    let mut end = at;
+    if at > 0 && free[at - 1].end == range.start {
+        begin -= 1;
+        range.start = free[begin].start;
+    }
+    if at < free.len() && free[at].start == range.end {
+        end += 1;
+        range.end = free[at].end;
+    }
+    free.splice(begin..end, [range]);
 }
 
 pub const STAGING_TILE_BYTES: usize = 32 << 20;
@@ -600,15 +685,48 @@ impl prover_core::engine::raw::ParkedBytes for HostUpload<ParkRange<u8>> {
     }
 }
 
+/// Elapsed device time between two events on one stream. Read after the retirement barrier.
+pub struct DeviceInterval {
+    start: CudaEvent,
+    end: CudaEvent,
+}
+
+impl DeviceInterval {
+    pub fn begin(stream: &CudaStream) -> Result<Self, &'static str> {
+        let start = CudaEvent::timed().map_err(|_| "CUDA diagnostic start event")?;
+        let end = CudaEvent::timed().map_err(|_| "CUDA diagnostic end event")?;
+        start.record(stream).map_err(|_| "CUDA diagnostic start")?;
+        Ok(Self { start, end })
+    }
+
+    pub fn end(&self, stream: &CudaStream) -> Result<(), &'static str> {
+        self.end.record(stream).map_err(|_| "CUDA diagnostic end")
+    }
+
+    pub fn elapsed_ms(&self) -> Result<f32, &'static str> {
+        self.start.elapsed_ms(&self.end).map_err(|_| "CUDA diagnostic elapsed time")
+    }
+}
+
+#[derive(Default)]
+pub struct UploadTiming {
+    pub copy_ns: u128,
+    pub dma: Option<DeviceInterval>,
+}
+
 /// Append-only staging for small descriptors consumed by one stream phase.
 /// Submitted slots are immutable until the phase's single DMA barrier.
 pub struct PinnedSlabPool {
     backing: Arc<PinnedParkPool<u8>>,
-    slabs: HostUpload<Vec<ParkRange<u8>>>,
+    slabs: HostUpload<Vec<ParkRange<u8>>, Vec<Arc<dyn Send + Sync>>>,
     used: usize,
 }
 
 impl PinnedSlabPool {
+    pub(crate) fn stream(&self) -> &Arc<CudaStream> {
+        &self.slabs.stream
+    }
+
     pub fn new(
         host: &Arc<prover_core::engine::working_set::WorkingSet>,
         stream: &Arc<CudaStream>,
@@ -622,12 +740,12 @@ impl PinnedSlabPool {
                 "CUDA pinned descriptor slab",
             ))
         });
-        Self { backing, slabs: HostUpload::new(Vec::new(), (), stream, pool), used: 0 }
+        Self { backing, slabs: HostUpload::new(Vec::new(), Vec::new(), stream, pool), used: 0 }
     }
 
     pub(crate) fn from_prepared(stream: &Arc<CudaStream>, pool: &CudaMemPool) -> Self {
         let backing = pool.descriptor_park().expect("prepared CUDA descriptor park").clone();
-        Self { backing, slabs: HostUpload::new(Vec::new(), (), stream, pool), used: 0 }
+        Self { backing, slabs: HostUpload::new(Vec::new(), Vec::new(), stream, pool), used: 0 }
     }
 
     pub fn upload<T: Copy>(
@@ -635,7 +753,7 @@ impl PinnedSlabPool {
         target: &DeviceAllocation<T>,
         source: &[T],
     ) -> Result<(), &'static str> {
-        self.upload_chunks(target, &[source], source.len())
+        self.upload_chunks(target, &[source], source.len(), None)
     }
 
     fn upload_chunks<T: Copy>(
@@ -643,14 +761,43 @@ impl PinnedSlabPool {
         target: &DeviceAllocation<T>,
         chunks: &[&[T]],
         len: usize,
+        timing: Option<&mut UploadTiming>,
+    ) -> Result<(), &'static str> {
+        // Each input is copied exactly once. Check the covered range before DMA.
+        unsafe {
+            self.stage(target, len, timing, |destination| {
+                let mut offset = 0;
+                for chunk in chunks {
+                    if chunk.len() > len - offset {
+                        return Err("CUDA staging range overflow");
+                    }
+                    ptr::copy_nonoverlapping(chunk.as_ptr(), destination.add(offset), chunk.len());
+                    offset += chunk.len();
+                }
+                (offset == len).then_some(()).ok_or("CUDA incomplete staging range")
+            })
+        }
+    }
+
+    /// # Safety
+    /// On success, `fill` must initialize all `len` elements without retaining a pointer
+    /// to the range. An error leaves the range available for the next upload.
+    unsafe fn stage<T: Copy>(
+        &mut self,
+        target: &DeviceAllocation<T>,
+        len: usize,
+        timing: Option<&mut UploadTiming>,
+        fill: impl FnOnce(*mut T) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         if len == 0 {
             return Ok(());
         }
-        debug_assert!(align_of::<T>() <= 16);
-        let bytes = len * size_of::<T>();
+        if align_of::<T>() > 16 || len > target.len() || size_of::<T>() == 0 {
+            return Err("CUDA invalid staging layout");
+        }
+        let bytes = Layout::array::<T>(len).map_err(|_| "CUDA staging size overflow")?.size();
         let mut start = self.used.next_multiple_of(align_of::<T>());
-        if self.slabs.source.last().is_none_or(|slab| start + bytes > slab.len) {
+        if self.slabs.source.last().is_none_or(|slab| bytes > slab.len.saturating_sub(start)) {
             let capacity = bytes.max(DESCRIPTOR_BYTES);
             let slab = self.backing.checkout(capacity.next_multiple_of(16))?;
             self.slabs.source.push(slab);
@@ -659,26 +806,130 @@ impl PinnedSlabPool {
         let destination =
             unsafe { self.slabs.source.last_mut().unwrap().as_mut_ptr().add(start).cast::<T>() };
         unsafe {
-            let mut offset = 0;
-            for chunk in chunks {
-                ptr::copy_nonoverlapping(chunk.as_ptr(), destination.add(offset), chunk.len());
-                offset += chunk.len();
-            }
+            let copy_started = timing.as_ref().map(|_| std::time::Instant::now());
+            fill(destination)?;
             self.used = start + bytes;
+            let timer = if let Some(clock) = timing {
+                clock.copy_ns = copy_started.unwrap().elapsed().as_nanos();
+                Some(clock.dma.insert(DeviceInterval::begin(&self.slabs.stream)?))
+            } else {
+                None
+            };
             target
                 .enqueue_copy_from_host(std::slice::from_raw_parts(destination, len))
-                .map_err(|_| "CUDA pinned descriptor upload")
+                .map_err(|_| "CUDA pinned descriptor upload")?;
+            if let Some(timer) = timer {
+                timer.end(&self.slabs.stream)?;
+            }
+            Ok(())
         }
     }
 
     pub fn allocate<T: Copy>(&mut self, source: &[T]) -> Result<DeviceAllocation<T>, &'static str> {
+        self.allocate_timed(source, None)
+    }
+
+    pub fn allocate_replay<T: Copy + 'static>(
+        &mut self,
+        source: &rv64::witness::ReplayBuffer<T>,
+        timing: Option<&mut UploadTiming>,
+    ) -> Result<DeviceAllocation<T>, &'static str> {
+        let owner = source.dma_owner();
+        if timing.is_some() {
+            tracing::debug!(target: "zkdtvm::diagnostics",
+                "CPU_REPLAY_UPLOAD rows={} direct={}",
+                source.len(),
+                owner.is_some()
+            );
+        }
+        let Some(owner) = owner else {
+            return self.allocate_timed(source, timing);
+        };
+        let target = DeviceAllocation::alloc_async_from_pool(
+            source.len(),
+            (*self.slabs.stream).clone(),
+            &self.slabs.pool,
+        )
+        .map_err(|_| "CUDA CPU replay allocation")?;
+        // Keep the exact source allocation under the same error recovery and
+        // retirement barrier as ordinary staging, even if enqueue fails.
+        self.slabs.storage.push(Arc::new(owner));
+        let timer = timing
+            .map(|t| -> Result<_, &'static str> {
+                Ok(t.dma.insert(DeviceInterval::begin(&self.slabs.stream)?))
+            })
+            .transpose()?;
+        unsafe { target.enqueue_copy_from_host(source) }.map_err(|_| "CUDA CPU replay upload")?;
+        if let Some(timer) = timer {
+            timer.end(&self.slabs.stream)?;
+        }
+        Ok(target)
+    }
+
+    pub fn allocate_timed<T: Copy>(
+        &mut self,
+        source: &[T],
+        timing: Option<&mut UploadTiming>,
+    ) -> Result<DeviceAllocation<T>, &'static str> {
         let target = DeviceAllocation::alloc_async_from_pool(
             source.len(),
             (*self.slabs.stream).clone(),
             &self.slabs.pool,
         )
         .map_err(|_| "CUDA witness upload allocation")?;
-        self.upload(&target, source)?;
+        self.upload_chunks(&target, &[source], source.len(), timing)?;
+        Ok(target)
+    }
+
+    pub fn allocate_generated<T: Copy>(
+        &mut self,
+        len: usize,
+        mut next: impl FnMut() -> Result<T, &'static str>,
+        timing: Option<&mut UploadTiming>,
+    ) -> Result<DeviceAllocation<T>, &'static str> {
+        Layout::array::<T>(len).map_err(|_| "CUDA generated record size overflow")?;
+        let target = DeviceAllocation::alloc_async_from_pool(
+            len,
+            (*self.slabs.stream).clone(),
+            &self.slabs.pool,
+        )
+        .map_err(|_| "CUDA generated record allocation")?;
+        // Each successful iteration initializes one distinct element. An
+        // early error never submits the partially written range.
+        unsafe {
+            self.stage(&target, len, timing, |destination: *mut T| {
+                for i in 0..len {
+                    destination.add(i).write(next()?);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(target)
+    }
+
+    /// Fill a whole packet directly in pinned memory. The callback may mutate
+    /// arbitrary elements, so initialize every slot before exposing the slice.
+    pub(crate) fn allocate_filled<T: Copy + Default>(
+        &mut self,
+        len: usize,
+        fill: impl FnOnce(&mut [T]) -> Result<(), &'static str>,
+        timing: Option<&mut UploadTiming>,
+    ) -> Result<DeviceAllocation<T>, &'static str> {
+        Layout::array::<T>(len).map_err(|_| "CUDA generated record size overflow")?;
+        let target = DeviceAllocation::alloc_async_from_pool(
+            len,
+            (*self.slabs.stream).clone(),
+            &self.slabs.pool,
+        )
+        .map_err(|_| "CUDA generated record allocation")?;
+        unsafe {
+            self.stage(&target, len, timing, |destination: *mut T| {
+                for i in 0..len {
+                    destination.add(i).write(T::default());
+                }
+                fill(std::slice::from_raw_parts_mut(destination, len))
+            })?;
+        }
         Ok(target)
     }
 
@@ -693,7 +944,7 @@ impl PinnedSlabPool {
             &self.slabs.pool,
         )
         .map_err(|_| "CUDA witness upload allocation")?;
-        self.upload_chunks(&target, chunks, len)?;
+        self.upload_chunks(&target, chunks, len, None)?;
         Ok(target)
     }
 
@@ -705,7 +956,7 @@ impl PinnedSlabPool {
     }
 
     pub fn finish(mut self) -> Result<(), &'static str> {
-        if !self.slabs.source.is_empty() {
+        if !self.slabs.source.is_empty() || !self.slabs.storage.is_empty() {
             self.slabs.record_dma().map_err(|_| "CUDA pinned descriptor event")?;
         }
         self.slabs.wait().map_err(|_| "CUDA pinned descriptor retirement")
@@ -738,6 +989,16 @@ pub struct DeviceAllocation<T: Copy> {
 }
 
 impl<T: Copy> DeviceAllocation<T> {
+    /// Keep the same stream, allocator token and storage for a byte-oriented kernel.
+    pub(crate) fn into_device_bytes(mut self) -> DeviceAllocation<u8> {
+        let len = byte_len::<T>(self.len);
+        DeviceAllocation {
+            ptr: std::mem::replace(&mut self.ptr, ptr::null_mut()).cast(),
+            len,
+            kind: std::mem::take(&mut self.kind),
+        }
+    }
+
     /// Intentionally retain the complete CUDA owner after recovery failed:
     /// pointer, stream Arc, and allocator lifetime token must remain alive as
     /// one unit. Replacing `kind` prevents Rust field-drop from destroying the
@@ -1328,3 +1589,53 @@ fn byte_len<T>(length: usize) -> usize {
 }
 unsafe impl<T: Copy> Send for DeviceAllocation<T> where T: Send {}
 unsafe impl<T: Copy> Sync for DeviceAllocation<T> where T: Sync {}
+
+#[cfg(test)]
+mod replay_span_tests {
+    use super::*;
+
+    #[test]
+    fn actual_address_alignment_and_coalescing() {
+        let storage = [0u64; 32];
+        let bytes = size_of::<CpuStepRecord>();
+        let align = std::mem::align_of::<CpuStepRecord>();
+        for offset in 0..align {
+            let base = storage.as_ptr().cast::<u8>().wrapping_add(offset);
+            for start in 0..align {
+                for len in 1..=bytes + align {
+                    let mut free = vec![start..start + len];
+                    let old = free.clone();
+                    let mut missed = false;
+                    let got = take_replay_span(&mut free, base, bytes, &mut missed);
+                    let expected = old[0].clone().find(|&p| {
+                        p + bytes <= old[0].end
+                            && base.wrapping_add(p).cast::<CpuStepRecord>().is_aligned()
+                    });
+                    assert_eq!(got, expected);
+                    assert_eq!(missed, len >= bytes && expected != Some(start));
+                    if let Some(p) = got {
+                        assert_eq!(free.iter().map(|r| r.len()).sum::<usize>() + bytes, len);
+                        assert!(free
+                            .iter()
+                            .all(|r| !r.is_empty() && (r.end <= p || r.start >= p + bytes)));
+                        return_park_span(&mut free, p..p + bytes);
+                    }
+                    assert_eq!(free, old);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn continue_after_misaligned_exact_fit() {
+        let storage = [0u64; 32];
+        let base = storage.as_ptr().cast::<u8>();
+        let mut free = vec![1..33, 64..96];
+        let mut missed = false;
+        assert_eq!(take_replay_span(&mut free, base, 32, &mut missed), Some(64));
+        assert!(missed);
+        assert_eq!(free, [1..33]);
+        assert_eq!(take_replay_span(&mut free, base, 32, &mut missed), None);
+        assert_eq!(free, [1..33]);
+    }
+}

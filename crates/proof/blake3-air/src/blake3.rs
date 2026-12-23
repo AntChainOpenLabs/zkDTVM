@@ -181,7 +181,9 @@ impl NativeWitnessWriter for prover_core::engine::backend::Cpu {
     > {
         Ok(layout
             .spans(tuples)
-            .map(|(name, source, height)| (name, compression_trace(source, height, xor).into()))
+            .map(|(name, source, height)| {
+                (name, compression_trace(source, height, Some(xor)).into())
+            })
             .collect())
     }
 }
@@ -189,7 +191,7 @@ impl NativeWitnessWriter for prover_core::engine::backend::Cpu {
 pub fn compression_trace<F: PrimeField32>(
     source: &[(CompressionInput, u32)],
     height: usize,
-    xor: &mut crate::byte::XorByteCounts,
+    mut xor: Option<&mut crate::byte::XorByteCounts>,
 ) -> p3_matrix::compressed::CompressedMatrix<F> {
     use p3_matrix::{
         compressed::{CompressedMatrix, PaddingRow},
@@ -199,27 +201,49 @@ pub fn compression_trace<F: PrimeField32>(
     use std::borrow::BorrowMut;
     let mut values = vec![F::zero(); source.len() * WIDTH];
     let step = source.len().div_ceil(current_num_threads()).max(256);
-    let demands = values
-        .par_chunks_mut(step * WIDTH)
-        .enumerate()
-        .map(|(block, values)| {
-            let mut demand = crate::byte::XorByteCounts::default();
-            for (i, row) in values.chunks_exact_mut(WIDTH).enumerate() {
-                let (input, count) = &source[block * step + i];
-                populate(row.borrow_mut(), input, F::from_canonical_u32(*count), |a, b, p| {
-                    demand.record(a, b, p)
-                });
+    fn fill<F: PrimeField32>(
+        values: &mut [F],
+        source: &[(CompressionInput, u32)],
+        mut record: impl FnMut(u8, u8, usize),
+    ) {
+        for (row, (input, count)) in values.chunks_exact_mut(WIDTH).zip(source) {
+            populate(row.borrow_mut(), input, F::from_canonical_u32(*count), &mut record);
+        }
+    }
+    let counted = |values: &mut [F],
+                   source: &[(CompressionInput, u32)],
+                   counts: &mut crate::byte::XorByteCounts| {
+        fill(values, source, |a, b, p| counts.record(a, b, p));
+    };
+    if source.len() <= step {
+        if let Some(counts) = xor.as_deref_mut() {
+            counted(&mut values, source, counts);
+        } else {
+            fill(&mut values, source, |_, _, _| {});
+        }
+    } else {
+        let chunks = values.par_chunks_mut(step * WIDTH).zip(source.par_chunks(step));
+        if let Some(xor) = xor.as_deref_mut() {
+            let demands = chunks
+                .map(|(values, source)| {
+                    let mut demand = crate::byte::XorByteCounts::default();
+                    counted(values, source, &mut demand);
+                    demand
+                })
+                .collect::<Vec<_>>();
+            for demand in demands {
+                xor.merge(demand);
             }
-            demand
-        })
-        .collect::<Vec<_>>();
-    for demand in demands {
-        xor.merge(demand);
+        } else {
+            chunks.for_each(|(values, source)| fill(values, source, |_, _, _| {}));
+        }
     }
     let dummy = CompressionInput { cv: [0; 8], block: [0; 16], counter: 0, block_len: 0, flags: 0 };
     let mut padding = vec![F::zero(); WIDTH];
     populate(padding.as_mut_slice().borrow_mut(), &dummy, F::zero(), |a, b, p| {
-        xor.record_count(a, b, p, (height - source.len()) as u32);
+        if let Some(counts) = xor.as_deref_mut() {
+            counts.record_count(a, b, p, (height - source.len()) as u32);
+        }
     });
     CompressedMatrix::new(RowMajorMatrix::new(values, WIDTH), PaddingRow::General(padding), height)
 }

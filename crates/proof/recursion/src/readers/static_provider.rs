@@ -12,7 +12,7 @@ use prover_core::schema::{
     manifest::tree::{integer, Digest},
     static_provider::{self as wire, catalog_node, CatalogAuthority, CatalogWindow},
 };
-use rv32_air::static_provider as air;
+use rv64_air::static_provider as air;
 
 fn constant(value: F) -> V {
     V::constant(EF::from_base(value))

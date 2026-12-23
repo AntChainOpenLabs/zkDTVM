@@ -15,7 +15,7 @@ macro_rules! field_syscalls {
         pub unsafe extern "C" fn $name(x: *mut u32, y: *const u32) {
             #[cfg(target_os = "zkvm")]
             unsafe {
-                asm!("ecall", in("t0") crate::syscalls::$code, in("a0") x, in("a1") y);
+                asm!("ecall", in("t0") crate::syscalls::$code as usize, in("a0") x, in("a1") y);
             }
             #[cfg(not(target_os = "zkvm"))]
             unreachable!()

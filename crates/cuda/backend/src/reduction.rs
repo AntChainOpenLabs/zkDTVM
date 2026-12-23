@@ -20,6 +20,7 @@ use pcs::whir::{
 use prover_core::{
     engine::{
         backend::ReadyMainShape,
+        hart_rows::NativePacking,
         working_set::{Lease, WorkingSet},
     },
     protocol::{
@@ -66,7 +67,7 @@ struct AuxiliaryBacking {
 pub(crate) fn commit_auxiliary<T: ByteHashStage, const RECORD: bool>(
     config: &CompactProtocol<T, RECORD>,
     columns: &[&AuxiliaryColumns],
-    native: Option<CompactGeometry>,
+    native: Option<NativePacking>,
     d: &Terminal<'_>,
     budget: Option<EncodingBudget>,
     group: Option<(&[DeviceLane], &[&AuxiliaryColumns], Vec<EncodingBudget>)>,

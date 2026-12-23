@@ -1,5 +1,6 @@
 """Calculate the joint proof bound from protocol-spec JSON and soundcalc."""
 
+from importlib.util import find_spec
 import json
 import math
 from pathlib import Path
@@ -12,20 +13,30 @@ if len(sys.argv) != 3:
     sys.exit(f"usage: {sys.argv[0]} PROTOCOL_SPEC_JSON SOUNDCALC_DIR")
 
 spec = json.loads(Path(sys.argv[1]).read_text())
-assert spec["schema"] == 1
+if spec["schema"] != 1:
+    sys.exit("unsupported protocol-spec schema")
+model = Path(sys.argv[2]).resolve()
+root = subprocess.check_output(
+    ["git", "-C", model, "rev-parse", "--show-toplevel"], text=True,
+).strip()
+if model != Path(root).resolve():
+    sys.exit("SOUNDCALC_DIR must be the root of the soundcalc checkout")
 soundcalc_head = subprocess.run(
-    ["git", "-C", sys.argv[2], "rev-parse", "HEAD"],
+    ["git", "-C", model, "rev-parse", "HEAD"],
     capture_output=True, text=True, check=True,
 ).stdout.strip()
-assert soundcalc_head == SOUNDCALC_COMMIT, (
-    f"soundcalc checkout {soundcalc_head} is not pinned commit {SOUNDCALC_COMMIT}"
-)
+if soundcalc_head != SOUNDCALC_COMMIT:
+    sys.exit(f"soundcalc checkout {soundcalc_head} is not pinned commit {SOUNDCALC_COMMIT}")
 soundcalc_status = subprocess.run(
-    ["git", "-C", sys.argv[2], "status", "--porcelain"],
+    ["git", "-C", model, "status", "--porcelain"],
     capture_output=True, text=True, check=True,
 ).stdout.strip()
-assert soundcalc_status == "", f"soundcalc checkout is dirty:\n{soundcalc_status}"
-sys.path.insert(0, sys.argv[2])
+if soundcalc_status:
+    sys.exit(f"soundcalc checkout is dirty:\n{soundcalc_status}")
+sys.path.insert(0, str(model))
+package = find_spec("soundcalc")
+if package is None or package.origin != str(model / "soundcalc" / "__init__.py"):
+    sys.exit("soundcalc must load from the pinned checkout")
 
 from soundcalc.common.fields import FieldParams
 from soundcalc.proxgaps.johnson_bound import JohnsonBoundRegime
@@ -43,6 +54,7 @@ inner = spec["inner"]
 seal = spec["seal"]
 outer_width = seal["max_width"]
 outer_height = seal["log_height"]
+# The diagnostic field b is the exponent. The code rate is 2**(-b).
 outer_rate = seal["log_blowup"]
 outer_batch_pow = seal["batching_pow"]
 outer_fold_pow = seal["folding_pow"]
@@ -61,7 +73,23 @@ local_pow = native["local_grinding_bits"]
 byte_classes = native["byte_classes"]
 byte_scopes = native["byte_scopes"]
 relation_budgets = native["relation_budgets"]
-assert (native_pow, local_pow, byte_classes, byte_scopes, relation_budgets) == (23, 20, 5, 31, 10)
+if (native_pow, local_pow, byte_classes, byte_scopes, relation_budgets) != (23, 20, 5, 31, 12):
+    sys.exit("unexpected native grinding, byte accounting, or relation budgets")
+if native["budget_names"] != [
+    "NumericCall", "KeccakRound", "ShaExtendRound", "ShaCompressRound",
+    "BitwiseEffect", "ShiftEffect", "MulDivEffect", "U256ExtraCall",
+    "WideHigh", "ByteMem", "CPU_ROWS", "RAM_LEDGER",
+]:
+    sys.exit("unexpected native relation budget names")
+if native["bounded"] != [14, 16, 17, 18, 24, 25, 26, 28, 30, 23]:
+    sys.exit("unexpected bounded relations")
+if native["cpu_mask"] != sum(1 << i for i in (14, 24, 25, 26, 28, 30, 23)):
+    sys.exit("unexpected CPU relation mask")
+if native["round_mask"] != sum(1 << i for i in (16, 17, 18)):
+    sys.exit("unexpected round relation mask")
+rom_fields = native["rom_fields"]
+if rom_fields != 50 or rom_fields + 2 > L_key_exact:
+    sys.exit("unexpected CPU ROM lookup tuple")
 
 r_in = 2 ** -inner["log_blowup"]
 q_in = inner["queries"]
@@ -72,14 +100,19 @@ batching_bits = inner["batching_pow"]
 fold_bits = inner["folding_pow"]
 batching_dimensions = inner["batching_dimensions"]
 
+print(f"protocol-spec schema={spec['schema']} soundcalc={soundcalc_head}")
 print("=== 1. Field, Hash Functions and Protocol Invariants ===")
 print(f"p={p}, ext_deg={degree}, |F|={F:.6e} (log2={math.log2(F):.6f})")
 print(f"Inner PCS/FS: {spec['hash']}")
 print(f"Outer Seal PCS/FS: {spec['hash']}")
-print("Model inputs and assumptions:")
-print(f"  - CPU ROM three-port fetch tuple length = 49 <= MAX_NATIVE_KEY_DEGREE ({L_key_exact})")
+print(f"Exported native limits: poles={M_max}, key_degree={L_key_exact}, gate_degree={L_gate}")
+print(f"Exported inner PCS: max_height={max_height}, queries={q_in}, terminal_bits={terminal_in}")
+print(f"Exported Seal PCS: log_height={outer_height}, log_blowup={outer_rate}, round_queries={outer_queries}, max_width={outer_width}")
+print("Implementation invariants assumed by this model:")
+print(f"  - CPU ROM three-port fetch tuple length = {rom_fields} <= MAX_NATIVE_KEY_DEGREE ({L_key_exact})")
 print("  - JumpdestFsm uses a private member namespace with bounded unit sends.")
 print("  - K1Recover and K1CombPrep use private member namespaces with bounded weighted receives.")
+print("  - Blake2fHead and Blake2fRound join two private relations for state and message, with bounded unit selectors.")
 print("  - One global pole is reserved for the explicit CPU ROM sentinel correction.")
 print(f"  - RequestByte uses up to {byte_scopes} committed scopes and one dictionary per active scope.")
 print(f"    Scope zero bounds each of {byte_classes} disjoint demand classes by p - 1.")
@@ -92,7 +125,6 @@ print("  - Input private groups join committed nonnegative slot prefixes; each e
 print("    Cross-group typed sites keep their own integer capacity and queue tally constraints.")
 print(f"  - Prepare validates native lookup-key degree <= {L_key_exact} and native gate beta degree <= {L_gate}.")
 print("  - TailBundle uses CompactGeometry::BUNDLE with a source log height of 18 and COMPACT_BATCH_BLOCKS. KeccakRounds uses its own packet.")
-print(f"  - Seal stack H={outer_height}, b={outer_rate}, round queries={outer_queries}, max width={outer_width}")
 print("  - CpuFull proof clock uses 31 bits within the execution field bound")
 print("  - Shared Shift and Bitwise openings retain each member's counts and lookup poles")
 
@@ -100,20 +132,25 @@ print("\n=== 2. Inner Global Lookup Phase & Recursive Local Lookup (First Princi
 L_key_cons = 256       # conservative budget
 model_in = JohnsonBoundRegime(field, explicit_m=8)
 l_in_max = model_in.get_max_list_size(r_in, 2**max_height)
+# The physical manifest header enforces a u16 port count. The extra logical members
+# and local lookup degree are analysis budgets, not protocol-spec fields.
 ports = 2**16 - 1
+extra_members = 64
+local_degree = 1024
+print(f"Model budgets: physical_ports={ports}, extra_members={extra_members}, local_degree={local_degree}")
 eps_global_exact = apply_grinding((L_key_exact + 1) * M_max / F, native_pow)
 eps_global_cons = apply_grinding((L_key_cons + 1) * M_max / F, native_pow)
 eps_global_list_exact = apply_grinding(l_in_max * (L_key_exact + 1) * M_max / F, native_pow)
 # For each committed member a violated gate supplies a nonzero polynomial in beta.
 # Charge the child list factor and the maximum physical ports plus logical bundle members.
-eps_native_gate = apply_grinding(l_in_max * L_gate * (ports + 64) / F, native_pow)
-eps_rec_local = apply_grinding((1024 + 1) * (p - 1) / F, local_pow)
+eps_native_gate = apply_grinding(l_in_max * L_gate * (ports + extra_members) / F, native_pow)
+eps_rec_local = apply_grinding((local_degree + 1) * (p - 1) / F, local_pow)
 print(f"M_max={M_max}, NATIVE_POW_BITS={native_pow}, l_max(h={max_height},r=1/{2**inner['log_blowup']},m=8)={l_in_max:.4f}")
 print(f"  Global phase (unique, L_key={L_key_exact}):               {bits(eps_global_exact):.6f} bits")
 print(f"  Global phase (unique, L_key={L_key_cons}):              {bits(eps_global_cons):.6f} bits")
 print(f"  Global phase (list*{l_in_max:.2f}, L_key={L_key_exact}):         {bits(eps_global_list_exact):.6f} bits")
 print(f"  Native beta-dependent gates:                   {bits(eps_native_gate):.6f} bits")
-print(f"  Recursive local lookup (M<p, D<=1024, PoW={local_pow}): {bits(eps_rec_local):.6f} bits")
+print(f"  Recursive local lookup (M<p, D<={local_degree}, PoW={local_pow}): {bits(eps_rec_local):.6f} bits")
 
 print("\n=== 3. Inner Compact WHIR (Hart / Bundle / Bridge / Fold / Apex) ===")
 eps_inner_rows = ports * 23 * 7 / F
@@ -155,7 +192,8 @@ print(f"--> Worst Inner Total sum (unique, L={L_key_cons} + rec_local): {bits(wo
 print(f"--> Worst Inner Total sum (list*{l_in_max:.2f}, L={L_key_exact} + rec_local): {bits(worst_in_list_exact):.6f} bits")
 
 print("\n=== 4. Outer Stacked BLAKE3 Seal (IEEE-754 binary64 floating-point errors, no floor) ===")
-eps_seal_lookup = apply_grinding((1024 + 1) * (p - 1) / F, local_pow)
+eps_seal_lookup = apply_grinding((local_degree + 1) * (p - 1) / F, local_pow)
+# Fixed LogUp-GKR contribution assumed in docs/security.md, section 2.3.
 eps_seal_gkr = (2**18 + 26 * 8 + 19 * 8) / F
 
 def eval_seal(width):
@@ -215,5 +253,7 @@ rbr_overall = min(
 print(f"  w={outer_width} (m={m_val}): outer_rbr_min={bits(terms[max_k]):.6f} ({max_k}) "
       f"overall_rbr={rbr_overall:.6f} outer_sum={bits(outer_err):.6f}")
 print(f"  joint_sum(unique,L{L_key_cons})={bits(joint_u):.6f} joint_sum(list,L{L_key_exact})={bits(joint_l):.6f}")
-assert min(rbr_overall, bits(joint_u), bits(joint_l)) >= 128.0
+# Test unrounded values before emitting the final three-field summary.
+if min(rbr_overall, bits(joint_u), bits(joint_l)) < 128.0:
+    sys.exit("proof bound is below the required 128 bits")
 print(f"overall_rbr={rbr_overall!r} joint_unique={bits(joint_u)!r} joint_list={bits(joint_l)!r}")

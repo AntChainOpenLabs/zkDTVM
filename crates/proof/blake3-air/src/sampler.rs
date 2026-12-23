@@ -181,11 +181,14 @@ pub fn sample_row<F: PrimeField32>(raw: u32, bits: Option<usize>) -> Vec<F> {
 pub const MASK_TABLE_LANES: usize = 8;
 pub const MASK_TABLE_WIDTH: usize = MASK_TABLE_LANES;
 pub const MASK_TABLE_PREP_WIDTH: usize = 4 * MASK_TABLE_LANES;
-pub const MASK_TABLE_HEIGHT: usize = 4096 / MASK_TABLE_LANES;
+const MASK_CAPS: [usize; 2] = [8, 6];
+const SECOND_START: usize = (MASK_CAPS[0] + 1) * 256;
+const MASK_ENTRIES: usize = SECOND_START + (MASK_CAPS[1] + 1) * 256;
+pub const MASK_TABLE_HEIGHT: usize = MASK_ENTRIES / MASK_TABLE_LANES;
 
 pub fn mask_fixed_trace<F: Field>() -> RowMajorMatrix<F> {
-    let mut values = Vec::with_capacity(4096 * 4);
-    for cap in [8u32, 6] {
+    let mut values = Vec::with_capacity(MASK_TABLE_HEIGHT * MASK_TABLE_PREP_WIDTH);
+    for cap in MASK_CAPS.map(|cap| cap as u32) {
         for bits in 0..=cap {
             for byte in 0..256u32 {
                 values
@@ -237,7 +240,7 @@ pub struct ByteMaskCounts {
 }
 impl Default for ByteMaskCounts {
     fn default() -> Self {
-        Self { counts: vec![0; 4096] }
+        Self { counts: vec![0; MASK_ENTRIES] }
     }
 }
 impl ByteMaskCounts {
@@ -245,8 +248,8 @@ impl ByteMaskCounts {
         self.record_count(cap, bits, byte, 1);
     }
     pub fn record_count(&mut self, cap: usize, bits: usize, byte: u8, amount: u32) {
-        assert!(matches!(cap, 6 | 8) && bits <= cap);
-        let start = if cap == 8 { 0 } else { 9 * 256 };
+        assert!(MASK_CAPS.contains(&cap) && bits <= cap);
+        let start = if cap == MASK_CAPS[0] { 0 } else { SECOND_START };
         let v = &mut self.counts[start + 256 * bits + usize::from(byte)];
         *v = v.checked_add(amount).expect("mask multiplicity overflow");
     }

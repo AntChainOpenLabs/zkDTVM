@@ -55,7 +55,7 @@ struct Aligned<const N: usize>([u32; N]);
 
 fn call(code: u32, dst: *mut u32, src: usize) {
     // Each caller supplies the alignment, accessible words, and operand layout of its selector.
-    unsafe { core::arch::asm!("ecall", in("t0") code, in("a0") dst, in("a1") src) };
+    unsafe { core::arch::asm!("ecall", in("t0") code as usize, in("a0") dst, in("a1") src) };
 }
 
 fn fixed() {

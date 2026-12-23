@@ -101,10 +101,7 @@ impl<T: AbstractField> CoreGroupCols<T> {
         self.folds.iter().cloned().sum()
     }
     fn index(&self) -> T {
-        self.index_bits
-            .iter()
-            .enumerate()
-            .fold(T::zero(), |sum, (i, bit)| sum + bit.clone() * T::from_canonical_usize(1 << i))
+        super::common::bit_value(&self.index_bits)
     }
     fn total_demand(&self) -> T {
         self.demand.iter().cloned().sum()

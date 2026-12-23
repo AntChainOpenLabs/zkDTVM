@@ -53,7 +53,7 @@ fn apex_family_fits(family: &prover_core::schema::composite::AirEntry) -> bool {
 
 #[cfg(test)]
 #[test]
-fn apex_decoder_accepts_height_22_and_piece_code_23() {
+fn apex_family_fits_height_22_and_piece_code_23() {
     use prover_core::schema::composite::AirEntry;
     let family = AirEntry { air: 1, log_height: 22, pieces: vec![23, 0] };
     assert!(apex_family_fits(&family));
@@ -233,10 +233,6 @@ pub(crate) fn encode_seal(
         main.push(Dimensions { width: chip.terminal_program().main_width, height: rows });
     }
     let plan = SealSizePlan::for_terminal(vk, &author.vk, &main, terminal).map_err(decode_error)?;
-    let algebra = encode_terminal(proof)?;
-    if algebra.len() != plan.algebra {
-        return Err(decode_error("Seal algebra differs from its wire geometry"));
-    }
     let mut bare = encode_header(
         &author.vk,
         pins,
@@ -246,7 +242,12 @@ pub(crate) fn encode_seal(
         &ids,
     )
     .map_err(|_| decode_error("Seal wire header"))?;
-    bare.extend_from_slice(&algebra);
+    let header = bare.len();
+    bare.reserve(plan.algebra + plan.opening.max_bytes());
+    encode_terminal(&mut bare, terminal)?;
+    if bare.len() - header != plan.algebra {
+        return Err(decode_error("Seal algebra differs from its wire geometry"));
+    }
     crate::seal::seal_codec::encode(&mut bare, &proof.opening_proof, plan.opening)
         .map_err(decode_error)?;
     let upper_bound = plan.upper_bound();
@@ -260,32 +261,29 @@ pub(crate) fn encode_seal(
     Ok(bare)
 }
 
-#[doc(hidden)]
-pub fn encode_terminal(proof: &Proof<TerminalSuite>) -> bincode::Result<Vec<u8>> {
-    let t = proof.terminal.as_ref().ok_or_else(|| decode_error("missing terminal payload"))?;
-    let mut out = Vec::new();
-    put_len(&mut out, t.lookup_nonce as usize)?;
-    put_value(&mut out, &t.gkr.root_denominator)?;
+fn encode_terminal(out: &mut Vec<u8>, t: &TerminalProof<E>) -> bincode::Result<()> {
+    put_len(out, t.lookup_nonce as usize)?;
+    put_value(out, &t.gkr.root_denominator)?;
     for layer in &t.gkr.layers {
         for r in &layer.rounds {
-            put_value(&mut out, &r.0)?;
+            put_value(out, &r.0)?;
         }
-        put_value(&mut out, &layer.children)?;
+        put_value(out, &layer.children)?;
     }
     for r in &t.joint.rounds {
-        put_value(&mut out, &r[0])?;
+        put_value(out, &r[0])?;
         for value in &r[2..] {
-            put_value(&mut out, value)?;
+            put_value(out, value)?;
         }
     }
     for layer in &t.endpoint.layers {
-        put_value(&mut out, &layer.subtotal)?;
+        put_value(out, &layer.subtotal)?;
         for r in &layer.rounds {
-            put_value(&mut out, &r.0)?;
+            put_value(out, &r.0)?;
         }
-        put_value(&mut out, &layer.children)?;
+        put_value(out, &layer.children)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(crate) struct SealSizePlan {

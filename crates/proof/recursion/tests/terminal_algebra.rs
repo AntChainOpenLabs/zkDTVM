@@ -206,6 +206,7 @@ fn mixed_height_gkr_joint_endpoint_matches_independent_oracles() {
         }
         bindings.push(affine);
     }
+    let gate_weights = [[EF::one()], [gate_alpha]];
     let mut chips = vec![
         RowChip::new(
             &program,
@@ -213,7 +214,7 @@ fn mixed_height_gkr_joint_endpoint_matches_independent_oracles() {
             None,
             bindings[0].clone(),
             input.point[1..].to_vec(),
-            vec![EF::one()],
+            &gate_weights[0],
         ),
         RowChip::new(
             &program,
@@ -221,7 +222,7 @@ fn mixed_height_gkr_joint_endpoint_matches_independent_oracles() {
             None,
             bindings[1].clone(),
             input.point[2..].to_vec(),
-            vec![gate_alpha],
+            &gate_weights[1],
         ),
     ];
     let initial = input.claim - input.weights[1];
@@ -508,7 +509,7 @@ fn joint_rounds_match_literal_mle_with_padding_and_phase_changes() {
                 Some(&preps[i]),
                 bindings[i].clone(),
                 qs[i].clone(),
-                weights[i].clone(),
+                &weights[i],
             )
         })
         .collect::<Vec<_>>();

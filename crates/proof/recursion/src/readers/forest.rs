@@ -588,8 +588,22 @@ pub(crate) fn seal_reading(
 ) -> Result<Compiled, String> {
     let live = plan.is_some();
     let started = std::time::Instant::now();
+    // The reader reservation covers the controller before the opening arrives.
+    // Materialize only the replayed prefix. The remaining wires, bindings and
+    // assertions still go through the normal completed-witness path.
+    let mut prefix = None;
     let (program, witness, result, tape) =
         circuit::execute_recording(plan, !live, || -> Result<_, String> {
+            let finish_with_prefix = || {
+                if let Some(plan) = plan {
+                    let mut rows = plan.program.record_prefix();
+                    circuit::with_replayed_values(|values, bindings| {
+                        rows.advance(&plan.program, values, bindings)
+                    });
+                    prefix = Some(rows);
+                }
+                finish_opening()
+            };
             let mut integers = IntegerRecorder::default();
             let mut hash = HashRecorder::new(31);
             let present = input(F::from_bool(body.is_some()));
@@ -602,7 +616,7 @@ pub(crate) fn seal_reading(
                         0,
                         present,
                         body,
-                        finish_opening,
+                        finish_with_prefix,
                         crate::readers::reader::composite::ControllerReader::Known(key, pin),
                         &mut integers,
                         credit,
@@ -620,7 +634,7 @@ pub(crate) fn seal_reading(
                         0,
                         present,
                         body,
-                        finish_opening,
+                        finish_with_prefix,
                         crate::readers::reader::composite::ControllerReader::Regional,
                         &mut integers,
                         credit,
@@ -664,6 +678,6 @@ pub(crate) fn seal_reading(
         integers,
         hash,
         live,
-        None,
+        prefix,
     )
 }

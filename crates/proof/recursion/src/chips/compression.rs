@@ -61,16 +61,20 @@ where
             ordinary.push(chip);
         }
     }
-    let ordinary = ordinary
-        .into_par_iter()
-        .map(|chip| {
-            (
-                chip.name(),
-                prover_core::engine::raw::HostTrace::from(chip.air.generate_trace(record)),
-            )
-        })
-        .collect::<Vec<_>>();
-    let controller = record.blake.controller_rows(&record.proof_records);
+    let (ordinary, controller) = join(
+        || {
+            ordinary
+                .into_par_iter()
+                .map(|chip| {
+                    (
+                        chip.name(),
+                        prover_core::engine::raw::HostTrace::from(chip.air.generate_trace(record)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        },
+        || record.blake.controller_rows(&record.proof_records),
+    );
     let raw_bytes = ordinary.iter().map(|(_, rows)| rows.admitted_raw_bytes()).sum::<usize>()
         + controller.owned_bytes();
     Stage { ordinary, blake, controller, main, raw_bytes }
@@ -173,31 +177,5 @@ impl RecursionAirRows for NativeBlake {
 
     fn generate_preprocessed_trace(&self, p: &RecursionProgram<F>) -> Option<CompressedMatrix<F>> {
         self.kind.generate_preprocessed_trace(p)
-    }
-}
-
-/// Staged native BLAKE3 witness builder writing directly into a `NativeWitnessWriter`.
-pub struct NativeBlakeStage(Stage);
-
-impl NativeBlakeStage {
-    pub fn prepare<S: prover_core::ProofProtocol>(
-        machine: &crate::readers::recursive::Verifier<S>,
-        record: &RecursionRecord,
-        shapes: &[(String, usize)],
-    ) -> Self {
-        Self(prepare(machine, record, shapes))
-    }
-
-    pub fn raw_bytes(&self) -> usize {
-        self.0.raw_bytes
-    }
-
-    pub fn finish<B: blake3_air::blake3::NativeWitnessWriter>(
-        self,
-        record: &RecursionRecord,
-        writer: &B,
-    ) -> Result<Vec<(String, prover_core::engine::raw::BackendTrace<B::Resident>)>, &'static str>
-    {
-        self.0.finish(record, writer)
     }
 }

@@ -12,7 +12,12 @@ use prover_core::{
     AirSet, Chip,
 };
 use recursion::chips::input::{InputAir, InputRecord};
-use rv32_air::input::{self as schema, Call, Frame, InputWord, Prefix};
+use rv64::byte::ByteCounts;
+use rv64_air::input::{self as schema, Call, Frame, InputWord, Prefix};
+use rv64_vm::{
+    rv64::{Calls, Header},
+    syscalls::SyscallCode as Code,
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -60,22 +65,32 @@ impl<P> InputKeys<P> {
     }
 }
 
-/// The request's real queue. Capture windows and proof packets do not reset it.
+type QueueNode = (u64, prover_core::schema::manifest::tree::Digest);
+
+/// The hint queue spans all capture windows and proof packets in a request.
 pub struct Queue {
     nodes: Vec<QueueNode>,
+    has_sponge: bool,
     state: CallState,
 }
-type QueueNode = (u64, prover_core::schema::manifest::tree::Digest);
+
 impl Queue {
-    pub fn new(lengths: impl IntoIterator<Item = u64>) -> Result<Self, &'static str> {
+    fn new(
+        storage: &mut prover_core::engine::working_set::Payload,
+        lengths: impl ExactSizeIterator<Item = u64> + DoubleEndedIterator,
+    ) -> Result<Self, &'static str> {
         use prover_core::schema::{
             input::{queue_empty, queue_node},
             manifest::tree::{integer, NativeHasher},
         };
+        let count = lengths.len();
+        let bytes = count.checked_mul(size_of::<QueueNode>()).ok_or("Input queue size")?;
+        storage.ensure(bytes).map_err(|_| "Input queue storage")?;
+        let mut nodes = Vec::new();
+        nodes.try_reserve_exact(count).map_err(|_| "Input queue allocation")?;
+        // Build from the tail so the next frame and its tail digest are last.
         let mut root = queue_empty(&mut NativeHasher)?;
-        let lengths = lengths.into_iter().collect::<Vec<_>>();
-        let mut nodes = Vec::with_capacity(lengths.len());
-        for length in lengths.into_iter().rev() {
+        for length in lengths.rev() {
             let tail = root;
             root = queue_node(
                 &mut NativeHasher,
@@ -84,39 +99,40 @@ impl Queue {
             )?;
             nodes.push((length, tail));
         }
-        Ok(Self { nodes, state: CallState::initial(root) })
+        Ok(Self { nodes, has_sponge: false, state: CallState::initial(root) })
     }
+
     pub fn state(&self) -> &CallState {
         &self.state
     }
+
     pub fn observe(
         &mut self,
-        call: rv32_vm::CallHeader,
+        call: &Header,
+        code: Code,
+        returned: u64,
         pushes: impl ExactSizeIterator<Item = u64>,
     ) -> Result<Option<(Call, Vec<Prefix>)>, &'static str> {
-        use prover_core::{
-            protocol::Val as F,
-            schema::{
-                input::queue_node,
-                manifest::tree::{integer, NativeHasher},
-            },
+        use prover_core::schema::{
+            input::queue_node,
+            manifest::tree::{integer, NativeHasher},
         };
-        use rv32_vm::syscalls::SyscallCode as Code;
-        if (call.code as u32 >> 8) & 255 != 0 {
+        if (code as u32 >> 8) & 255 != 0 {
             return if pushes.len() == 0 {
                 Ok(None)
             } else {
                 Err("hint insertion by numerical precompile")
             };
         }
-        if self.state.halted || call.guest_step <= self.state.previous_step {
+        if self.state.halted || call.step <= self.state.previous_step {
             return Err("Input capture call chronology");
         }
         let mut fact = Call {
-            guest_step: call.guest_step,
-            opcode: call.code.syscall_id(),
-            arguments: [call.arg0, call.arg1],
-            result: call.returned,
+            guest_step: call.step,
+            opcode: code.syscall_id(),
+            arguments: call.args,
+            result: returned,
+            sponge_root: code == Code::HALT && self.has_sponge,
             head_empty: false,
             head_length: 0,
             tail: [F::zero(); 16],
@@ -124,7 +140,7 @@ impl Queue {
             after_queue: self.state.queue,
         };
         let mut prefix = Vec::new();
-        match call.code {
+        match code {
             Code::HINT_LEN | Code::HINT_READ => {
                 if pushes.len() != 0 {
                     return Err("hint insertion during a hint read");
@@ -132,7 +148,7 @@ impl Queue {
                 if let Some(&(length, tail)) = self.nodes.last() {
                     fact.head_length = length;
                     fact.tail = tail;
-                    if call.code == Code::HINT_READ {
+                    if code == Code::HINT_READ {
                         self.nodes.pop();
                         fact.after_queue = tail;
                     }
@@ -162,15 +178,18 @@ impl Queue {
                 if pushes.len() != 0 {
                     return Err("hint insertion during COMMIT");
                 }
-                *self.state.digest.get_mut(call.arg0 as usize).ok_or("COMMIT word index")? =
-                    call.arg1;
+                let (index, value) =
+                    rv64::semantics::decoded::commit_digest_word(call.args[0], call.args[1])
+                        .ok_or("COMMIT word index")?;
+                self.state.digest[index] = value;
             }
             Code::HALT => {
                 if pushes.len() != 0 {
                     return Err("hint insertion during HALT");
                 }
                 self.state.halted = true;
-                self.state.exit_code = call.arg0;
+                self.state.exit_code = rv64::semantics::decoded::halt_exit_code(call.args[0])
+                    .ok_or("HALT exit code")?;
             }
             Code::PUBLIC_WRITE | Code::DEBUG_WRITE => {
                 if pushes.len() != 0 {
@@ -185,10 +204,13 @@ impl Queue {
     }
 }
 
+type PendingRows = std::sync::mpsc::Receiver<Result<Materialized, &'static str>>;
+
 pub struct Packet {
     pub(super) payload: Mutex<prover_core::engine::working_set::Payload>,
     pub(super) shapes: Vec<(Profile, String, usize)>,
     cached: Mutex<Option<Materialized>>,
+    pending: Mutex<Option<PendingRows>>,
     trace_bytes: usize,
     pub ordinal: u64,
     private_starts: [u32; Profile::INPUT.len()],
@@ -200,12 +222,14 @@ pub struct Packet {
     pub frames: Vec<Frame>,
     pub words: Vec<InputWord>,
 }
+
 impl Packet {
     fn empty(ordinal: u64, state: CallState) -> Self {
         Self {
             payload: Default::default(),
             shapes: Vec::new(),
             cached: Mutex::new(None),
+            pending: Mutex::new(None),
             trace_bytes: 0,
             ordinal,
             private_starts: [0; Profile::INPUT.len()],
@@ -218,6 +242,7 @@ impl Packet {
             words: Vec::new(),
         }
     }
+
     fn is_empty(&self) -> bool {
         self.calls.is_empty()
             && self.prefixes.is_empty()
@@ -225,11 +250,12 @@ impl Packet {
             && self.words.is_empty()
     }
 }
+
 struct Materialized {
     pass: CommitPass,
     public: Vec<F>,
     traces: BTreeMap<String, prover_core::engine::trace::CompressedMatrix<F>>,
-    byte_counts: [Option<rv32::byte::ByteCounts>; Profile::INPUT.len()],
+    byte_counts: [Option<ByteCounts>; Profile::INPUT.len()],
     _lease: Option<prover_core::engine::working_set::Lease>,
 }
 
@@ -251,31 +277,113 @@ fn group_public(
 }
 
 impl Packet {
+    fn materialized_bytes(&self, pass: CommitPass) -> usize {
+        let tables = if pass.collects_bytes() { self.shapes.len() } else { 0 };
+        self.trace_bytes + tables * ByteCounts::STORAGE_BYTES
+    }
+
     fn build_rows(
         &self,
         pass: CommitPass,
         budget: Option<&Arc<prover_core::engine::working_set::WorkingSet>>,
     ) -> Result<Materialized, &'static str> {
         let lease = budget
-            .map(|b| b.reserve_payload(self.trace_bytes))
+            .map(|b| b.reserve_payload(self.materialized_bytes(pass)))
             .transpose()
             .map_err(|_| "Input trace group budget")?;
-        let (record, _) = InputRecord::new(
+        self.build_reserved(pass, lease)
+    }
+
+    fn build_reserved(
+        &self,
+        pass: CommitPass,
+        lease: Option<prover_core::engine::working_set::Lease>,
+    ) -> Result<Materialized, &'static str> {
+        let InputRecord { traces, public, bytes } = InputRecord::new(
             &self.calls,
             &self.prefixes,
             &self.frames,
-            &self.words,
             self.before.clone(),
+            pass.collects_bytes(),
         )?;
-        let public = record.public.clone();
-        let (traces, byte_counts) = record.into_traces();
+        let [calls, prefixes, frames, compression] = bytes;
         Ok(Materialized {
             pass,
             public,
-            traces: traces.into_iter().collect(),
-            byte_counts: byte_counts.map(|counts| pass.collects_bytes().then_some(counts)),
+            traces,
+            // Words are materialized independently at slot 3.
+            byte_counts: [calls, prefixes, frames, None, compression],
             _lease: lease,
         })
+    }
+
+    fn build_words(
+        &self,
+        pass: CommitPass,
+        lease: Option<prover_core::engine::working_set::Lease>,
+    ) -> Result<Materialized, &'static str> {
+        let mut counts = pass.collects_bytes().then(ByteCounts::default);
+        let trace = schema::WordsAir.trace(&self.words, counts.as_mut())?;
+        let mut byte_counts = std::array::from_fn(|_| None);
+        byte_counts[Profile::InputWords.input().unwrap()] = counts;
+        let (_, name, _) = self.shapes.first().ok_or("InputWords missing shape")?;
+        Ok(Materialized {
+            pass,
+            public: Vec::new(),
+            traces: BTreeMap::from([(name.clone(), trace)]),
+            byte_counts,
+            _lease: lease,
+        })
+    }
+
+    pub(super) fn prepare_input<'scope>(
+        self: &Arc<Self>,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        budget: &Arc<prover_core::engine::working_set::WorkingSet>,
+        profile: Profile,
+    ) {
+        const MAX_HEADROOM_BYTES: usize = 96 << 30;
+
+        // Deduplication may have already built the rows to determine their exact height.
+        if !matches!(profile, Profile::InputWords | Profile::Input)
+            || self.cached.lock().unwrap().is_some()
+        {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap();
+        if pending.is_some() {
+            return;
+        }
+        let words_only = profile == Profile::InputWords;
+        let scratch_bytes = if words_only {
+            (1usize << self.shapes[0].2).max(4) * size_of::<&[InputWord]>()
+        } else {
+            0
+        };
+        let bytes = self.materialized_bytes(CommitPass::Manifest) + scratch_bytes;
+        if budget.available().saturating_sub(bytes) <= (budget.limit() / 3).min(MAX_HEADROOM_BYTES)
+        {
+            return;
+        }
+        let Ok(lease) = budget.reserve(bytes, "preparing input rows") else { return };
+        let packet = Arc::clone(self);
+        let (tx, rx) = std::sync::mpsc::channel();
+        *pending = Some(rx);
+        scope.spawn(move || {
+            let start = std::time::Instant::now();
+            let rows = if words_only {
+                packet.build_words(CommitPass::Manifest, Some(lease))
+            } else {
+                packet.build_reserved(CommitPass::Manifest, Some(lease))
+            };
+            if prover_core::diag_enabled() {
+                tracing::debug!(target: "zkdtvm::diagnostics",
+                    "EARLY_ROWS profile={profile:?} ordinal={} bytes={bytes} build_ns={}",
+                    packet.ordinal, start.elapsed().as_nanos()
+                );
+            }
+            let _ = tx.send(rows);
+        });
     }
 
     fn materialized(
@@ -286,28 +394,29 @@ impl Packet {
         pass: CommitPass,
         budget: Option<&Arc<prover_core::engine::working_set::WorkingSet>>,
     ) -> Result<
-        (prover_core::engine::trace::CompressedMatrix<F>, Vec<F>, Option<rv32::byte::ByteCounts>),
+        (prover_core::engine::trace::CompressedMatrix<F>, Vec<F>, Option<ByteCounts>),
         &'static str,
     > {
-        if profile == Profile::InputWords {
-            let _lease = budget
-                .map(|b| b.reserve_payload(self.trace_bytes))
-                .transpose()
-                .map_err(|_| "InputWords trace budget")?;
-            let mut counts = rv32::byte::ByteCounts::default();
-            let trace = schema::WordsAir.trace(&self.words, &mut counts)?;
-            let public = group_public(
-                Vec::new(),
-                width,
-                self.ordinal,
-                self.private_starts[profile.input().unwrap()],
-                0,
-            )?;
-            return Ok((trace, public, pass.collects_bytes().then_some(counts)));
-        }
         let mut cached = self.cached.lock().unwrap();
         if cached.is_none() {
-            *cached = Some(self.build_rows(pass, budget)?);
+            let receiver = self.pending.lock().unwrap().take();
+            *cached = Some(if let Some(rx) = receiver {
+                let start = std::time::Instant::now();
+                let rows = rx.recv().map_err(|_| "input row worker stopped")??;
+                if prover_core::diag_enabled() {
+                    tracing::debug!(target: "zkdtvm::diagnostics",
+                        "MAIN_EARLY_WAIT profile={profile:?} ordinal={} wait_ns={}",
+                        self.ordinal, start.elapsed().as_nanos()
+                    );
+                }
+                rows
+            } else if profile == Profile::InputWords {
+                // MainRows already owns this single matrix. Its writer workspace covers
+                // the segment index (at most 2^19 slices) and one byte counter table.
+                self.build_words(pass, None)?
+            } else {
+                self.build_rows(pass, budget)?
+            });
         }
         let group = cached.as_mut().unwrap();
         if group.pass.collects_bytes() != pass.collects_bytes() {
@@ -316,7 +425,11 @@ impl Packet {
         let trace = group.traces.remove(name).ok_or("Input original missing")?;
         let end = if profile == Profile::Input { self.private_end } else { 0 };
         let public = group_public(
-            group.public.clone(),
+            if profile == Profile::Input {
+                std::mem::take(&mut group.public)
+            } else {
+                Vec::with_capacity(width)
+            },
             width,
             self.ordinal,
             self.private_starts[profile.input().unwrap()],
@@ -351,7 +464,8 @@ impl SourceGeometry {
             if n == 0 && !self.mandatory {
                 0
             } else {
-                n.max(if self.kind == 4 { 2 } else { 1 }).next_power_of_two()
+                let minimum = if self.profile == Profile::InputCompression { 2 } else { 1 };
+                n.max(minimum).next_power_of_two()
             }
         })
     }
@@ -430,14 +544,11 @@ impl InputKeys {
 
     pub fn builder(
         keys: &[Self; Profile::INPUT.len()],
-        lengths: impl IntoIterator<Item = u64>,
+        lengths: impl ExactSizeIterator<Item = u64> + DoubleEndedIterator,
     ) -> Result<Builder, &'static str> {
-        let queue = Queue::new(lengths)?;
         let budget = keys[0].machine.working_set.clone();
         let mut queue_storage = prover_core::engine::working_set::Payload::new(budget.clone());
-        queue_storage
-            .ensure(queue.nodes.capacity() * std::mem::size_of::<QueueNode>())
-            .map_err(|_| "Input queue storage")?;
+        let queue = Queue::new(&mut queue_storage, lengths)?;
         let packet = Packet::empty(0, queue.state().clone());
         let sources = keys
             .iter()
@@ -445,13 +556,6 @@ impl InputKeys {
             .map(|(key, source)| {
                 let chip = &key.machine.chips[0];
                 let profile = chip.air.source_profile();
-                let kind = match chip.air {
-                    InputAir::Calls(_) => 0,
-                    InputAir::Prefix(_) => 1,
-                    InputAir::Frame(_) => 2,
-                    InputAir::Words(_) => 3,
-                    _ => 4,
-                };
                 let fixed = profile.exact_height.map(|h| 1 << h);
                 let program = chip.terminal_program();
                 // Even an empty BLAKE source has its real two-row padding.
@@ -459,7 +563,7 @@ impl InputKeys {
                 SourceGeometry {
                     profile: source,
                     name: chip.name(),
-                    kind,
+                    kind: source.input().unwrap(),
                     fixed,
                     width: program.main_width,
                     lookups: program.lookups.len(),
@@ -496,7 +600,7 @@ impl InputKeys {
                 .as_ref()
                 .map_or(usize::MAX, |b| b.packet_limit()),
         };
-        if !builder.fits(&builder.counts, false) {
+        if !builder.fits(&builder.counts, false, |_, _| true) {
             return Err("Input fixed tables exceed packet budget");
         }
         Ok(builder)
@@ -508,9 +612,16 @@ impl Builder {
             .iter()
             .filter(move |source| (source.profile == Profile::InputWords) == words_only)
     }
-    fn fits(&self, counts: &[usize; 5], words_only: bool) -> bool {
+    fn fits(
+        &self,
+        counts: &[usize; 5],
+        words_only: bool,
+        admit: impl Fn(&SourceGeometry, usize) -> bool,
+    ) -> bool {
         use p3_field::PrimeField32;
         use prover_core::{protocol::Val as F, ProofProtocol};
+        let mut heights = [0; Profile::INPUT.len()];
+        let mut same = !self.packet.is_empty();
         let mut cells = 0usize;
         for source in self.sources(words_only) {
             let rows = source.rows(counts);
@@ -519,18 +630,18 @@ impl Builder {
             {
                 return false;
             }
+            heights[source.kind] = rows;
             cells += rows * source.width;
+            same = same && rows == source.rows(&self.counts);
         }
-        if !self.packet.is_empty()
-            && self.sources(words_only).all(|s| s.rows(counts) == s.rows(&self.counts))
-        {
+        if same {
             return true;
         }
         let config = S::default();
         // The shared cache owns all materialized originals. Each physical
         // packet has its own Prep, Main, auxiliary and row workspace.
         self.sources(words_only).all(|source| {
-            let height = source.rows(counts);
+            let height = heights[source.kind];
             if height == 0 {
                 return true;
             }
@@ -548,15 +659,20 @@ impl Builder {
                 None,
             )
             .is_ok_and(|need| need.packet_peak + other_originals <= self.maximum_work)
+        }) && self.sources(words_only).all(|source| {
+            let rows = heights[source.kind];
+            rows == 0 || admit(source, rows.ilog2() as usize)
         })
     }
-    fn shapes(&self, counts: &[usize; 5], words_only: bool) -> Vec<(Profile, String, usize)> {
-        self.sources(words_only)
-            .filter_map(|source| {
-                let rows = source.rows(counts);
-                (rows != 0).then(|| (source.profile, source.name.clone(), rows.ilog2() as usize))
-            })
-            .collect()
+    fn plan_traces(&self, packet: &mut Packet, words_only: bool) {
+        // Reserve the original row count even if deduplication lowers the final height.
+        for source in self.sources(words_only) {
+            let rows = source.rows(&self.counts);
+            if rows != 0 {
+                packet.trace_bytes += rows * source.width * size_of::<F>();
+                packet.shapes.push((source.profile, source.name.clone(), rows.ilog2() as usize));
+            }
+        }
     }
 
     fn bind_private_budget(&mut self, packet: &mut Packet) -> Result<(), &'static str> {
@@ -585,12 +701,7 @@ impl Builder {
         let next = self.packet.ordinal.checked_add(1).ok_or("Input packet ordinal overflow")?;
         let replacement = Packet::empty(next, self.packet.after.clone());
         let mut packet = std::mem::replace(&mut self.packet, replacement);
-        packet.shapes = self.shapes(&self.counts, false);
-        packet.trace_bytes = self
-            .sources(false)
-            .map(|source| source.rows(&self.counts) * source.width * std::mem::size_of::<F>())
-            .sum();
-        packet.trace_bytes += Profile::INPUT.len() * rv32::byte::ByteCounts::STORAGE_BYTES;
+        self.plan_traces(&mut packet, false);
         if self.counts[4] > 2 {
             // Deduplication can lower the compression height. Reuse the rows that establish the
             // original's exact shape when the logical members are assigned to Byte scopes.
@@ -633,11 +744,7 @@ impl Builder {
             &mut self.words_payload,
             prover_core::engine::working_set::Payload::new(self.budget.clone()),
         );
-        packet.shapes = self.shapes(&self.counts, true);
-        packet.trace_bytes = self
-            .sources(true)
-            .map(|source| source.rows(&self.counts) * source.width * std::mem::size_of::<F>())
-            .sum();
+        self.plan_traces(&mut packet, true);
         self.bind_private_budget(&mut packet)?;
         self.counts[3] = 0;
         let next = &mut self.ordinals[profile.input().unwrap()];
@@ -660,14 +767,9 @@ impl Builder {
         counts[item.kind()] += 1;
         counts[4] += item.hashes();
         let fits = |this: &Self, counts: &[usize; 5], sink: &_| {
-            this.fits(counts, words_only)
-                && (!this.packet.is_empty()
-                    && this.sources(words_only).all(|s| s.rows(counts) == s.rows(&this.counts))
-                    || this.shapes(counts, words_only).into_iter().all(
-                        |(profile, name, height)| {
-                            NativeSink::admits_reader(sink, profile, &[&[(name, height)]])
-                        },
-                    ))
+            this.fits(counts, words_only, |source, log| {
+                NativeSink::admits_reader(sink, source.profile, &[&[(source.name.clone(), log)]])
+            })
         };
         if !fits(self, &counts, sink) {
             if words_only {
@@ -719,9 +821,61 @@ impl Builder {
         }
         Ok(())
     }
-    pub fn push_call(
+
+    /// Match each call to its side data in window order. Replay has already
+    /// placed the imported cells in the RAM buckets.
+    pub(super) fn push_window(
         &mut self,
-        call: rv32_vm::CallHeader,
+        calls: &Calls,
+        registry: &super::packet::Registry,
+        sink: &mut impl super::packet::NativeSink,
+    ) -> Result<(), String> {
+        let mut hint_lengths = calls.hint_lengths.iter();
+        let mut imports = calls.imports.iter();
+        let mut oracle_ends = calls.oracle_ends.iter();
+        let mut push_start = 0;
+        for call in &calls.headers {
+            let code = Code::try_from_u32(call.selector).ok_or("unknown Input syscall")?;
+            if call.selector & 0xff00 != 0 {
+                self.queue.has_sponge |=
+                    matches!(code, Code::KECCAK256_SHORT | Code::KECCAK256_INIT);
+                continue;
+            }
+            let returned = if code == Code::HINT_LEN {
+                *hint_lengths.next().ok_or("Input length missing")?
+            } else {
+                u64::from(call.selector)
+            };
+            let push_end = if code == Code::HINT_ORACLE {
+                *oracle_ends.next().ok_or("Input oracle boundary missing")?
+            } else {
+                push_start
+            };
+            let pushes =
+                calls.pushed_lengths.get(push_start..push_end).ok_or("Input oracle range")?;
+            self.push_call(call, code, returned, pushes.iter().copied(), registry, sink)?;
+            push_start = push_end;
+            if code == Code::HINT_READ {
+                let bytes = imports.next().ok_or("Input frame missing")?;
+                if bytes.len() as u64 != call.args[1] {
+                    return Err("Input frame length mismatch".into());
+                }
+                self.push_import(bytes, call.args[0], call.step, registry, sink)?;
+            }
+        }
+        if hint_lengths.len() + imports.len() + oracle_ends.len() != 0
+            || push_start != calls.pushed_lengths.len()
+        {
+            return Err("unused Input side data".into());
+        }
+        Ok(())
+    }
+
+    fn push_call(
+        &mut self,
+        call: &Header,
+        code: Code,
+        returned: u64,
         pushes: impl ExactSizeIterator<Item = u64>,
         registry: &super::packet::Registry,
         sink: &mut impl super::packet::NativeSink,
@@ -731,18 +885,23 @@ impl Builder {
             None
         } else {
             let nodes = &mut self.queue.nodes;
-            let needed = nodes.len() + extra;
+            let needed = nodes.len().checked_add(extra).ok_or("Input queue size")?;
             if needed > nodes.capacity() {
-                let capacity = needed.max(4).next_power_of_two();
-                self.queue_storage.ensure(capacity * std::mem::size_of::<QueueNode>())?;
-                nodes.reserve_exact(capacity - nodes.len());
+                let capacity =
+                    needed.max(4).checked_next_power_of_two().ok_or("Input queue size")?;
+                self.queue_storage.ensure(
+                    capacity.checked_mul(size_of::<QueueNode>()).ok_or("Input queue size")?,
+                )?;
+                nodes
+                    .try_reserve_exact(capacity - nodes.len())
+                    .map_err(|_| "Input queue allocation")?;
             }
             self.budget
                 .as_ref()
                 .map(|b| b.reserve_payload(extra * std::mem::size_of::<Prefix>()))
                 .transpose()?
         };
-        if let Some((call, prefixes)) = self.queue.observe(call, pushes)? {
+        if let Some((call, prefixes)) = self.queue.observe(call, code, returned, pushes)? {
             self.add(Item::Call(call), Some(self.queue.state().clone()), registry, sink)?;
             for prefix in prefixes {
                 self.add(Item::Prefix(prefix), None, registry, sink)?;
@@ -750,48 +909,50 @@ impl Builder {
         }
         Ok(())
     }
-    /// One logical frame header and bounded runs of consecutive word facts.
-    /// Each actual import still reaches the memory producer.
-    pub fn push_import(
+
+    /// Each InputWords row covers one segment within a 64 KiB page.
+    /// Zero-pad the final cell if the frame ends between cell boundaries.
+    fn push_import(
         &mut self,
-        import: &rv32_vm::HintImportObservation,
+        bytes: &[u8],
+        pointer: u64,
         step: u32,
-        mut import_word: impl FnMut(&InputWord) -> Result<(), String>,
         registry: &super::packet::Registry,
         sink: &mut impl super::packet::NativeSink,
     ) -> Result<(), String> {
-        let length = u32::try_from(import.bytes.len()).map_err(|_| "Input frame length")?;
-        let frame = Frame { guest_step: step, pointer: import.pointer, length };
+        const CELL_BYTES: usize = size_of::<u64>();
+
+        let length = u32::try_from(bytes.len()).map_err(|_| "Input frame length")?;
+        let frame = Frame { guest_step: step, pointer, length };
+        frame.validate()?;
         self.add(Item::Frame(frame), None, registry, sink)?;
-        if length == 0 {
-            return Ok(());
-        }
-        let mut offset = 0;
-        let total = length.div_ceil(4);
-        while offset < total {
-            let address =
-                import.pointer.checked_add(offset * 4).ok_or("Input frame address overflow")?;
-            let count = schema::word_segment_len(address, (total - offset) as usize);
-            let start = offset as usize * 4;
-            let end = (start + count * 4).min(import.bytes.len());
+
+        let total_cells = bytes.len().div_ceil(CELL_BYTES);
+        let mut cell_offset = 0;
+        while cell_offset < total_cells {
+            // Frame::validate checked the rounded span against the 48-bit limit.
+            let address = pointer + cell_offset as u64 * CELL_BYTES as u64;
+            let count = schema::word_segment_len(address, total_cells - cell_offset);
+            let byte_end = ((cell_offset + count) * CELL_BYTES).min(bytes.len());
             let mut words = [None; schema::WORDS_PER_SEGMENT];
-            for (i, chunk) in import.bytes[start..end].chunks(4).enumerate() {
-                let mut value = [0u8; 4];
+            for (i, chunk) in
+                bytes[cell_offset * CELL_BYTES..byte_end].chunks(CELL_BYTES).enumerate()
+            {
+                let mut value = [0u8; CELL_BYTES];
                 value[..chunk.len()].copy_from_slice(chunk);
-                let word = InputWord {
+                words[i] = Some(InputWord {
                     frame,
-                    offset: offset + i as u32,
-                    address: address + 4 * i as u32,
-                    value: u32::from_le_bytes(value),
-                };
-                import_word(&word)?;
-                words[i] = Some(word);
+                    offset: (cell_offset + i) as u32,
+                    address: address + CELL_BYTES as u64 * i as u64,
+                    value: u64::from_le_bytes(value),
+                });
             }
             self.add(Item::Words(words), None, registry, sink)?;
-            offset += count as u32;
+            cell_offset += count;
         }
         Ok(())
     }
+
     pub fn finish(
         mut self,
         registry: &super::packet::Registry,
@@ -807,5 +968,56 @@ impl InputKeys<()> {
         let air = InputAir::for_profile(profile);
         let machine = AirSet::new(S::default(), vec![Chip::new_terminal(air)], air.public_width());
         Self { machine, proving: (), verifying }
+    }
+}
+
+#[test]
+fn queue_admission_precedes_hashing() {
+    use prover_core::engine::working_set::{Payload, WorkingSet};
+    let mut storage = Payload::new(Some(WorkingSet::new(1)));
+    let frames = [1, 2].into_iter().inspect(|_| panic!("read before admission"));
+    assert_eq!(Queue::new(&mut storage, frames).err(), Some("Input queue storage"));
+    assert!(Queue::new(&mut storage, std::iter::empty()).unwrap().nodes.is_empty());
+}
+
+#[test]
+fn replay_preserves_input_rows_without_counting_bytes() {
+    let mut queue = Queue::new(&mut Default::default(), std::iter::empty()).unwrap();
+    let mut packet = Packet::empty(0, queue.state().clone());
+    // Cross the parallel compression threshold and leave a nonempty padding suffix.
+    let push = Code::HINT_ORACLE;
+    let arg = abi::OracleId::FpInverse.pack_arg0(32);
+    let header = Header { step: 1, selector: push as u32, args: [u64::from(arg), 0], end: 0 };
+    let (call, prefixes) = queue
+        .observe(&header, push, u64::from(push.syscall_id()), (0..257u32).map(u64::from))
+        .unwrap()
+        .unwrap();
+    packet.calls.push(call);
+    packet.prefixes = prefixes;
+    let read = Code::HINT_READ;
+    let header = Header { step: 2, selector: read as u32, args: [0x10000, 256], end: 0 };
+    let (call, _) = queue
+        .observe(&header, read, u64::from(read.syscall_id()), std::iter::empty())
+        .unwrap()
+        .unwrap();
+    packet.calls.push(call);
+    packet.frames.push(Frame { guest_step: header.step, pointer: header.args[0], length: 256 });
+
+    let manifest = packet.build_rows(CommitPass::Manifest, None).unwrap();
+    let replay = packet.build_rows(CommitPass::Proof, None).unwrap();
+    assert_eq!(
+        manifest.byte_counts.each_ref().map(Option::is_some),
+        [true, true, true, false, true]
+    );
+    assert!(replay.byte_counts.iter().all(Option::is_none));
+    assert_eq!(manifest.public, replay.public);
+    assert_eq!(manifest.traces.len(), 4);
+    assert_eq!(manifest.traces.len(), replay.traces.len());
+    for (name, trace) in manifest.traces {
+        let rows = &replay.traces[&name];
+        assert_eq!(trace.dimensions(), rows.dimensions());
+        for row in 0..trace.height() {
+            assert_eq!(trace.get_row(row), rows.get_row(row), "{name} row {row}");
+        }
     }
 }

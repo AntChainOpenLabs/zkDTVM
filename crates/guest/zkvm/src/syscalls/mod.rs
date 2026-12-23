@@ -1,3 +1,6 @@
+//! ECALL selectors are encoded as u32, including any immediate. Pass the result
+//! as usize in t0 so the high half of the RV64 register is always zero.
+
 mod aligned;
 mod bigint;
 mod bls12381;

@@ -1,21 +1,30 @@
 //! Catalog row order shared by setup and execution replay.
-use p3_field::{AbstractField, PrimeField32};
+
+use p3_field::AbstractField;
 use p3_matrix::dense::RowMajorMatrix;
 use prover_core::{
     engine::trace::{CompressedMatrix, PaddingRow},
     protocol::Val as F,
-    schema::static_provider::CatalogKind,
+    schema::static_provider::{CatalogKind, PROGRAM_ROM_PC_COLUMN},
 };
+use rv64_air::cpu::rom::RomRow;
+
+const CELL_BYTES: u64 = 8;
+const ADDRESS_LIMIT: u64 = 1 << 48;
+const LAST_CELL_ADDRESS: u64 = ADDRESS_LIMIT - CELL_BYTES;
+// Gaps exclude both endpoints. The first image cell can start at byte address 32.
+const FIRST_GAP_LOWER: u64 = 32 - CELL_BYTES;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ImageRow {
     pub gap: bool,
-    pub lower: u32,
-    pub upper: u32,
-    pub value: u32,
+    pub lower: u64,
+    pub upper: u64,
+    pub value: u64,
 }
+
 impl ImageRow {
-    pub fn contains(self, address: u32) -> bool {
+    pub fn contains(self, address: u64) -> bool {
         if self.gap {
             self.lower < address && address < self.upper
         } else {
@@ -24,20 +33,24 @@ impl ImageRow {
     }
 }
 
-/// The order here determines the authenticated catalogue row indices.
-pub(crate) fn image_rows(memory: &[(u32, u32)]) -> impl Iterator<Item = ImageRow> + '_ {
-    let last = memory.last().map_or(28, |&(address, _)| address);
-    let tail = (last < F::ORDER_U32 - 1).then_some(ImageRow {
+/// Emit initialized cells and gaps in the order used to authenticate image rows.
+pub(crate) fn image_rows(memory: &[(u64, u64)]) -> impl Iterator<Item = ImageRow> + '_ {
+    let last = memory.last().map_or(FIRST_GAP_LOWER, |&(address, _)| address);
+    let tail = (last < LAST_CELL_ADDRESS).then_some(ImageRow {
         gap: true,
         lower: last,
-        upper: F::ORDER_U32,
+        upper: ADDRESS_LIMIT - 1,
         value: 0,
     });
     memory
         .iter()
-        .scan(28, |lower, &(address, value)| {
-            assert!((32..F::ORDER_U32).contains(&address) && address.is_multiple_of(4));
-            let gap = (address > *lower + 4).then_some(ImageRow {
+        .scan(FIRST_GAP_LOWER, |lower, &(address, value)| {
+            assert!(
+                address > *lower
+                    && address <= LAST_CELL_ADDRESS
+                    && address.is_multiple_of(CELL_BYTES)
+            );
+            let gap = (address > *lower + CELL_BYTES).then_some(ImageRow {
                 gap: true,
                 lower: *lower,
                 upper: address,
@@ -50,6 +63,7 @@ pub(crate) fn image_rows(memory: &[(u32, u32)]) -> impl Iterator<Item = ImageRow
         .flat_map(|(gap, point)| gap.into_iter().chain([point]))
         .chain(tail)
 }
+
 fn padded(values: Vec<F>, width: usize) -> CompressedMatrix<F> {
     let n = values.len() / width;
     CompressedMatrix::new(
@@ -58,23 +72,45 @@ fn padded(values: Vec<F>, width: usize) -> CompressedMatrix<F> {
         n.max(1).next_power_of_two(),
     )
 }
-pub(crate) fn image_dictionary(memory: &[(u32, u32)]) -> CompressedMatrix<F> {
-    let mut values = Vec::new();
+
+pub(crate) fn image_dictionary(memory: &[(u64, u64)]) -> CompressedMatrix<F> {
+    let mut values = Vec::with_capacity(memory.len() * CatalogKind::Image.width());
     for ImageRow { gap, lower, upper, value } in image_rows(memory) {
         values.extend([F::one(), F::from_bool(gap)]);
-        for w in [lower, upper, value] {
-            values.push(F::from_canonical_u16(w as u16));
-            values.push(F::from_canonical_u16((w >> 16) as u16));
+        // Store both 48-bit bounds and the 64-bit value in little-endian 16-bit limbs.
+        for addr in [lower, upper] {
+            values.extend([0, 16, 32].map(|shift| F::from_canonical_u16((addr >> shift) as u16)));
         }
+        values.extend([0, 16, 32, 48].map(|shift| F::from_canonical_u16((value >> shift) as u16)));
     }
     padded(values, CatalogKind::Image.width())
 }
-pub(crate) fn rom_dictionary(rom: &[rv32_air::cpu::RomRow]) -> CompressedMatrix<F> {
-    let mut values = Vec::new();
+
+pub(crate) fn decode_rom(
+    base: u32,
+    instructions: &[rv64::Inst],
+) -> Result<Vec<RomRow>, &'static str> {
+    if instructions.len() > 1 << 23 {
+        return Err("Program dictionary exceeds 2^23 static instructions");
+    }
+    instructions
+        .iter()
+        .enumerate()
+        .map(|(index, &inst)| {
+            let pc = base.checked_add(4 * index as u32).ok_or("Program PC exceeds u32")?;
+            RomRow::new(pc, inst)
+        })
+        .collect()
+}
+
+pub(crate) fn rom_dictionary(rom: &[RomRow]) -> CompressedMatrix<F> {
+    let mut values = Vec::with_capacity(rom.len() * CatalogKind::Program.width());
     for row in rom {
-        let fields = row.rom_fields::<F>();
-        assert!(fields[0] != F::zero(), "program dictionary entry matches the ROM sentinel");
-        values.push(F::one());
+        let fields = row.preprocessed::<F>();
+        assert!(
+            fields[PROGRAM_ROM_PC_COLUMN] != F::zero(),
+            "program dictionary entry matches the ROM sentinel"
+        );
         values.extend(fields);
     }
     padded(values, CatalogKind::Program.width())

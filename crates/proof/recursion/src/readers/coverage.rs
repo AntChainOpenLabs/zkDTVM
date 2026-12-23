@@ -42,7 +42,7 @@ pub fn initial_rf_digest() -> Digest<F> {
     let cut = twist::Cut {
         step: [F::one(), F::zero()],
         microstep: F::zero(),
-        words: [[F::zero(); 2]; twist::REGISTERS],
+        words: [[F::zero(); twist::WORD_LIMBS]; twist::REGISTERS],
     };
     cut.digest(&mut NativeHasher).expect("canonical zero RF cut digest")
 }

@@ -197,6 +197,47 @@ impl RowWorkspace {
     }
 }
 
+// Count each reachable nonlinear node once, stopping at affine inputs.
+fn gate_operations<E>(program: &Program<E>, degree: usize, mut linear: impl FnMut(usize)) -> usize {
+    if degree <= 1 {
+        return 0;
+    }
+    let mut needed = vec![false; program.nodes.len()];
+    for &i in &program.gates {
+        needed[i] = program.info[i].row_degree > 1;
+    }
+    let mut operations = 0;
+    for i in (0..needed.len()).rev() {
+        if !needed[i] {
+            continue;
+        }
+        if program.info[i].row_degree <= 1 {
+            if program.info[i].row_degree == 1 {
+                linear(i);
+            }
+            continue;
+        }
+        operations += 1;
+        match program.nodes[i] {
+            Node::Add(a, b) | Node::Sub(a, b) | Node::Mul(a, b) => {
+                needed[a] = true;
+                needed[b] = true;
+            }
+            Node::Neg(a) => needed[a] = true,
+            _ => unreachable!("nonlinear gate inventory"),
+        }
+    }
+    operations
+}
+
+pub(crate) fn weighted_row_ops(operations: usize, degree: usize, height: usize) -> u128 {
+    height as u128 * (operations.max(1) * degree.max(1)) as u128
+}
+
+pub fn row_ops<E>(program: &Program<E>, degree: usize, height: usize) -> u128 {
+    weighted_row_ops(gate_operations(program, degree, |_| {}), degree, height)
+}
+
 /// Challenge-independent gate frontier bound. The concrete compiler may
 /// merge inputs or eliminate forms, never introduces more cut vertices.
 #[derive(Clone, Copy, Debug, Default)]
@@ -216,44 +257,23 @@ impl RowShape {
         program: &Program<E>,
         base: &[bool],
     ) -> Self {
-        let mut needed = vec![false; program.nodes.len()];
-        for &i in &program.gates {
-            needed[i] = program.info[i].row_degree > 1;
-        }
         let (scratch, shared) = gate_workspace_parts::<F, E>(program);
         let mut result = Self {
             binding: !program.lookups.is_empty(),
             count: program.step_count.as_ref().is_some_and(|(_, c)| !c.is_empty()),
             degree: program.gate_degree(),
-            base_gates: program.gates.iter().all(|&i| !needed[i] || base[i]),
+            base_gates: program.gates.iter().all(|&i| program.info[i].row_degree <= 1 || base[i]),
             plan: gate_plan_workspace(program) + shared as u128,
             scratch,
             ..Self::default()
         };
-        for i in (0..needed.len()).rev() {
-            if !needed[i] {
-                continue;
+        result.operations = gate_operations(program, result.degree, |i| {
+            if base[i] {
+                result.base += 1;
+            } else {
+                result.extension += 1;
             }
-            if program.info[i].row_degree <= 1 {
-                if program.info[i].row_degree == 1 {
-                    if base[i] {
-                        result.base += 1;
-                    } else {
-                        result.extension += 1;
-                    }
-                }
-                continue;
-            }
-            result.operations += 1;
-            match program.nodes[i] {
-                Node::Add(a, b) | Node::Sub(a, b) | Node::Mul(a, b) => {
-                    needed[a] = true;
-                    needed[b] = true;
-                }
-                Node::Neg(a) => needed[a] = true,
-                _ => unreachable!("nonlinear gate inventory"),
-            }
-        }
+        });
         result
     }
 
@@ -340,7 +360,7 @@ struct Scratch<F, E> {
 }
 
 impl<E: Field> GatePlan<E> {
-    pub fn joint<F: Field>(program: &Program<E>, weights: Vec<E>, beta: E, public: &[F]) -> Self
+    pub fn joint<F: Field>(program: &Program<E>, weights: &[E], beta: E, public: &[F]) -> Self
     where
         E: ExtensionField<F>,
     {
@@ -349,7 +369,7 @@ impl<E: Field> GatePlan<E> {
 
     fn compile<F: Field>(
         program: &Program<E>,
-        weights: Vec<E>,
+        weights: &[E],
         beta: E,
         public: &[F],
         omit_affine_roots: bool,
@@ -361,7 +381,7 @@ impl<E: Field> GatePlan<E> {
             .gates
             .iter()
             .copied()
-            .zip(weights)
+            .zip(weights.iter().copied())
             .filter(|&(i, _)| !omit_affine_roots || program.info[i].row_degree > 1)
             .collect::<Vec<_>>();
         let mut values = Vec::new();
@@ -756,14 +776,7 @@ impl<T: Field> Delta<T> {
     }
 }
 
-fn row_extent<F: Field>(matrix: &CompressedMatrix<F>) -> std::ops::Range<usize> {
-    let n = matrix.stored_height();
-    if matrix.padding_position == p3_matrix::compressed::PaddingPosition::Front {
-        matrix.total_height - n..matrix.total_height
-    } else {
-        0..n
-    }
-}
+use crate::engine::raw::row_extent;
 fn padding<F: Field>(matrix: &CompressedMatrix<F>, column: usize) -> F {
     let extent = row_extent(matrix);
     if extent.len() == matrix.total_height {
@@ -1030,7 +1043,9 @@ pub struct RowChip<'a, F: Field, E: ExtensionField<F>> {
     rows: RowSources<'a, F>,
     pub height: usize,
     pub q: Vec<E>,
-    pub gate_weights: Vec<E>,
+    pub gate_weights: &'a [E],
+    gate_constants: Vec<E::ExtensionPacking>,
+    root_weights: Vec<E::ExtensionPacking>,
     gate_columns: Option<GateFrontier<F, E>>,
     gate_folded: Option<PackedRows<F, E>>,
     gate_sum: E,
@@ -1149,7 +1164,7 @@ impl<'a, F: Field, E: ExtensionField<F>> RowChip<'a, F, E> {
         prep: Option<&'a CompressedMatrix<F>>,
         binding: Affine<E>,
         q: Vec<E>,
-        gate_weights: Vec<E>,
+        gate_weights: &'a [E],
     ) -> Self {
         Self::with_rows(
             program,
@@ -1165,7 +1180,7 @@ impl<'a, F: Field, E: ExtensionField<F>> RowChip<'a, F, E> {
         rows: RowSources<'a, F>,
         binding: Affine<E>,
         q: Vec<E>,
-        gate_weights: Vec<E>,
+        gate_weights: &'a [E],
     ) -> Self {
         Self::with_optional_binding(program, rows, Some(binding), q, gate_weights)
     }
@@ -1175,7 +1190,7 @@ impl<'a, F: Field, E: ExtensionField<F>> RowChip<'a, F, E> {
         rows: RowSources<'a, F>,
         binding: Option<Affine<E>>,
         q: Vec<E>,
-        gate_weights: Vec<E>,
+        gate_weights: &'a [E],
     ) -> Self {
         let MainRows::Compressed(main) = rows.main else {
             unreachable!("CPU rows use host matrices")
@@ -1209,6 +1224,8 @@ impl<'a, F: Field, E: ExtensionField<F>> RowChip<'a, F, E> {
             height,
             q,
             gate_weights,
+            gate_constants: Vec::new(),
+            root_weights: Vec::new(),
             gate_columns: None,
             gate_folded: None,
             gate_sum: E::zero(),
@@ -1280,6 +1297,21 @@ impl<'a, F: Field, E: ExtensionField<F>> RowChip<'a, F, E> {
     }
 
     fn prepare_gate(&mut self, plan: &GatePlan<E>) {
+        // Shared storage is reserved per source by gate_workspace_parts.
+        if !plan.roots.is_empty() {
+            self.gate_constants = plan
+                .nodes
+                .iter()
+                .map(|node| match *node {
+                    GateNode::Constant(v)
+                    | GateNode::Input(_, v)
+                    | GateNode::ShiftProduct(_, v) => E::ExtensionPacking::from_f(v),
+                    _ => E::ExtensionPacking::zero(),
+                })
+                .collect();
+            self.root_weights =
+                plan.roots.iter().map(|&(_, w)| E::ExtensionPacking::from_f(w)).collect();
+        }
         if plan.frontier.is_empty() {
             return;
         }
@@ -1379,18 +1411,6 @@ impl<'a, F: Field, E: ExtensionField<F>> RowChip<'a, F, E> {
         // All frontier inputs in the virtual tail are the same valid Boolean
         // row. Its gate polynomial is identically zero through every fold.
         let blocks = end.div_ceil(2 * lanes).min(len.div_ceil(lanes));
-        let constants = plan
-            .nodes
-            .iter()
-            .map(|node| match *node {
-                GateNode::Constant(v) | GateNode::Input(_, v) | GateNode::ShiftProduct(_, v) => {
-                    E::ExtensionPacking::from_f(v)
-                }
-                _ => E::ExtensionPacking::zero(),
-            })
-            .collect::<Vec<_>>();
-        let weights =
-            plan.roots.iter().map(|&(_, w)| E::ExtensionPacking::from_f(w)).collect::<Vec<_>>();
         let skip = if first { 0 } else { usize::from(!selector.is_zero()) };
         let mut values = (0..blocks)
             .into_par_iter()
@@ -1437,8 +1457,8 @@ impl<'a, F: Field, E: ExtensionField<F>> RowChip<'a, F, E> {
                                 }
                             },
                             layout,
-                            &constants,
-                            &weights,
+                            &self.gate_constants,
+                            &self.root_weights,
                             &mut scratch,
                         );
                         *value += eq[block] * gate;
@@ -1497,16 +1517,6 @@ impl<'a, F: Field, E: ExtensionField<F>> RowChip<'a, F, E> {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        let constants = plan
-            .nodes
-            .iter()
-            .map(|node| match *node {
-                GateNode::Constant(v) | GateNode::Input(_, v) | GateNode::ShiftProduct(_, v) => {
-                    E::ExtensionPacking::from_f(v)
-                }
-                _ => E::ExtensionPacking::zero(),
-            })
-            .collect::<Vec<_>>();
         let lanes = F::Packing::WIDTH;
         let len = 1usize << idx;
         let blocks = columns.stored.div_ceil(4 * lanes).min(len.div_ceil(lanes));
@@ -1551,7 +1561,7 @@ impl<'a, F: Field, E: ExtensionField<F>> RowChip<'a, F, E> {
                                 |i| at_x[i][0] + s * at_x[i][1],
                                 |_| unreachable!("base gate plan"),
                                 layout,
-                                &constants,
+                                &self.gate_constants,
                                 weights,
                                 &mut scratch,
                             );

@@ -18,7 +18,7 @@ pub unsafe extern "C" fn syscall_bn254_add(p: *mut [u32; 16], q: *const [u32; 16
     unsafe {
         asm!(
             "ecall",
-            in("t0") crate::syscalls::BN254_ADD,
+            in("t0") crate::syscalls::BN254_ADD as usize,
             in("a0") p,
             in("a1") q,
         );
@@ -28,9 +28,7 @@ pub unsafe extern "C" fn syscall_bn254_add(p: *mut [u32; 16], q: *const [u32; 16
     unreachable!()
 }
 
-/// Double a Bn254 point.
-///
-/// The result is stored in the first point.
+/// Double the Bn254 point and write the result back to `p`.
 ///
 /// # Safety
 ///
@@ -44,9 +42,9 @@ pub unsafe extern "C" fn syscall_bn254_double(p: *mut [u32; 16]) {
     unsafe {
         asm!(
             "ecall",
-            in("t0") crate::syscalls::BN254_DOUBLE,
+            in("t0") crate::syscalls::BN254_DOUBLE as usize,
             in("a0") p,
-            in("a1") 0,
+            in("a1") 0usize,
         );
     }
 

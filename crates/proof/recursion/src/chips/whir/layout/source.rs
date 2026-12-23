@@ -37,16 +37,11 @@ pub struct CoreSourceCols<T, const N: usize, const X: usize> {
     pub next_claim: T,
 }
 impl<T: AbstractField, const N: usize, const X: usize> CoreSourceCols<T, N, X> {
-    fn integer(bits: &[T]) -> T {
-        bits.iter()
-            .enumerate()
-            .fold(T::zero(), |s, (i, bit)| s + bit.clone() * T::from_canonical_usize(1 << i))
-    }
     pub fn source(&self) -> T {
-        Self::integer(&self.source_bits)
+        crate::chips::whir::common::bit_value(&self.source_bits)
     }
     pub fn logical_width(&self) -> T {
-        Self::integer(&self.width_bits)
+        crate::chips::whir::common::bit_value(&self.width_bits)
     }
 }
 pub(super) fn batch<AB: NativeAirBuilder<F = F>, const N: usize, const X: usize>(

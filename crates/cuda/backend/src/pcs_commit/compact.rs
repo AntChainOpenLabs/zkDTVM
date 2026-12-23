@@ -11,8 +11,8 @@ use cuda_kernels::{
     },
     matrix::{DeviceCompressedMatrixRef, MatrixStorage},
     ntt_mle::{
-        ntt_mle_compact, prefer_selected_final_groups, required_final_groups, stage_split,
-        NttBranch, NttOutput, NttQueries,
+        ntt_mle_compact, prefer_selected_final_groups, stage_split, NttBranch, NttOutput,
+        NttQueries, QueryLayout,
     },
     ops::compact::{compact_gather_columns, CompactColumn},
     pcs_commit::MerkleTree,
@@ -34,6 +34,15 @@ use std::{
         Arc, Mutex,
     },
 };
+
+// Resident tiles use one full physical pool and a fourfold encoding.
+const POOL_LOG_ROWS: usize = 22;
+const LOG_EXPANSION: usize = 2;
+const ENCODED_LOG_ROWS: usize = POOL_LOG_ROWS + LOG_EXPANSION;
+const COLUMN_BYTES: usize = size_of::<u32>() << ENCODED_LOG_ROWS;
+const HASH_BLOCK_WORDS: usize = 16;
+const CHAINING_BYTES: usize = 8 * COLUMN_BYTES;
+const MAX_TILE_COLUMNS: usize = 64;
 
 /// One proof's optional encoding grant, after its ordinary phases are reserved.
 #[derive(Clone)]
@@ -73,17 +82,26 @@ impl EncodingBudget {
     }
 }
 
-pub(crate) struct RetainedTile {
-    pub(crate) pool: usize,
-    pub(crate) first: usize,
-    pub(crate) count: usize,
-    pub(crate) stride: usize,
-    pub(crate) values: DeviceAllocation<BackendVal>,
+struct RetainedTile {
+    first: usize,
+    count: usize,
+    stride: usize,
+    values: DeviceAllocation<BackendVal>,
 }
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum QueryFailure {
+    SecondGather,
+    Tail,
+}
+
 #[derive(Default)]
-pub(crate) struct RetainedEncoding {
-    pub(crate) prefix: Vec<usize>,
-    pub(crate) tiles: Vec<RetainedTile>,
+struct RetainedPool {
+    prefix: usize,
+    tiles: Vec<RetainedTile>,
+    #[cfg(test)]
+    failure: Option<QueryFailure>,
 }
 
 /// Encoded columns with explicit storage geometry and mapped query addresses.
@@ -107,8 +125,6 @@ pub struct CompactDeviceSource {
     pub extension_interleaved: bool,
 }
 
-#[cfg(test)]
-mod tests;
 impl CompactDeviceSource {
     pub fn base(m: DeviceCompressedMatrixRef<BackendVal>) -> Self {
         Self {
@@ -532,7 +548,7 @@ pub struct CompactCommitData {
     pub tile_bytes: usize,
     pub encoding_budget: Option<EncodingBudget>,
     stride_bits: Vec<usize>,
-    retained: Mutex<RetainedEncoding>,
+    retained: Mutex<Vec<RetainedPool>>,
 }
 
 impl CompactCommitData {
@@ -554,6 +570,15 @@ impl CompactCommitData {
                 let original = source.dimensions();
                 if dim == original {
                     Ok(0)
+                } else if layout.kind() == PairedBatchKind::P
+                    && layout.geometry() == pcs::whir::paired::CompactGeometry::CORE
+                    && original.width == 30
+                    && dim.width == 120
+                    && original.height == 4 * dim.height
+                {
+                    // The trusted source plan has explicitly requested four
+                    // interleaved rows for WideHigh P, never infer it by width alone.
+                    Ok(2)
                 } else if layout.kind() != PairedBatchKind::Preprocessed
                     && dim
                         == prover_core::engine::hart_rows::stride_dimensions(
@@ -587,7 +612,7 @@ impl CompactCommitData {
             tile_bytes,
             encoding_budget: None,
             stride_bits,
-            retained: Mutex::new(RetainedEncoding::default()),
+            retained: Mutex::new(Vec::new()),
         })
     }
 
@@ -779,6 +804,7 @@ impl CompactCommitData {
             0..self.layout.physical_dimensions()[pool_index].width,
             queries,
             None,
+            None,
             stream,
             allocator,
             consume,
@@ -791,6 +817,7 @@ impl CompactCommitData {
         range: Range<usize>,
         queries: Option<&[u32]>,
         row_words: Option<u64>,
+        resident_tile_columns: Option<usize>,
         stream: &Arc<CudaStream>,
         allocator: &CudaMemPool,
         mut consume: impl FnMut(usize, usize, EncodedTile<'_>) -> Result<(), &'static str>,
@@ -802,11 +829,10 @@ impl CompactCommitData {
         let interval = self.branch.rows(h as u32, self.log_blowup as u32, 0);
         let local_blowup = (interval.len().ilog2() as usize) - h;
         let total_log = interval.len().ilog2() as usize;
-        let local_queries =
-            queries.map(|q| q.iter().map(|&q| q - interval.start as u32).collect::<Vec<_>>());
         let width = range.len();
-        let groups =
-            local_queries.as_ref().map(|q| required_final_groups(h as u32, local_blowup as u32, q));
+        let layout =
+            queries.map(|q| QueryLayout::new(h as u32, self.log_blowup as u32, self.branch, q));
+        let groups = layout.as_ref().map(QueryLayout::group_count);
         let geometry = stage_split(total_log as u32);
         let available = allocator.fast_available_bytes().map_err(|_| "compact phase capacity")?;
         let query_bytes = queries.map_or(0, |q| q.len() * 4);
@@ -827,41 +853,34 @@ impl CompactCommitData {
                 );
             }
         }
-        let selected_width = match (&groups, geometry) {
-            (Some(g), Some([prefix, suffix])) if !g.is_empty() => self.tile_columns(
+        let selected_width = match (groups, geometry) {
+            (Some(g), Some([prefix, suffix])) if g != 0 => self.tile_columns(
                 pool_index,
-                (g.len() << suffix) * 4,
-                query_bytes + ((1usize << prefix) + g.len()) * 4,
+                (g << suffix) * 4,
+                query_bytes + ((1usize << prefix) + g) * 4,
                 available,
             ),
             _ => 0,
         };
-        let packed = groups.as_ref().is_some_and(|g| {
+        let packed = groups.is_some_and(|g| {
             prefer_selected_final_groups(
                 h as u32,
                 local_blowup as u32,
                 width,
                 dense_width,
                 selected_width,
-                g.len(),
+                g,
             )
         });
-        let tile_columns = if packed { selected_width } else { dense_width };
+        let tile_columns =
+            resident_tile_columns.unwrap_or(if packed { selected_width } else { dense_width });
         if tile_columns == 0 {
             return Err("compact phase cannot fit one dense or packed column");
         }
-        let query_plan = queries
-            .map(|queries| {
-                NttQueries::new(
-                    h as u32,
-                    self.log_blowup as u32,
-                    self.branch,
-                    queries,
-                    packed,
-                    stream,
-                    allocator,
-                )
-                .map_err(|_| "compact query layout upload")
+        let query_plan = layout
+            .map(|layout| {
+                NttQueries::from_layout(layout, packed, stream, allocator)
+                    .map_err(|_| "compact query layout upload")
             })
             .transpose()?;
         let column_stride = query_plan.as_ref().map_or(1usize << total_log, |q| q.column_stride);
@@ -896,16 +915,27 @@ impl CompactCommitData {
                     "compact encoder allocation"
                 })?;
                 unsafe {
-                    ntt_mle_compact(
-                        columns.as_ptr(),
-                        h as u32,
-                        count as u32,
-                        encoded.as_mut_ptr().cast(),
-                        self.log_blowup as u32,
-                        self.branch,
-                        requested,
-                        stream.as_raw(),
-                    ).map_err(|_| "CUDA NTT launch")?;
+                    if resident_tile_columns.is_some() {
+                        cuda_kernels::ntt_mle::ntt_cpu_full(
+                            columns.as_ptr(),
+                            count,
+                            encoded.as_mut_ptr().cast(),
+                            stream.as_raw(),
+                        )
+                        .map_err(|_| "CUDA CpuFull NTT launch")?;
+                    } else {
+                        ntt_mle_compact(
+                            columns.as_ptr(),
+                            h as u32,
+                            count as u32,
+                            encoded.as_mut_ptr().cast(),
+                            self.log_blowup as u32,
+                            self.branch,
+                            requested,
+                            stream.as_raw(),
+                        )
+                        .map_err(|_| "CUDA NTT launch")?;
+                    }
                 }
                 consume(
                     first,
@@ -918,6 +948,77 @@ impl CompactCommitData {
                 )
             },
         )
+    }
+
+    // A resident single-chunk P row can trade the streaming absorber's
+    // 16 partial words for 16 more encoded columns within the same peak.
+    fn auxiliary_tile(&self, allocator: &CudaMemPool) -> Option<usize> {
+        if self.layout.kind() != PairedBatchKind::P
+            || self.branch != NttBranch::FULL
+            || self.log_blowup != LOG_EXPANSION
+            || self.layout.pools().len() != 1
+            || self.layout.pools()[0].physical_log_height != POOL_LOG_ROWS
+            || !self.sources.iter().all(|s| matches!(s, CompactSource::Device(_)))
+        {
+            return None;
+        }
+        let width = self.layout.physical_dimensions()[0].width;
+        if !(32..=256).contains(&width) || width % HASH_BLOCK_WORDS != 0 {
+            return None;
+        }
+        let free = allocator.fast_available_bytes().ok()?;
+        let column = COLUMN_BYTES;
+        if self.tile_columns(0, column, 0, free) >= width {
+            return None; // Already covered by the stateless single-tile hash.
+        }
+        let stream_state = Blake3Rows::storage_bytes(ENCODED_LOG_ROWS, width as u64);
+        let stream_columns = self.tile_columns(0, column, 0, free.saturating_sub(stream_state));
+        let unit = column + size_of::<CompactColumn>();
+        let peak = free.min(stream_state + stream_columns * unit);
+        let budget = peak.saturating_sub(CHAINING_BYTES).min(self.tile_bytes);
+        let tile =
+            (budget / unit).min(MAX_TILE_COLUMNS).min(width) / HASH_BLOCK_WORDS * HASH_BLOCK_WORDS;
+        (tile >= HASH_BLOCK_WORDS).then_some(tile)
+    }
+
+    // One resident RV64 CpuFull table. Use complete 16-column suffix
+    // groups and keep at least two thirds of free memory for other work.
+    fn cpu_full_tile(&self, allocator: &CudaMemPool) -> Option<usize> {
+        use prover_core::schema::manifest::profile::CPU_FULL_WIDTH;
+
+        const ROWS_PER_POOL_ROW: usize = 2;
+
+        let [CompactSource::Packed(input)] = self.sources.as_slice() else { return None };
+        if self.layout.kind() != PairedBatchKind::Main
+            || self.layout.geometry() != pcs::whir::paired::CompactGeometry::CORE
+            || self.branch != NttBranch::FULL
+            || self.log_blowup != LOG_EXPANSION
+            || self.encoding_budget.is_some()
+            || input.total_height != ROWS_PER_POOL_ROW << POOL_LOG_ROWS
+            || input.element_bytes.len() != CPU_FULL_WIDTH
+            || !matches!(input.backing, cuda_kernels::matrix::PackedBacking::Device(_))
+            || self.layout.pools().len() != 1
+            || self.layout.pools()[0].physical_log_height != POOL_LOG_ROWS
+            || self.layout.physical_dimensions()[0].width != CPU_FULL_WIDTH * ROWS_PER_POOL_ROW
+        {
+            return None;
+        }
+        let free = allocator.fast_available_bytes().ok()?;
+        let budget = (free / 3).saturating_sub(CHAINING_BYTES).min(self.tile_bytes);
+        let capacity = budget / (COLUMN_BYTES + size_of::<CompactColumn>());
+        // Bound scratch to 4 GiB of encoded values and 512 MiB of CVs.
+        let tile = capacity.min(MAX_TILE_COLUMNS) / HASH_BLOCK_WORDS * HASH_BLOCK_WORDS;
+        if tile == 0 {
+            return None;
+        }
+        if prover_core::witness_diagnostics() {
+            tracing::debug!(
+                target: "zkdtvm::diagnostics",
+                "CPU_COMMIT logical={CPU_FULL_WIDTH} physical={} tile={tile} free={free} cv={CHAINING_BYTES} budget={budget}",
+                CPU_FULL_WIDTH * ROWS_PER_POOL_ROW,
+            );
+        }
+        Some(tile)
     }
 
     pub fn commit(
@@ -938,8 +1039,8 @@ impl CompactCommitData {
                     .ilog2() as usize
             })
             .collect::<Vec<_>>();
-        let mut retained =
-            RetainedEncoding { prefix: vec![0; dimensions.len()], tiles: Vec::new() };
+        let mut retained = Vec::with_capacity(dimensions.len());
+        retained.resize_with(dimensions.len(), RetainedPool::default);
         let bottom =
             if fold_bottom { cuda_kernels::pcs_commit::COMPACT_PARK_BOTTOM_LAYERS } else { 0 };
         let retained_heights = heights.iter().map(|&h| h - bottom).collect::<Vec<_>>();
@@ -966,12 +1067,18 @@ impl CompactCommitData {
                 if fold_bottom {
                     absorber.fold_bottom_five();
                 }
+                let resident_tile_columns =
+                    self.cpu_full_tile(allocator).or_else(|| self.auxiliary_tile(allocator));
+                if resident_tile_columns.is_some() {
+                    absorber.use_cpu_full_blocks();
+                }
                 for (index, &pool) in pools.iter().enumerate() {
                     self.encoded_columns(
                         pool,
                         0..dimensions[pool].width,
                         None,
                         (index == 0).then_some(total_words),
+                        resident_tile_columns,
                         stream,
                         allocator,
                         |first, count, tile| {
@@ -982,14 +1089,14 @@ impl CompactCommitData {
                             }
                             // Retain only the actual whole tiles from this one encoding
                             // sequence. An insufficient quota never changes its geometry.
-                            if first == retained.prefix[pool]
+                            let cached = &mut retained[pool];
+                            if first == cached.prefix
                                 && self.encoding_budget.as_ref().is_some_and(|b| {
                                     b.retain(self.layout.kind(), tile.values.byte_len())
                                 })
                             {
-                                retained.prefix[pool] += count;
-                                retained.tiles.push(RetainedTile {
-                                    pool,
+                                cached.prefix += count;
+                                cached.tiles.push(RetainedTile {
                                     first,
                                     count,
                                     stride: tile.column_stride,
@@ -1003,7 +1110,9 @@ impl CompactCommitData {
                 Ok(())
             },
         )?;
-        tracing::debug!(kind=?self.layout.kind(), retained_bytes=retained.tiles.iter().map(|t| t.values.byte_len()).sum::<usize>(), ?retained.prefix, "Retained Compact encoding");
+        tracing::debug!(kind=?self.layout.kind(),
+            retained_bytes=retained.iter().flat_map(|p| &p.tiles).map(|t| t.values.byte_len()).sum::<usize>(),
+            prefix=?retained.iter().map(|p| p.prefix).collect::<Vec<_>>(), "Retained Compact encoding");
         *self.retained.lock().expect("Compact encoding owner") = retained;
         tree.max_log_n += bottom;
         Ok(tree)
@@ -1030,6 +1139,7 @@ impl CompactCommitData {
                 dims.width,
                 &queries,
                 rows.as_mut_ptr().wrapping_add(offsets[pool]),
+                false,
                 stream,
                 allocator,
             )?;
@@ -1087,7 +1197,11 @@ impl CompactCommitData {
         d: &crate::row_eval::numerics::Terminal<'_>,
     ) -> Result<Vec<Vec<BackendChallenge>>, &'static str> {
         let coefficients = if self.layout.kind() == PairedBatchKind::P { 5 } else { 1 };
-        self.stride_bits.iter().copied().zip(self.layout.source_dimensions()).enumerate()
+        self.stride_bits
+            .iter()
+            .copied()
+            .zip(self.layout.source_dimensions())
+            .enumerate()
             .filter(|(_, (bits, _))| *bits != 0)
             .map(|(source, (bits, dims))| {
                 let count = dims.height;
@@ -1097,20 +1211,36 @@ impl CompactCommitData {
                 let columns = d.upload(staged.views)?;
                 let eq = d.eq(&point[..count.ilog2() as usize])?;
                 let blocks = count.div_ceil(256);
-                let partial = d.alloc::<BackendChallenge>(blocks * dims.width)?;
+                let wide_high_p = coefficients == 5 && scalar_width == 30 && bits == 2;
+                let output_width = if wide_high_p { 24 } else { dims.width };
+                let partial = d.alloc::<BackendChallenge>(blocks * output_width)?;
                 unsafe {
                     cuda_check(cuda_kernels::ops::compact::compact_stride_dot(
-                        columns.as_ptr().cast(), eq.as_ptr().cast(), partial.as_mut_ptr().cast(),
-                        count as u32, scalar_width as u32, bits as u32, d.stream.as_raw(),
+                        columns.as_ptr().cast(),
+                        eq.as_ptr().cast(),
+                        partial.as_mut_ptr().cast(),
+                        count as u32,
+                        scalar_width as u32,
+                        bits as u32,
+                        u32::from(wide_high_p),
+                        d.stream.as_raw(),
                     ))
-                }.map_err(|_| "compact stride claim evaluation")?;
-                let values = d.sums(&partial, blocks, dims.width)?;
-                Ok(values.chunks_exact(coefficients).map(|column| {
-                    column.iter().enumerate().map(|(k, &value)| {
-                        value * <BackendChallenge as AbstractExtensionField<BackendVal>>::monomial(k)
-                    }).sum()
-                }).collect())
-            }).collect()
+                }
+                .map_err(|_| "compact stride claim evaluation")?;
+                let values = d.sums(&partial, blocks, output_width)?;
+                if wide_high_p {
+                    return Ok(values);
+                }
+                Ok(values
+                    .chunks_exact(coefficients)
+                    .map(|column| {
+                        column.iter().enumerate().map(|(k, &value)| {
+                            value * <BackendChallenge as AbstractExtensionField<BackendVal>>::monomial(k)
+                        }).sum()
+                    })
+                    .collect())
+            })
+            .collect()
     }
 
     fn query_pool(
@@ -1119,19 +1249,27 @@ impl CompactCommitData {
         width: usize,
         queries: &[u32],
         output: *mut BackendVal,
+        column_major: bool,
         stream: &Arc<CudaStream>,
         allocator: &CudaMemPool,
     ) -> Result<(), &'static str> {
         let h = self.layout.pools()[pool].physical_log_height;
+        let row_width = if column_major { 0 } else { width as u32 };
         let mut retained = self.retained.lock().expect("Compact encoding owner");
-        let prefix = retained.prefix.get(pool).copied().unwrap_or(0);
+        // Retirement is irreversible even if a later gather or regeneration fails.
+        let cached = retained.get_mut(pool).map(std::mem::take).unwrap_or_default();
+        let prefix = cached.prefix;
         if prefix != 0 {
             let origin = self.branch.rows(h as u32, self.log_blowup as u32, 0).start as u32;
             let local = queries.iter().map(|q| q - origin).collect::<Vec<_>>();
             let qdev = DeviceAllocation::from_host_staged(&local, stream, allocator)
                 .map_err(|_| "compact retained query upload")?;
-            for tile in retained.tiles.iter_mut().filter(|tile| tile.pool == pool) {
+            for mut tile in cached.tiles {
                 tile.values.rebind_drop_stream(stream);
+                #[cfg(test)]
+                if tile.first != 0 && cached.failure == Some(QueryFailure::SecondGather) {
+                    return Err("injected second gather failure");
+                }
                 unsafe {
                     cuda_check(compact_gather_columns(
                         tile.values.as_ptr().cast(),
@@ -1140,7 +1278,7 @@ impl CompactCommitData {
                         tile.stride,
                         tile.count as u32,
                         queries.len() as u32,
-                        width as u32,
+                        row_width,
                         tile.first as u32,
                         stream.as_raw(),
                     ))
@@ -1156,9 +1294,14 @@ impl CompactCommitData {
             prefix..width,
             Some(queries),
             None,
+            None,
             stream,
             allocator,
             |first, count, tile| unsafe {
+                #[cfg(test)]
+                if cached.failure == Some(QueryFailure::Tail) {
+                    return Err("injected tail regeneration failure");
+                }
                 cuda_check(compact_gather_columns(
                     tile.values.as_ptr().cast(),
                     tile.queries.expect("requested queries are mapped").as_ptr(),
@@ -1166,7 +1309,7 @@ impl CompactCommitData {
                     tile.column_stride,
                     count as u32,
                     queries.len() as u32,
-                    width as u32,
+                    row_width,
                     first as u32,
                     stream.as_raw(),
                 ))
@@ -1177,10 +1320,6 @@ impl CompactCommitData {
             regenerated_columns=width-prefix,
             regenerated_codeword_bytes=(width-prefix)*(4 << (h+self.log_blowup)),
             "Compact late encoding coverage");
-        retained.tiles.retain(|tile| tile.pool != pool);
-        if let Some(prefix) = retained.prefix.get_mut(pool) {
-            *prefix = 0;
-        }
         Ok(())
     }
 
@@ -1251,7 +1390,7 @@ impl CompactCommitData {
                 for (pool, dims) in
                     dimensions.iter().enumerate().filter(|(p, _)| levels[*p] == level)
                 {
-                    let rows = DeviceAllocation::<BackendVal>::alloc_async_from_pool(
+                    let columns = DeviceAllocation::<BackendVal>::alloc_async_from_pool(
                         queries.len() * dims.width,
                         stream.clone(),
                         allocator,
@@ -1261,27 +1400,12 @@ impl CompactCommitData {
                         pool,
                         dims.width,
                         &queries,
-                        rows.as_mut_ptr(),
+                        columns.as_mut_ptr(),
+                        true,
                         stream,
                         allocator,
                     )?;
-                    let columns = DeviceAllocation::<BackendVal>::alloc_async_from_pool(
-                        rows.len(),
-                        stream.clone(),
-                        allocator,
-                    )
-                    .map_err(|_| "compact subtree columns")?;
                     unsafe {
-                        cuda_kernels::cudart::error::cuda_check(
-                            cuda_kernels::matrix_utils::transpose_outplace_cuda(
-                                rows.as_ptr().cast(),
-                                columns.as_mut_ptr().cast(),
-                                queries.len(),
-                                dims.width,
-                                stream.as_raw(),
-                            ),
-                        )
-                        .map_err(|_| "CUDA transpose outplace launch")?;
                         absorber
                             .absorb(columns.as_ptr().cast(), dims.width, digests, stride)
                             .map_err(|_| "compact subtree leaf hashing")?;
@@ -1312,20 +1436,20 @@ impl CompactCommitData {
                 dims.width,
                 &queries,
                 openings.as_mut_ptr().wrapping_add(offsets[pool]),
+                false,
                 stream,
                 allocator,
             )?;
         }
         let slots = slots.into_iter().map(|q| q as u32).collect::<Vec<_>>();
         let low = cuda_kernels::ops::iopp::get_merkle_paths(
-            &[&rebuilt],
+            &rebuilt,
             packed_height as u32,
             &slots,
             stream,
             allocator,
         )?;
-        for (upper, mut path) in paths.iter_mut().zip(low) {
-            let mut full = path.remove(0);
+        for (upper, mut full) in paths.iter_mut().zip(low) {
             full.truncate(bottom_layers);
             full.append(upper);
             *upper = full;
@@ -1333,3 +1457,6 @@ impl CompactCommitData {
         self.download_queries(openings, &offsets, unique.len(), stream)
     }
 }
+
+#[cfg(test)]
+mod tests;

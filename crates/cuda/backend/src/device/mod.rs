@@ -67,6 +67,7 @@ use prover_core::{
         },
         cost::ExecutionTopology,
         gkr::{GkrProof, InputClaim},
+        hart_rows::NativePacking,
         raw::{BackendTrace, MatrixId, PackedBytes, Rows},
         row_protocol::{JointInputs, LookupInputs, TerminalNumerics},
         rows::{LocalAuxiliaryInput, RowSources},
@@ -118,8 +119,10 @@ pub struct Device {
     live_ram_events: Arc<AtomicUsize>,
     staged_ram_events: Arc<AtomicUsize>,
     ram_sort_pending: Arc<AtomicBool>,
+
     native_cpu_group_width: Arc<AtomicUsize>,
     prefetch: Arc<Mutex<PrefetchLedger>>,
+    pending_main: Arc<PendingMain>,
     park_completion: Arc<Mutex<Option<CudaEvent>>>,
     bytes: usize,
     failure: Arc<Mutex<Option<RuntimeError>>>,
@@ -127,15 +130,18 @@ pub struct Device {
 }
 
 impl Device {
+    // Choose and charge the same set under the ledger lock. No CUDA operations
+    // or allocation of device memory may run inside the selector.
     fn reserve_prefetch(
         &self,
-        bytes: usize,
         limit: usize,
         is_main: bool,
+        select: impl FnOnce(usize) -> usize,
     ) -> Option<PrefetchReservation> {
         let mut ledger = self.prefetch.lock().unwrap();
+        let bytes = select(limit.saturating_sub(ledger.used_bytes));
         let used = ledger.used_bytes.checked_add(bytes)?;
-        if used > limit || (is_main && ledger.main_active) {
+        if used > limit || (is_main && (ledger.main_active || bytes == 0)) {
             return None;
         }
         ledger.used_bytes = used;
@@ -205,6 +211,9 @@ impl Device {
                 Arc::new(PinnedParkPool::new(&host, device, 4 << 30, "CUDA native Main park"));
             let preallocate = if host.limit() >= 320usize << 30 {
                 initial_park
+            } else if role == DeviceRole::Single && host.limit() == 168usize << 30 {
+                // Reserve eight 4 GiB Main slabs within the same host limit.
+                (32usize << 30).min(initial_park)
             } else if host.limit() >= 96usize << 30 {
                 let step = 4usize << 30;
                 (((host.limit() - (64usize << 30)) / 4) / step * step).min(initial_park)
@@ -241,6 +250,7 @@ impl Device {
             ram_sort_pending: Default::default(),
             native_cpu_group_width: Default::default(),
             prefetch: Default::default(),
+            pending_main: Default::default(),
             park_completion: Default::default(),
             bytes,
             failure: Default::default(),
@@ -449,7 +459,7 @@ impl Device {
         };
         let mut retired = true;
         for permit in &mut permits {
-            retired &= permit.retire_resources(order, |_| Ok(())).is_ok();
+            retired &= permit.retire_resources(order).is_ok();
         }
         drop(permits);
         retired &= admission.finish_after_join();
@@ -504,8 +514,7 @@ impl Phase<'_> {
         let Some((mut permit, mut flight)) = self.resources.take() else {
             return Ok(());
         };
-        let retired =
-            permit.retire_resources(order, |_| Ok(())).map_err(|_| "retire native CUDA phase");
+        let retired = permit.retire_resources(order).map_err(|_| "retire native CUDA phase");
         if retired.is_ok() && !flight.was_recovered() {
             flight.complete();
         }
@@ -642,6 +651,11 @@ impl<T: ByteHashStage, const RECORD: bool> Backend<CompactProtocol<T, RECORD>> f
             }
             ready.retain_native_p = profile == Some(Profile::Cpu)
                 || (profile == Some(Profile::SortedRam) && !self.role.in_pair());
+            if profile != Some(Profile::Cpu) || self.role.in_pair() {
+                return run(&ready);
+            }
+            ready.pending_main = Some(self.pending_main.clone());
+            let _window = self.pending_main.open();
             run(&ready)
         })
     }
@@ -678,7 +692,7 @@ impl<T: ByteHashStage, const RECORD: bool> Backend<CompactProtocol<T, RECORD>> f
         >],
         tape: &mut ProtocolDriver<CompactProtocol<T, RECORD>>,
     ) -> Result<Vec<LocalRows>, &'static str> {
-        self.run(|d| d.prove_local_auxiliary(inputs, tape))
+        self.run(|d| d.prove_local_auxiliary(inputs, tape, None))
     }
 
     fn evaluate_rows(
@@ -698,7 +712,7 @@ impl<T: ByteHashStage, const RECORD: bool> Backend<CompactProtocol<T, RECORD>> f
         &self,
         suite: &CompactProtocol<T, RECORD>,
         columns: &[&Self::Aux],
-        native: Option<CompactGeometry>,
+        native: Option<NativePacking>,
     ) -> Result<(ByteDigest, Batch<'a, CompactProtocol<T, RECORD>, Self>), &'static str> {
         self.run(|d| {
             let (root, original) =
@@ -713,7 +727,7 @@ impl<T: ByteHashStage, const RECORD: bool> Backend<CompactProtocol<T, RECORD>> f
         _: &[p3_matrix::Dimensions],
         _: usize,
         point: &[E],
-        _: CompactGeometry,
+        _: NativePacking,
     ) -> Result<Vec<Vec<E>>, &'static str> {
         let Original::Request(original) = &batch.original else {
             return Err("native strided original");
@@ -784,8 +798,10 @@ impl<T: ByteHashStage, const RECORD: bool> Backend<CompactProtocol<T, RECORD>> f
         &self,
         main: Rows<'_, F, crate::device::CudaResident>,
         first_column: usize,
-        initial: &[[F; 2]; prover_core::engine::twist::REGISTERS],
-        final_: &[[F; 2]; prover_core::engine::twist::REGISTERS],
+        initial: &[[F; prover_core::engine::twist::WORD_LIMBS];
+             prover_core::engine::twist::REGISTERS],
+        final_: &[[F; prover_core::engine::twist::WORD_LIMBS];
+             prover_core::engine::twist::REGISTERS],
         tape: &mut ProtocolDriver<CompactProtocol<T, RECORD>>,
     ) -> Result<
         (
@@ -813,7 +829,11 @@ pub struct ReadyMain {
     encoding: Option<reduction::ReadyEncoding>,
     group_encoding: Option<EncodingBudget>,
     retain_native_p: bool,
+    pending_main: Option<Arc<PendingMain>>,
     local_aux_bytes: AtomicUsize,
+    // Pending compute-stream uploads retain the parked pages through this
+    // phase, including errors. HostUpload waits for its DMA event on drop.
+    direct_main: Mutex<Vec<HostUpload<PackedBytes>>>,
     local_replica: Mutex<Option<(Vec<bool>, crate::row_eval::numerics::LocalAuxiliaryReplica)>>,
     main_replicas:
         Mutex<std::collections::BTreeMap<MatrixId, BackendTrace<crate::device::CudaResident>>>,
@@ -822,11 +842,68 @@ pub struct ReadyMain {
     peer: Option<Box<ReadyMain>>,
 }
 
-pub(crate) struct MainUpload {
+type UploadSlot = Mutex<Option<Upload>>;
+pub(crate) type MainUpload = Arc<UploadSlot>;
+
+pub(crate) struct Upload {
     // Wait for the DMA before releasing the destination allocation.
-    host: HostUpload<PackedBytes>,
+    host: Option<HostUpload<PackedBytes>>,
     allocation: DeviceAllocation<u8>,
     _reservation: Arc<PrefetchReservation>,
+    source: Option<(PackedBytes, Arc<CudaStream>, CudaMemPool)>,
+    recorded: bool,
+}
+
+impl Upload {
+    fn submit(&mut self, at: &'static str) -> Result<(), &'static str> {
+        if let Some((source, stream, pool)) = self.source.take() {
+            let host = self.host.insert(HostUpload::new(source, (), &stream, &pool));
+            // SAFETY: matching immutable pinned source and allocation.
+            // HostUpload protects the source through the recorded event.
+            unsafe { self.allocation.enqueue_copy_from_host(host.source.as_slice()) }
+                .map_err(|_| "CUDA Main prefetch upload")?;
+            host.record_dma().map_err(|_| "CUDA Main prefetch event")?;
+            self.recorded = true;
+            if prover_core::diag_enabled() {
+                tracing::debug!(target: "zkdtvm::diagnostics","CUDA_MAIN_SUBMIT at={at} bytes={}",self.allocation.byte_len());
+            }
+        }
+        self.recorded.then_some(()).ok_or("previous CUDA Main prefetch failed")
+    }
+}
+
+// Only the original owns its allocation. Cancellation can retire a queued
+// group without any future call into the row engine.
+#[derive(Default)]
+pub(crate) struct PendingMain {
+    queue: Mutex<Option<Vec<std::sync::Weak<UploadSlot>>>>,
+}
+
+struct Window<'a>(&'a PendingMain);
+
+impl Drop for Window<'_> {
+    fn drop(&mut self) {
+        self.0.queue.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+impl PendingMain {
+    fn open(&self) -> Window<'_> {
+        *self.queue.lock().unwrap() = Some(Vec::new());
+        Window(self)
+    }
+
+    pub(crate) fn issue(&self) -> Result<(), &'static str> {
+        let Some(list) = self.queue.lock().unwrap().take() else { return Ok(()) };
+        for weak in list {
+            if let Some(slot) = weak.upgrade() {
+                if let Some(upload) = slot.lock().unwrap().as_mut() {
+                    upload.submit("replay")?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 type AuxiliaryDownload = HostUpload<ParkRange<u8>>;
@@ -867,7 +944,9 @@ impl ReadyMain {
             encoding: None,
             group_encoding: None,
             retain_native_p: false,
+            pending_main: None,
             local_aux_bytes: AtomicUsize::new(0),
+            direct_main: Mutex::new(Vec::new()),
             local_replica: Mutex::new(None),
             main_replicas: Default::default(),
             park: None,
@@ -889,14 +968,14 @@ impl ReadyMain {
         }
     }
 
-    fn resident_trace(
-        &self,
-        matrix: cuda_kernels::matrix::PackedMatrix<F>,
-    ) -> Result<BackendTrace<crate::device::CudaResident>, &'static str> {
-        let pad = matrix.row_window(matrix.rows, 0, true, self.stream.clone(), &self.pool);
-        let padding =
-            pad.values.to_host_vec_on(&self.stream).map_err(|_| "native original padding read")?;
-        Ok(device_original(matrix, padding))
+    fn known_trace(
+        source: cuda_kernels::blake3_witness::WitnessRows<Vec<F>>,
+    ) -> BackendTrace<CudaResident> {
+        use cuda_kernels::blake3_witness::WitnessRows;
+        match source {
+            WitnessRows::Host(source) => BackendTrace::Packed(source),
+            WitnessRows::Resident(matrix, padding) => device_original(matrix, padding),
+        }
     }
 
     fn witness_capacity(&self) -> Result<(usize, usize), &'static str> {
@@ -914,12 +993,20 @@ impl ReadyMain {
 
     fn witness_trace(
         &self,
-        source: cuda_kernels::blake3_witness::CompressionRows,
+        source: cuda_kernels::blake3_witness::WitnessRows,
     ) -> Result<BackendTrace<crate::device::CudaResident>, &'static str> {
-        use cuda_kernels::blake3_witness::CompressionRows;
+        use cuda_kernels::blake3_witness::WitnessRows;
         match source {
-            CompressionRows::Host(source) => Ok(BackendTrace::Packed(source)),
-            CompressionRows::Resident(source) => self.resident_trace(source),
+            WitnessRows::Host(source) => Ok(BackendTrace::Packed(source)),
+            WitnessRows::Resident(matrix, ()) => {
+                // Only the compression writer produces its dummy row on device.
+                let pad = matrix.row_window(matrix.rows, 0, true, self.stream.clone(), &self.pool);
+                let padding = pad
+                    .values
+                    .to_host_vec_on(&self.stream)
+                    .map_err(|_| "native original padding read")?;
+                Ok(device_original(matrix, padding))
+            }
         }
     }
 
@@ -1199,19 +1286,50 @@ impl<T: ByteHashStage, const RECORD: bool> Backend<CompactProtocol<T, RECORD>> f
         // Main and Aux share the existing optional residency allowance.
         let stage_others = bytes <= available / 4;
         let mut resident = Vec::new();
+        let mut parked = 0;
+        let mut early = 0;
         for (rank, source) in sources.iter_mut().enumerate() {
             let CompactSource::Packed(matrix) = source else { continue };
             let PackedBacking::Host(bytes) = &matrix.backing else { continue };
             let BackendTrace::Packed(old) = &batch.raw[rank] else {
                 return Err("CUDA packed Main owner");
             };
+            if matches!(bytes, PackedBytes::Parked(_)) {
+                parked += bytes.len();
+            }
             let allocation = if let Some(upload) = original.prefetched.remove(&rank) {
+                let mut upload = upload.lock().unwrap().take().ok_or("missing Main upload")?;
+                if upload.recorded {
+                    early += bytes.len();
+                }
+                // Late reservation or no previous CPU round.
+                upload.submit("late")?;
                 upload
                     .host
+                    .as_ref()
+                    .ok_or("missing CUDA Main DMA")?
                     .order_on(&self.stream)
                     .map_err(|_| "CUDA native Main prefetch dependency")?;
                 let mut allocation = upload.allocation;
                 allocation.rebind_drop_stream(&self.stream);
+                allocation
+            } else if stage_others && matches!(bytes, PackedBytes::Parked(_)) {
+                // The original resides on pinned pages. Keep the allocation on
+                // the consumer stream, avoiding an extra host staging pass.
+                let allocation = DeviceAllocation::alloc_async_from_pool(
+                    bytes.len(),
+                    self.stream.clone(),
+                    &self.pool,
+                )
+                .map_err(|_| "CUDA native parked allocation")?;
+                let mut host = HostUpload::new(bytes.clone(), (), &self.stream, &self.pool);
+                let source = host.source.as_slice();
+                // SAFETY: source is immutable and held until the recorded event.
+                // The fresh destination and all consumers use the same stream.
+                unsafe { allocation.enqueue_copy_from_host(source) }
+                    .map_err(|_| "CUDA native parked upload")?;
+                host.record_dma().map_err(|_| "CUDA native parked DMA event")?;
+                self.direct_main.lock().unwrap().push(host);
                 allocation
             } else if stage_others {
                 DeviceAllocation::from_host_staged(bytes.as_slice(), &self.stream, &self.pool)
@@ -1236,6 +1354,10 @@ impl<T: ByteHashStage, const RECORD: bool> Backend<CompactProtocol<T, RECORD>> f
             *matrix = Terminal::original(handle);
             batch.raw[rank] = trace.clone();
             resident.push((rank, trace));
+        }
+        if parked != 0 && prover_core::diag_enabled() {
+            tracing::debug!(target: "zkdtvm::diagnostics",
+                "ZKDTVM_CUDA_MAIN_PREFETCH_CONSUME parked={parked} early={early}");
         }
         if !resident.is_empty() && prover_core::diag_enabled() {
             tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_CUDA_PACKED_REUSE sources={} bytes={bytes}", resident.len());
@@ -1300,7 +1422,7 @@ impl<T: ByteHashStage, const RECORD: bool> Backend<CompactProtocol<T, RECORD>> f
                 );
             }
         }
-        self.terminal().prove_local_auxiliary(inputs, tape)
+        self.terminal().prove_local_auxiliary(inputs, tape, self.pending_main.as_deref())
     }
 
     fn evaluate_rows(
@@ -1320,7 +1442,7 @@ impl<T: ByteHashStage, const RECORD: bool> Backend<CompactProtocol<T, RECORD>> f
         &self,
         suite: &CompactProtocol<T, RECORD>,
         columns: &[&Self::Aux],
-        native: Option<CompactGeometry>,
+        native: Option<NativePacking>,
     ) -> Result<(ByteDigest, Batch<'a, CompactProtocol<T, RECORD>, Self>), &'static str> {
         let d = self.terminal();
         let local = self.local_replica.lock().unwrap();
@@ -1546,7 +1668,7 @@ impl<T: ByteHashStage, const RECORD: bool> Backend<CompactProtocol<T, RECORD>> f
         _: &[p3_matrix::Dimensions],
         _: usize,
         point: &[E],
-        _: CompactGeometry,
+        _: NativePacking,
     ) -> Result<Vec<Vec<E>>, &'static str> {
         let Original::Request(original) = &batch.original else {
             return Err("native strided original");
@@ -1654,8 +1776,10 @@ impl<T: ByteHashStage, const RECORD: bool> Backend<CompactProtocol<T, RECORD>> f
         &self,
         main: Rows<'_, F, crate::device::CudaResident>,
         first_column: usize,
-        initial: &[[F; 2]; prover_core::engine::twist::REGISTERS],
-        final_: &[[F; 2]; prover_core::engine::twist::REGISTERS],
+        initial: &[[F; prover_core::engine::twist::WORD_LIMBS];
+             prover_core::engine::twist::REGISTERS],
+        final_: &[[F; prover_core::engine::twist::WORD_LIMBS];
+             prover_core::engine::twist::REGISTERS],
         tape: &mut ProtocolDriver<CompactProtocol<T, RECORD>>,
     ) -> Result<
         (

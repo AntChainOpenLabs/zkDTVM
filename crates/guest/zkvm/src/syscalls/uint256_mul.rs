@@ -16,7 +16,7 @@ pub unsafe extern "C" fn syscall_uint256_mulmod(x: *mut [u32; 8], y_and_modulus:
     unsafe {
         asm!(
             "ecall",
-            in("t0") crate::syscalls::UINT256_MUL,
+            in("t0") crate::syscalls::UINT256_MUL as usize,
             in("a0") x,
             in("a1") y_and_modulus,
         );

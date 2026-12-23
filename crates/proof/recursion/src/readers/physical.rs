@@ -99,10 +99,21 @@ impl<'a> RegionalRequest<'a> {
     }
 
     pub fn read_members(&self, profile: Profile, members: u32) -> MemberContext {
+        self.read_group(profile, members, false)
+    }
+
+    /// WideHigh and ByteMem share the common inputs. Each binds its own
+    /// physical prefix and profile count once.
+    pub fn read_high_byte_pair(&self) -> MemberContext {
+        self.read_group(Profile::WideHigh, 2, true)
+    }
+
+    fn read_group(&self, profile: Profile, members: u32, is_high_byte_pair: bool) -> MemberContext {
         let counter =
             |value| Counter::certified_u16(V::input_base(F::from_canonical_u16(value)), value);
         let needed = |p: Profile| {
             p == profile
+                || (is_high_byte_pair && p == Profile::ByteMem)
                 || p == Profile::Byte
                 || (profile == Profile::TailBundle && p.tail_slot().is_some())
         };
@@ -122,6 +133,11 @@ impl<'a> RegionalRequest<'a> {
         let rank = profile as usize;
         let mut prefixes = std::array::from_fn(|_| Counter::constant(0));
         prefixes[rank] = counter(self.header.counts[..rank].iter().copied().sum());
+        if is_high_byte_pair {
+            let byte_mem_rank = Profile::ByteMem as usize;
+            prefixes[byte_mem_rank] =
+                counter(self.header.counts[..byte_mem_rank].iter().copied().sum());
+        }
         let tail_assignment = if profile == Profile::TailBundle {
             std::array::from_fn(|i| {
                 V::input_base(F::from_canonical_u8(self.header.tail_assignment[i]))
@@ -155,7 +171,12 @@ impl<'a> RegionalRequest<'a> {
         };
         let multiplicity = V::from_canonical_u32(members);
         member.bind_common(multiplicity, false);
-        member.bind_profile(profile, multiplicity, false);
+        if is_high_byte_pair {
+            member.bind_profile(Profile::WideHigh, V::one(), false);
+            member.bind_profile(Profile::ByteMem, V::one(), false);
+        } else {
+            member.bind_profile(profile, multiplicity, false);
+        }
         member
     }
 

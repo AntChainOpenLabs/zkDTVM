@@ -2,14 +2,14 @@
 
 These benchmarks measure end-to-end proving through generation of the terminal
 bare `Seal`. Each timed sample covers guest execution and window capture,
-witness replay, RV32IM and precompile proving, BLAKE3 recursion, and terminal
+witness replay, RV64IM and precompile proving, BLAKE3 recursion, and terminal
 Stacked WHIR and LogUp-GKR proving. Mean, median, and throughput cover this
 complete path. Guest compilation, prover preparation, input generation, reference
 execution, verification, and file writes take place outside the timed window.
 
 | Workload | Measured subsystem | Throughput to Seal |
 | --- | --- | --- |
-| `fib_wrapping` | RV32IM register loop computing wrapping Fibonacci values | Million guest cycles per second |
+| `fib_wrapping` | RV64IM register loop computing wrapping Fibonacci values | Million guest cycles per second |
 | `ram_random_rmw` | Xorshift32 random read-modify-write operations on a 64 MiB guest array | Million guest cycles per second, including array initialization |
 | `keccak256_64b` | Keccak-256 short-input precompile on chained 64-byte messages | perms/s |
 | `keccak_perm_stream` | Keccak-256 stream precompile absorbing 136-byte blocks | perms/s |
@@ -24,7 +24,7 @@ Precompile rates are displayed uniformly as `instances/s` by the runner.
 ## Run from the repository root
 
 Follow the [User Guide](../docs/user-guide.md) for the host, CUDA, and Linux
-x86-64 AOT prerequisites. Set up the pinned RV32IM toolchain with `zkdtvm setup`.
+x86-64 AOT prerequisites. Set up the pinned RV64IM toolchain with `zkdtvm setup`.
 
 ```sh
 cargo xtask bench build-guests
@@ -46,7 +46,7 @@ RUSTFLAGS="-C target-cpu=native" cargo xtask bench run --suite paper --host-memo
 Use `--cpu` for small runs without CUDA. On hosts with ample memory,
 `--host-memory-gb` sets the CUDA prover's host-memory budget in GiB. Set
 `RUSTFLAGS="-C target-cpu=native"` to build the host for the machine running the
-benchmark. The guest build helper selects RV32IM code-generation flags.
+benchmark. The guest build helper selects RV64IM code-generation flags.
 
 ## Verification and outputs
 
@@ -72,7 +72,9 @@ existing CSV. Use `--out-dir <DIR>` to save Seals, trusted keys, and public
 outputs. Workloads and scales may share a parent, but the runner creates each
 `<workload>/<scale>` directory exclusively and refuses to reuse it.
 
-The runner builds missing guest ELFs under `target/bench-elfs` and keeps
+With `--out-dir` the runner rejects repeated workload and scale pairs or existing destinations before building or opening the CSV. Without archiving, repeated measurements are allowed.
+
+If any selected ELF is missing from `target/bench-elfs`, the runner builds the selected set in one invocation. Explicit `build-guests` builds all five. The runner keeps
 build and proving caches under `target/` by default. `CARGO_TARGET_DIR`
 changes this root. Use `build-guests --output <DIR>` to export ELFs. With a
 nonempty `ZKDTVM_BENCH_ELF_DIR`, every selected workload must have an ELF in

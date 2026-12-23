@@ -287,18 +287,19 @@ pub(super) fn independent_lane_roots(
     roots: &[(usize, usize)],
 ) -> Option<[Vec<(usize, usize)>; 4]> {
     let header = program.kernel_hints.shared_lane_header;
-    if program.prep_width != 0
-        || program.public_width != 0
-        || program.main_width <= header
-        || program.main_width > 180
-        || (program.main_width - header) % 4 != 0
+    if program.prep_width != 0 || program.public_width != 0 || program.main_width <= header {
+        return None;
+    }
+    let lane_columns = program.main_width - header;
+    let stride = lane_columns / 4;
+    if (program.main_width > 180 && (header == 0 || header + 1 + stride > 96))
+        || lane_columns % 4 != 0
     {
         return None;
     }
     // Shift has a shared header and four private lanes. Lane zero's
     // activity also enables the other lanes. Each evaluator loads shared
     // inputs locally, keeping them out of the live state across lane groups.
-    let stride = (program.main_width - header) / 4;
     let mut ancestry = Vec::<u8>::with_capacity(program.nodes.len());
     for node in &program.nodes {
         let mask = match *node {

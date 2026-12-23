@@ -27,20 +27,13 @@ fn c<AB: NativeAirBuilder>(n: usize) -> AB::VarMaybeExt {
 fn boolean<AB: NativeAirBuilder>(b: &mut AB, v: AB::VarMaybeExt) {
     b.assert_zero(v.clone() * (v - AB::one_maybe()));
 }
-fn unpack<AB: NativeAirBuilder>(bits: &[AB::VarMaybeExt]) -> AB::VarMaybeExt {
-    bits.iter()
-        .enumerate()
-        .fold(AB::zero_maybe(), |s, (i, v)| s + v.clone() * AB::F::from_canonical_usize(1 << i))
-}
 fn range<AB: NativeAirBuilder>(b: &mut AB, v: AB::VarMaybeExt, bits: &[AB::VarMaybeExt]) {
     for bit in bits {
         boolean(b, bit.clone());
     }
     b.assert_eq(v, unpack::<AB>(bits));
 }
-fn bits<const N: usize>(n: usize) -> [F; N] {
-    core::array::from_fn(|i| f((n >> i) & 1))
-}
+use super::common::{bits, unpack};
 fn inverse(n: usize) -> F {
     if n == 0 {
         F::zero()
@@ -71,25 +64,37 @@ pub fn sources(p: &crate::dsl::system::RecursionProofRecord) -> Vec<Source> {
     let core = p.whir.compact.as_ref().unwrap();
     let mut rows = Vec::new();
     let mut cursor = 0;
+    let mut main_offset = 0;
     for (slot, layout) in core.inventory.layouts.iter().enumerate() {
         let batch = core.inventory.slot(slot);
         let kind = layout.kind();
         let is_prep = kind == PairedBatchKind::Preprocessed;
         let dims = layout.source_dimensions();
+        let mut positions = vec![None; dims.len()];
+        for (pos, &index) in core.inventory.active_sources[slot].iter().enumerate() {
+            positions[index].get_or_insert(pos);
+        }
+        let mut locations = vec![(0, 0, 0, 0); dims.len()];
+        for (matrix, pool) in layout.pools().iter().enumerate() {
+            let mut previous = 0;
+            for (span, s) in pool.spans.iter().enumerate() {
+                locations[s.source] = (matrix, s.start, span, previous);
+                previous = s.source + 1;
+            }
+        }
+        let offset = main_offset;
+        if kind == PairedBatchKind::Main {
+            main_offset += dims.len();
+        }
         for (index, dim) in dims.iter().enumerate() {
             let width = dim.width / if kind == PairedBatchKind::P { 5 } else { 1 };
-            let pos = core.inventory.active_sources[slot].iter().position(|&s| s == index);
+            let pos = positions[index];
             let active = pos.is_some() && width > 0;
             let chip = if is_prep {
                 pos.map_or(0, |position| core.inventory.source_chips[slot][position])
             } else {
                 index
             };
-            let offset = core.inventory.layouts[..slot]
-                .iter()
-                .filter(|l| l.kind() == PairedBatchKind::Main)
-                .map(|l| l.source_dimensions().len())
-                .sum::<usize>();
             let original = if is_prep {
                 None
             } else if kind == PairedBatchKind::P {
@@ -104,19 +109,7 @@ pub fn sources(p: &crate::dsl::system::RecursionProofRecord) -> Vec<Source> {
             } else {
                 None
             };
-            let mut location = (0, 0, 0, 0);
-            for (matrix, pool) in layout.pools().iter().enumerate() {
-                for (span, s) in pool.spans.iter().enumerate() {
-                    if s.source == index {
-                        location = (
-                            matrix,
-                            s.start,
-                            span,
-                            if span == 0 { 0 } else { pool.spans[span - 1].source + 1 },
-                        );
-                    }
-                }
-            }
+            let location = locations[index];
             rows.push(Source {
                 batch,
                 kind,

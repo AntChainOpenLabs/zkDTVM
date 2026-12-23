@@ -41,13 +41,8 @@ pub struct CoreCoefficientCols<T> {
     pub demand: T,
 }
 impl<T: AbstractField> CoreCoefficientCols<T> {
-    fn integer(bits: &[T]) -> T {
-        bits.iter()
-            .enumerate()
-            .fold(T::zero(), |s, (i, bit)| s + bit.clone() * T::from_canonical_usize(1 << i))
-    }
     fn tail_index(&self) -> T {
-        Self::integer(&self.tail_bits)
+        crate::chips::whir::common::bit_value(&self.tail_bits)
     }
     fn tail_flags(&self) -> [T; 5] {
         let implicit = self.active.clone() - self.tails.iter().cloned().sum::<T>();

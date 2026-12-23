@@ -1,5 +1,5 @@
 //! Module defining the Secp256r1 curve and its base field. The constants are all taken from
-//! https://neuromancer.sk/std/secg/secp256r1
+//! <https://neuromancer.sk/std/secg/secp256r1>.
 
 use std::str::FromStr;
 

@@ -96,7 +96,6 @@ where
     values
 }
 
-// ZKDTVM_BUILD_CUDA_TESTS=ON cargo test --release --features cuda --package cuda-kernels --lib -- test_field::test_field_operation_entry --exact --nocapture
 #[cfg(zkdtvm_cuda_tests)]
 #[test]
 fn test_field_operation_entry() {
@@ -128,7 +127,6 @@ fn test_field_operation_entry() {
     }
 }
 
-// ZKDTVM_BUILD_CUDA_TESTS=ON cargo test --release --features cuda --package cuda-kernels --lib -- test_field::test_quintic_operation_entry --exact --nocapture
 #[cfg(zkdtvm_cuda_tests)]
 #[test]
 fn test_quintic_operation_entry() {
@@ -161,9 +159,6 @@ fn test_quintic_operation_entry() {
 }
 
 // CPU reference invariants for the fixed KoalaBear/ext5 CUDA field implementation.
-
-// cargo test -r --features cuda --package cuda-kernels --lib --
-// test_field::test_ext5_algebraic_invariants --exact --nocapture
 #[test]
 fn test_ext5_algebraic_invariants() {
     let mut rng = rand::thread_rng();
@@ -197,13 +192,11 @@ fn test_ext5_algebraic_invariants() {
         //    field.cuh.
         assert_eq!(x.frobenius_inv(), x.inverse(), "frobenius_inv != inverse at {i}");
 
-        // 6. Check distributivity and associativity on random samples.
+        // 6. Check distributivity on random samples.
         assert_eq!(x * (y + a[(i + 1) % N]), x * y + x * a[(i + 1) % N], "distributivity at {i}");
     }
 }
 
-// cargo test -r --features cuda --package cuda-kernels --lib -- test_field::test_ext5_norm_via_frobenius
-// --exact --nocapture
 #[test]
 fn test_ext5_norm_via_frobenius() {
     // QuinticExt inversion uses frobenius_inv, matching the implementation in GPU field.cuh.

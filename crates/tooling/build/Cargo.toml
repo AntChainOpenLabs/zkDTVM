@@ -12,12 +12,14 @@ keywords = { workspace = true }
 categories = { workspace = true }
 
 [dependencies]
+abi = { workspace = true }
 cargo_metadata = "0.18.1"
 anyhow = { version = "1.0.83" }
 clap = { version = "4.5.9", features = ["derive"] }
 dirs = "5.0.1"
 sha2 = { workspace = true }
 libc = "0.2"
+tempfile = "3"
 
 [features]
 default = []

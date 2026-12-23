@@ -5,14 +5,14 @@ use std::{
     process::{Command, ExitStatus},
 };
 
-use rv32::Image;
+use rv64::Image;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::normalized::NormalizedProgram;
 
 /// Version of the normalized program format and native artifact identity.
-pub const AOT_ABI_VERSION: u32 = 1;
+pub const AOT_ABI_VERSION: u32 = 3;
 
 /// Every input that can change a compiled artifact's meaning.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,38 +66,74 @@ impl AotCacheKey {
 }
 
 #[derive(Error, Debug, PartialEq, Eq)]
-pub enum Rv2x86CompileError {
+pub enum CompileError {
     #[error("dynlib path is a directory")]
     DynlibPathIsDirectory,
-    #[error("rv2x86 not found")]
-    Rv2x86NotFound,
-    #[error("rv2x86 execute failed with status: {0} and stderr:\n{1}")]
-    Rv2x86ExecuteFailed(ExitStatus, String),
+    #[error("rv64tox86 not found")]
+    TranslatorNotFound,
     #[error("gcc not found")]
     GccNotFound,
-    #[error("gcc execute fail with status: {0} and stderr:\n{1}")]
-    GccExecuteFailed(ExitStatus, String),
+    #[error("cannot {action} {path}: {reason}")]
+    ToolIo { action: &'static str, path: PathBuf, reason: String },
+    #[error("{path} failed with status {status}: {stderr}")]
+    ToolFailed { path: PathBuf, status: ExitStatus, stderr: String },
     #[error("cannot create or publish AOT artifact: {0}")]
     ArtifactIo(String),
 }
 
-fn find_executable(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|directory| directory.join(name))
-            .find(|candidate| candidate.is_file())
-    })
+fn executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(name) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+            return false;
+        };
+        // SAFETY: name is a live, NUL-terminated pathname.
+        unsafe { libc::access(name.as_ptr(), libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
-fn compiler_fingerprint(rv2x86: &Path, gcc: &Path) -> Result<[u8; 32], Rv2x86CompileError> {
+fn find_executable(name: &str, path: &std::ffi::OsStr, cwd: &Path) -> Option<PathBuf> {
+    // Keep the invocation name even when the selected tool is a symlink.
+    std::env::split_paths(path)
+        .map(|dir| cwd.join(dir).join(name))
+        .find(|candidate| executable(candidate))
+}
+
+fn run_tool(command: &mut Command) -> Result<(), CompileError> {
+    let path = PathBuf::from(command.get_program());
+    let output = command.output().map_err(|error| CompileError::ToolIo {
+        action: "start",
+        path: path.clone(),
+        reason: error.to_string(),
+    })?;
+    if !output.status.success() {
+        return Err(CompileError::ToolFailed {
+            path,
+            status: output.status,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn compiler_fingerprint(rv64tox86: &Path, gcc: &Path) -> Result<[u8; 32], CompileError> {
     let mut hash = Sha256::new();
-    for (path, error) in
-        [(rv2x86, Rv2x86CompileError::Rv2x86NotFound), (gcc, Rv2x86CompileError::GccNotFound)]
-    {
+    for path in [rv64tox86, gcc] {
         let path_bytes = path.as_os_str().as_encoded_bytes();
         hash.update((path_bytes.len() as u64).to_le_bytes());
         hash.update(path_bytes);
-        let bytes = fs::read(path).map_err(|_| error)?;
+        let bytes = fs::read(path).map_err(|error| CompileError::ToolIo {
+            action: "read",
+            path: path.to_owned(),
+            reason: error.to_string(),
+        })?;
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     }
@@ -113,11 +149,13 @@ impl CompilerArguments {
     fn new() -> Self {
         Self {
             gcc: ["-shared", "-fPIC", "-s"],
-            memory_range: format!("32:{}", abi::consts::KOALABEAR_PRIME.next_multiple_of(4)),
+            // Higher addresses return to the sparse memory handler.
+            memory_range: format!("32:{}", 1u64 << 32),
         }
     }
 
     fn cache_flags(&self) -> Vec<String> {
+        // This flag label is part of the ABI v3 cache key.
         std::iter::once(format!("rv2x86:-b={}", self.memory_range))
             .chain(self.gcc.iter().map(|flag| format!("gcc:{flag}")))
             .collect()
@@ -126,29 +164,30 @@ impl CompilerArguments {
 
 /// Compile an AOT artifact for fixed-window execution.
 ///
-/// The compiler and GCC are resolved from PATH. An existing file at the derived cache
-/// path is trusted and returned without loading it.
-/// Compilation/linking use a private sibling directory; successful output atomically
-/// replaces the selected cache entry.
-pub fn compile(
-    image: &Image,
-    elf_sha256: [u8; 32],
-    cache: &Path,
-) -> Result<PathBuf, Rv2x86CompileError> {
-    let rv2x86 = find_executable("rv2x86").ok_or(Rv2x86CompileError::Rv2x86NotFound)?;
-    let gcc = find_executable("gcc").ok_or(Rv2x86CompileError::GccNotFound)?;
-    compile_with_tools(image, elf_sha256, cache, false, &rv2x86, &gcc)
+/// Resolves `rv64tox86` and `gcc` from `PATH`. A cache hit returns the existing
+/// artifact without loading it. On a miss, both tools run in a private directory
+/// and the linked library is published with an atomic rename.
+pub fn compile(image: &Image, elf_sha256: [u8; 32], cache: &Path) -> Result<PathBuf, CompileError> {
+    if !cache.is_absolute() {
+        return Err(CompileError::ArtifactIo("expected absolute RV64 cache path".into()));
+    }
+    let cwd =
+        std::env::current_dir().map_err(|error| CompileError::ArtifactIo(error.to_string()))?;
+    let path = std::env::var_os("PATH").ok_or(CompileError::TranslatorNotFound)?;
+    let rv64tox86 =
+        find_executable("rv64tox86", &path, &cwd).ok_or(CompileError::TranslatorNotFound)?;
+    let gcc = find_executable("gcc", &path, &cwd).ok_or(CompileError::GccNotFound)?;
+    compile_with_tools(image, elf_sha256, cache, &rv64tox86, &gcc)
 }
 
 fn compile_with_tools(
     image: &Image,
     elf_sha256: [u8; 32],
     cache: &Path,
-    force_recompile: bool,
-    rv2x86: &Path,
+    rv64tox86: &Path,
     gcc: &Path,
-) -> Result<PathBuf, Rv2x86CompileError> {
-    let compiler_fingerprint = compiler_fingerprint(rv2x86, gcc)?;
+) -> Result<PathBuf, CompileError> {
+    let compiler_fingerprint = compiler_fingerprint(rv64tox86, gcc)?;
     let arguments = CompilerArguments::new();
     let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
 
@@ -162,94 +201,71 @@ fn compile_with_tools(
 
     if dynlib_path.exists() {
         if dynlib_path.is_dir() {
-            return Err(Rv2x86CompileError::DynlibPathIsDirectory);
-        } else if !force_recompile {
-            return Ok(dynlib_path);
+            return Err(CompileError::DynlibPathIsDirectory);
         }
+        return Ok(dynlib_path);
     }
+    build_artifact(image, &dynlib_path, arguments, rv64tox86, gcc)?;
+    Ok(dynlib_path)
+}
 
-    fs::create_dir_all(cache).map_err(|error| Rv2x86CompileError::ArtifactIo(error.to_string()))?;
+fn build_artifact(
+    image: &Image,
+    dynlib_path: &Path,
+    arguments: CompilerArguments,
+    rv64tox86: &Path,
+    gcc: &Path,
+) -> Result<(), CompileError> {
+    let cache = dynlib_path.parent().expect("absolute artifact path");
+    fs::create_dir_all(cache).map_err(|error| CompileError::ArtifactIo(error.to_string()))?;
 
-    // Both compilers write only into a private sibling directory. Readers see the previous
-    // complete artifact until the successful linker output is atomically renamed into place.
     let temporary = tempfile::Builder::new()
         .prefix(".zkdtvm-aot-")
         .tempdir_in(cache)
-        .map_err(|error| Rv2x86CompileError::ArtifactIo(error.to_string()))?;
-    let normalized_path = temporary.path().join("program.rv32");
+        .map_err(|error| CompileError::ArtifactIo(error.to_string()))?;
+    let normalized_path = temporary.path().join("program.rv64");
     let asm_path = temporary.path().join("program.S");
     let compiled_path = temporary.path().join("program.so");
 
     fs::File::create(&normalized_path)
         .and_then(|file| NormalizedProgram(image).write(BufWriter::new(file)))
-        .map_err(|error| Rv2x86CompileError::ArtifactIo(error.to_string()))?;
+        .map_err(|error| CompileError::ArtifactIo(error.to_string()))?;
 
-    let sanitized_path = |tool: &Path| {
-        let mut entries = Vec::<std::path::PathBuf>::new();
-        if let Some(parent) = tool.parent().filter(|p| !p.as_os_str().is_empty()) {
-            entries.push(parent.to_path_buf());
-        }
+    let command = |tool: &Path| -> Result<Command, CompileError> {
+        let parent = tool.parent().expect("absolute compiler path");
+        let mut entries = vec![parent];
         for standard in ["/usr/local/bin", "/usr/bin", "/bin"] {
             let dir = Path::new(standard);
-            if !entries.iter().any(|existing| existing == dir) {
-                entries.push(dir.to_path_buf());
+            if dir != parent {
+                entries.push(dir);
             }
         }
-        std::env::join_paths(entries).unwrap_or_else(|_| std::ffi::OsString::from("/usr/bin:/bin"))
+        let path = std::env::join_paths(entries).map_err(|error| CompileError::ToolIo {
+            action: "set PATH for",
+            path: tool.to_owned(),
+            reason: error.to_string(),
+        })?;
+        let mut cmd = Command::new(tool);
+        cmd.env_clear()
+            .env("PATH", path)
+            .env("TMPDIR", temporary.path())
+            .current_dir(temporary.path());
+        Ok(cmd)
     };
 
-    let mut rv2x86_command = Command::new(rv2x86);
-    rv2x86_command
-        .env_clear()
-        .env("PATH", sanitized_path(rv2x86))
-        .env("TMPDIR", temporary.path())
-        .current_dir(temporary.path())
-        .arg("-i")
-        .arg(&normalized_path)
-        .arg("-o")
-        .arg(&asm_path)
-        .arg("-b")
-        .arg(&arguments.memory_range);
+    run_tool(
+        command(rv64tox86)?
+            .arg("-i")
+            .arg(&normalized_path)
+            .arg("-o")
+            .arg(&asm_path)
+            .arg("-b")
+            .arg(&arguments.memory_range),
+    )?;
+    run_tool(command(gcc)?.args(arguments.gcc).arg(&asm_path).arg("-o").arg(&compiled_path))?;
 
-    match rv2x86_command.output() {
-        Ok(output) => {
-            if !output.status.success() {
-                return Err(Rv2x86CompileError::Rv2x86ExecuteFailed(
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr).into_owned(),
-                ));
-            }
-        }
-        Err(_) => return Err(Rv2x86CompileError::Rv2x86NotFound),
-    }
-
-    let mut gcc_command = Command::new(gcc);
-    gcc_command
-        .env_clear()
-        .env("PATH", sanitized_path(gcc))
-        .env("TMPDIR", temporary.path())
-        .current_dir(temporary.path())
-        .args(arguments.gcc)
-        .arg(&asm_path)
-        .arg("-o")
-        .arg(&compiled_path);
-
-    match gcc_command.output() {
-        Ok(output) => {
-            if !output.status.success() {
-                return Err(Rv2x86CompileError::GccExecuteFailed(
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr).into_owned(),
-                ));
-            }
-        }
-        Err(_) => return Err(Rv2x86CompileError::GccNotFound),
-    }
-
-    fs::rename(&compiled_path, &dynlib_path)
-        .map_err(|error| Rv2x86CompileError::ArtifactIo(error.to_string()))?;
-
-    Ok(dynlib_path)
+    fs::rename(&compiled_path, dynlib_path)
+        .map_err(|error| CompileError::ArtifactIo(error.to_string()))
 }
 
 #[cfg(test)]
@@ -263,40 +279,48 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let image = Image::default();
-        let rv2x86 = root.path().join("rv2x86");
-        let gcc = root.path().join("gcc");
+        let tools = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths(["blocked", "tools"]).unwrap();
+        for dir in ["blocked", "tools"] {
+            fs::create_dir(tools.path().join(dir)).unwrap();
+        }
+        let rv64tox86 = tools.path().join("tools/rv64tox86");
+        let gcc = tools.path().join("tools/gcc");
         let failure = root.path().join("fail-link");
-        fs::write(&rv2x86, "#!/bin/sh\nprintf assembly > \"$4\"\n").unwrap();
+        fs::write(&rv64tox86, "#!/bin/sh\nprintf assembly > \"$4\"\n").unwrap();
         fs::write(&gcc, format!(
             "#!/bin/sh\nprintf partial > \"$6\"\nif test -f '{}'; then echo deliberate-link-failure >&2; exit 23; fi\nprintf complete > \"$6\"\n",
             failure.display()
         )).unwrap();
-        for tool in [&rv2x86, &gcc] {
+        for tool in [&rv64tox86, &gcc] {
+            let name = tool.file_name().unwrap().to_str().unwrap();
+            fs::write(tools.path().join("blocked").join(name), "").unwrap();
             fs::set_permissions(tool, fs::Permissions::from_mode(0o700)).unwrap();
         }
+        let rv64tox86 = find_executable("rv64tox86", &path, tools.path()).unwrap();
+        let gcc = find_executable("gcc", &path, tools.path()).unwrap();
         let elf_sha256: [u8; 32] = Sha256::digest(b"input ELF").into();
-        let compile =
-            |force| compile_with_tools(&image, elf_sha256, root.path(), force, &rv2x86, &gcc);
+        let compile = || compile_with_tools(&image, elf_sha256, root.path(), &rv64tox86, &gcc);
         fs::write(&failure, "").unwrap();
-        let error = compile(false).unwrap_err();
-        assert!(
-            matches!(error, Rv2x86CompileError::GccExecuteFailed(_, ref stderr) if stderr.contains("deliberate-link-failure"))
-        );
+        let error = compile().unwrap_err();
+        assert!(matches!(
+            error,
+            CompileError::ToolFailed { ref stderr, .. } if stderr.contains("deliberate-link-failure")
+        ));
         assert!(!fs::read_dir(root.path()).unwrap().any(|entry| {
             let path = entry.unwrap().path();
             path.extension().is_some_and(|ext| ext == "so") || path.is_dir()
         }));
 
         fs::remove_file(&failure).unwrap();
-        let artifact = compile(false).unwrap();
+        let artifact = compile().unwrap();
         assert_eq!(fs::read(&artifact).unwrap(), b"complete");
         fs::write(&failure, "").unwrap();
-        assert_eq!(
-            compile(false).unwrap(),
-            artifact,
-            "cache hit must not invoke the failing linker"
-        );
-        assert!(matches!(compile(true), Err(Rv2x86CompileError::GccExecuteFailed(_, _))));
+        assert_eq!(compile().unwrap(), artifact, "cache hit must not invoke the failing linker");
+        assert!(matches!(
+            build_artifact(&image, &artifact, CompilerArguments::new(), &rv64tox86, &gcc),
+            Err(CompileError::ToolFailed { .. })
+        ));
         assert_eq!(fs::read(&artifact).unwrap(), b"complete");
         assert!(!fs::read_dir(root.path()).unwrap().any(|entry| entry.unwrap().path().is_dir()));
     }

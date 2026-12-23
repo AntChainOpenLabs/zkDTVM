@@ -1,10 +1,12 @@
 //! Native terminal vectors and matrix readers.
 //! All pointer owners survive the supplied stream's real completion, including errors.
+
 use crate::{
     cudart::binding::{cudaError_t, cudaStream_t},
     matrix::MatrixRead,
 };
 use std::ffi::c_void;
+
 /// Immutable typed leaf spans borrowed by the first GKR operations.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -186,6 +188,55 @@ pub struct LinearWeight<E> {
     pub offset: u32,
 }
 
+cuda_layout!(TerminalSource, 16, 8, spans: 0, count: 8);
+cuda_layout!(
+    NativeLeafSpan<crate::jit::E>, 96, 8,
+    end: 0, kind: 4, scalar: 8, dictionary_len: 12, literal_stride: 16, repeated: 20,
+    multiplicity: 64, addresses: 72, dictionary: 80, denominators: 88,
+);
+cuda_layout!(GkrSpan<crate::jit::E>, 96, 8, end: 0, stride: 4, values: 8, constant: 16);
+cuda_layout!(
+    GkrRows<crate::jit::E>, 48, 8,
+    leaves: 0, spans: 16, values: 24, count: 32, packed: 36, stride: 40,
+);
+cuda_layout!(GkrParentSpan, 8, 4, end: 0, first_pair: 4);
+cuda_layout!(AuxiliarySite, 20, 4, offset: 0, kind: 4, activation: 8, negative: 12, maximum: 16);
+cuda_layout!(
+    AuxiliaryBatch, 20, 4,
+    first: 0, count: 4, fingerprint: 8, fingerprints: 12, count_sites: 16,
+);
+cuda_layout!(
+    BasisClock<crate::jit::E>, 68, 4,
+    start: 0, bound_bits: 4, low: 8, high: 28, carry: 48,
+);
+cuda_layout!(FoldColumn, 16, 8, bits: 0, dense: 8, origin: 12);
+cuda_layout!(
+    FoldJob, 48, 8,
+    input: 0, offset: 8, first_block: 16, cells: 20, in_active: 24, in_stride: 28,
+    out_active: 32, out_stride: 36, padded: 40,
+);
+cuda_layout!(BooleanFoldView, 24, 8, columns: 0, table: 8, stored: 16, group: 20);
+cuda_layout!(
+    BasisRead<crate::jit::E>, 224, 8,
+    main: 0, prep: 32, extra: 64, main_width: 96, prep_width: 100, mode: 104, replay: 108,
+    clock: 128, boolean: 200,
+);
+cuda_layout!(
+    BasisAffine<crate::jit::E>, 280, 8,
+    basis: 0, terms: 224, offsets: 232, constants: 240, start: 248, projected: 256,
+    projected_columns: 264, projected_stride: 272, projected_active: 276,
+);
+cuda_layout!(
+    BasisTrack<crate::jit::E>, 344, 8,
+    input: 0, eq: 280, out: 288, pad_mass: 296, form: 316, live: 320, pad_repeat: 324,
+    pairs: 328, stripes: 332, first_block: 336, end_block: 340,
+);
+cuda_layout!(GkrAddressWindow, 16, 8, codes: 0, len: 8, mask_offset: 12);
+cuda_layout!(
+    LinearWeight<crate::jit::E>, 80, 8,
+    prefix: 0, selector: 8, same: 28, edge: 48, mode: 68, offset: 72,
+);
+
 unsafe extern "C" {
     pub fn terminal_replay_project_cuda(
         src: MatrixRead,
@@ -195,6 +246,7 @@ unsafe extern "C" {
         points: u32,
         stream: cudaStream_t,
     ) -> cudaError_t;
+    /// The plain path handles one fingerprint and requires a null `counts` pointer.
     pub fn terminal_auxiliary_witness_cuda(
         factors: MatrixRead,
         base: MatrixRead,
@@ -203,6 +255,7 @@ unsafe extern "C" {
         batches: *const AuxiliaryBatch,
         width: u32,
         colors: u32,
+        use_plain_witness: u32,
         rows: u32,
         padding: u32,
         pitch: u32,
@@ -228,6 +281,8 @@ unsafe extern "C" {
         error: *mut u32,
         stream: cudaStream_t,
     ) -> cudaError_t;
+    /// Affine modes 2 and 4 select the corresponding batch size. Mode 0x84
+    /// specializes the four-site case when all numerators are minus one.
     pub fn terminal_auxiliary_round_fused_cuda(
         factors: *const BasisAffine<prover_core::protocol::Challenge>,
         inverses: MatrixRead,
@@ -243,7 +298,7 @@ unsafe extern "C" {
         width: u32,
         batch_start: u32,
         batch_count: u32,
-        four_affine: bool,
+        affine_mode: u8,
         blocks_x: u32,
         pad_eq_mass: *const c_void,
         pad_repeat: u32,
@@ -479,9 +534,9 @@ unsafe extern "C" {
         first_col: u32,
         grain: u32,
         num_blocks: u32,
-        initial: *const u32,
+        initial: *const u64,
         writes: *mut u64,
-        before: *mut u32,
+        before: *mut u64,
         events: *mut u32,
         stream: cudaStream_t,
     ) -> cudaError_t;
@@ -489,7 +544,7 @@ unsafe extern "C" {
         events: *const u32,
         grains: u32,
         blocks: u32,
-        before: *const u32,
+        before: *const u64,
         low_weights: *const c_void,
         grain_eq: *const c_void,
         eta: *const c_void,

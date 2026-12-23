@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod blake2f;
 pub mod consts;
 pub mod k1_recover;
 pub mod memory_precompile;
@@ -19,22 +20,26 @@ pub mod syscalls;
 pub use memory_precompile::Aligned256Slot;
 pub use oracle::OracleId;
 
-/// Version of the syscall, memory-layout, and hint protocol contract.
-pub const GUEST_ABI_VERSION: u32 = 1;
+/// Version of the RV64 syscall, memory-layout, and hint protocol contract.
+pub const GUEST_ABI_VERSION: u32 = 11;
 
-/// Result returned by the raw hint-vector ABI.
-/// A null pointer denotes EOF. An empty frame has a nonnull aligned sentinel and
-/// zero length/capacity. For a nonempty frame, take ownership once with the guest global
-/// allocator and layout `(capacity, 1)`. Only `len` bytes are initialized. Capacity is
-/// rounded up to four bytes with the bump allocator and equals `len` with the embedded allocator.
+/// One input frame returned by `read_vec_raw`.
+///
+/// A null pointer denotes EOF. An empty frame has a non-null, aligned sentinel
+/// with zero length and capacity.
+///
+/// For a nonempty frame, the caller takes ownership once using the guest global
+/// allocator and layout `(capacity, 1)`. Only the first `len` bytes are initialized.
 #[derive(Debug)]
 #[repr(C)]
 pub struct ReadVecResult {
-    /// Transfer-owned buffer or the EOF/empty-frame sentinel described above.
+    /// Owned buffer, empty-frame sentinel, or null at EOF.
     pub ptr: *mut u8,
     /// Initialized byte count.
     pub len: usize,
-    /// Allocation capacity in bytes.
+    /// The bump allocator rounds `len` up to a multiple of eight bytes.
+    /// The embedded allocator copies the reserved `HINT_READ` slot into a
+    /// heap allocation of exactly `len` bytes.
     pub capacity: usize,
 }
 

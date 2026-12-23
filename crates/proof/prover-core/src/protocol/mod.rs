@@ -12,7 +12,6 @@ pub mod transcript;
 pub use config::*;
 pub use suite::*;
 
-pub type CoreHash = hash::Blake3_256;
 pub type HartSuite = CompactProtocol<CoreStage, false>;
 pub type NativeRecursiveSuite = CompactProtocol<RecursiveStage, false>;
 pub type NativeCompositeApexSuite = CompactProtocol<CompositeApexStage, false>;

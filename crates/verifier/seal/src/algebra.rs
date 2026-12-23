@@ -18,15 +18,13 @@ use crate::{
 
 const MAX_HEIGHT: u8 = whir_verify::MAX_ORIGINAL_LOG_HEIGHT;
 
-#[derive(Clone, Copy)]
 pub struct ActiveChip<'a> {
-    pub chip: &'a Chip<'a>,
+    pub chip: Chip<'a>,
     pub log_height: u8,
 }
 
-#[derive(Clone, Copy)]
 pub struct PreparedChip<'a> {
-    pub chip: &'a Chip<'a>,
+    pub chip: Chip<'a>,
     pub log_height: u8,
 }
 
@@ -37,14 +35,7 @@ pub struct AlgebraClaims {
     pub target: Ext5,
 }
 
-struct Site {
-    chip: usize,
-    lookup: usize,
-    offset: u32,
-}
-
 struct Layout {
-    sites: Vec<Site>,
     height: usize,
     depth: usize,
     degree: usize,
@@ -79,7 +70,6 @@ impl Layout {
         {
             return Err(VerifyError::Shape);
         }
-        let mut sites = Vec::new();
         let mut prep_indices = Vec::with_capacity(active.len());
         let mut sources = 0;
         let mut prep_offsets = Vec::with_capacity(preprocessing.len());
@@ -91,7 +81,7 @@ impl Layout {
         let mut leaves = 0u32;
         let mut degree = 0;
         for (i, entry) in active.iter().enumerate() {
-            let chip = entry.chip;
+            let chip = &entry.chip;
             if active[..i].iter().any(|other| other.chip.stable_id == chip.stable_id) {
                 return Err(VerifyError::Shape);
             }
@@ -108,8 +98,7 @@ impl Layout {
             main_offsets.push(sources);
             sources += usize::from(chip.main_width);
             degree = degree.max(usize::from(chip.joint_degree));
-            for lookup in 0..chip.lookups.len() {
-                sites.push(Site { chip: i, lookup, offset: leaves });
+            for _ in chip.lookups {
                 leaves = leaves
                     .checked_add(1 << entry.log_height)
                     .filter(|&count| count < KoalaBear::ORDER)
@@ -120,7 +109,6 @@ impl Layout {
             return Err(VerifyError::Shape);
         }
         Ok(Self {
-            sites,
             height: usize::from(active[0].log_height),
             depth: leaves.next_power_of_two().ilog2() as usize,
             degree,
@@ -342,13 +330,15 @@ impl Circuit {
                 running = interpolate(&values, challenge);
                 point.push(challenge);
             }
-            point.reverse();
-            let mut basis = vec![Ext5::ONE];
+            // Sumcheck samples the low bit first. Each new bit selects the high half.
+            let mut basis = Vec::with_capacity(1 << rounds);
+            basis.push(Ext5::ONE);
             for coordinate in point {
-                basis = basis
-                    .into_iter()
-                    .flat_map(|weight| [weight * (Ext5::ONE - coordinate), weight * coordinate])
-                    .collect();
+                for i in 0..basis.len() {
+                    let high = basis[i] * coordinate;
+                    basis[i] = basis[i] - high;
+                    basis.push(high);
+                }
             }
             let [left, right] = reader.fixed(Reader::extension)?;
             let factor: Ext5 =
@@ -387,22 +377,11 @@ impl Circuit {
 pub fn verify_algebra(
     active: &[ActiveChip<'_>],
     preprocessing: &[PreparedChip<'_>],
-    public: &[KoalaBear],
+    public: &[KoalaBear; crate::StatementSlots::<u8>::WIDTH],
     main_commit: &Digest,
     reader: &mut Reader<'_>,
     tape: &mut Challenger,
 ) -> Result<AlgebraClaims, VerifyError> {
-    if active.iter().any(|entry| {
-        entry.chip.nodes.iter().any(|node| {
-            matches!(
-                node.operation,
-                Operation::Known(crate::program::Known::Public(i))
-                    if usize::from(i) >= public.len()
-            )
-        })
-    }) {
-        return Err(VerifyError::Shape);
-    }
     let layout = Layout::new(active, preprocessing)?;
     tape.observe_bytes(main_commit);
     let mut observe = |word| tape.observe_base(KoalaBear::from_canonical(word).unwrap());
@@ -434,34 +413,14 @@ pub fn verify_algebra(
 
     let scale =
         eta * gate_point.iter().zip(&point).map(|(&x, &y)| eq_factor(x, y)).product::<Ext5>();
-    let mut roots = vec![Vec::new(); active.len()];
-    let mut neutral = vec![Ext5::ZERO; active.len()];
-    for site in &layout.sites {
-        let height = usize::from(active[site.chip].log_height);
-        let lookup = active[site.chip].chip.lookups[site.lookup];
-        let prefix: Ext5 = input.point[..layout.depth - height]
-            .iter()
-            .enumerate()
-            .map(|(i, &q)| {
-                let shift = layout.depth - 1 - i;
-                if site.offset >> shift & 1 == 1 {
-                    q
-                } else {
-                    Ext5::ONE - q
-                }
-            })
-            .product();
-        neutral[site.chip] += prefix * input.weights[1];
-        let sign = if lookup.send { input.weights[0] } else { -input.weights[0] };
-        roots[site.chip].push((lookup.multiplicity, prefix * sign));
-        roots[site.chip].push((lookup.denominator, prefix * input.weights[1]));
-    }
+    let mut roots = Vec::new();
+    let mut offset = 0u32;
     let mut columns = vec![Ext5::ZERO; layout.sources];
     let mut circuit = Circuit::default();
     let mut weights = Vec::new();
     let mut power = Ext5::ONE;
     for (i, entry) in active.iter().enumerate() {
-        let chip = entry.chip;
+        let chip = &entry.chip;
         let height = usize::from(entry.log_height);
         let up = &point[..height];
         let mut known = Constants {
@@ -472,20 +431,43 @@ pub fn verify_algebra(
             last: up.iter().copied().product(),
             index: up.iter().fold(Ext5::ZERO, |index, &bit| index + index + bit),
         };
-        let density = KoalaBear::from_canonical(1 << (layout.height - height))
-            .and_then(KoalaBear::inverse)
-            .unwrap();
-        if !roots[i].is_empty() {
+        if !chip.lookups.is_empty() {
+            roots.clear();
+            let mut neutral = Ext5::ZERO;
+            for lookup in chip.lookups {
+                let prefix: Ext5 =
+                    input.point[..layout.depth - height]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &q)| {
+                            if offset >> (layout.depth - 1 - i) & 1 == 1 {
+                                q
+                            } else {
+                                Ext5::ONE - q
+                            }
+                        })
+                        .product();
+                let weight = prefix * input.weights[1];
+                neutral += weight;
+                let sign = if lookup.send { input.weights[0] } else { -input.weights[0] };
+                roots.push((lookup.multiplicity, prefix * sign));
+                roots.push((lookup.denominator, weight));
+                // Layout checked the complete leaf count in this order.
+                offset += 1 << height;
+            }
+            let density = KoalaBear::from_canonical(1 << (layout.height - height))
+                .and_then(KoalaBear::inverse)
+                .unwrap();
             let factor = input.point[layout.depth - height..]
                 .iter()
                 .zip(up)
                 .map(|(&x, &y)| eq_factor(x, y))
                 .product::<Ext5>()
                 .scale(density);
-            let constant = chip.lookup_affine(&roots[i], &known, |source, weight| {
+            let constant = chip.lookup_affine(&roots, &known, |source, weight| {
                 columns[layout.source(i, source)] += factor * weight;
             });
-            claim -= factor * (constant - neutral[i]);
+            claim -= factor * (constant - neutral);
         }
         known.alpha = Ext5::ZERO;
         let first = circuit.wires.len();

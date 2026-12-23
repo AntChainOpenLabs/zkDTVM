@@ -18,7 +18,7 @@ pub unsafe extern "C" fn syscall_bls12381_add(p: *mut [u32; 24], q: *const [u32;
     unsafe {
         asm!(
             "ecall",
-            in("t0") crate::syscalls::BLS12381_ADD,
+            in("t0") crate::syscalls::BLS12381_ADD as usize,
             in("a0") p,
             in("a1") q,
         );
@@ -28,9 +28,7 @@ pub unsafe extern "C" fn syscall_bls12381_add(p: *mut [u32; 24], q: *const [u32;
     unreachable!()
 }
 
-/// Double a Bls12381 point.
-///
-/// The result is stored in the first point.
+/// Double the Bls12381 point and write the result back to `p`.
 ///
 /// # Safety
 ///
@@ -44,9 +42,9 @@ pub unsafe extern "C" fn syscall_bls12381_double(p: *mut [u32; 24]) {
     unsafe {
         asm!(
             "ecall",
-            in("t0") crate::syscalls::BLS12381_DOUBLE,
+            in("t0") crate::syscalls::BLS12381_DOUBLE as usize,
             in("a0") p,
-            in("a1") 0,
+            in("a1") 0usize,
         );
     }
     #[cfg(not(target_os = "zkvm"))]

@@ -4,20 +4,18 @@ use crate::{
     seal::config::F,
 };
 use ::protocol::chip::{ChipIdentity, HartChip};
-use blake3_air::blake3::stream::{visit_message, Event};
+use blake3_air::blake3::stream::queue_input;
 use p3_air::BaseAir;
-use p3_matrix::Matrix;
 use prover_core::{
     engine::trace::CompressedMatrix,
     ir::air::{AirSchema, NativeAir, NativeAirBuilder},
     protocol::blake3::Purpose,
     schema::input::CallState,
 };
-use rv32::byte::ByteCounts;
-use rv32_air::{
+use rv64::byte::ByteCounts;
+use rv64_air::{
     input::{
-        self as input, Call, CallsAir, Frame, FrameAir, InputWord, Prefix, PrefixAir, QueueBuses,
-        WordsAir,
+        self as input, Call, CallsAir, Frame, FrameAir, Prefix, PrefixAir, QueueBuses, WordsAir,
     },
     SourceProfile,
 };
@@ -26,68 +24,52 @@ fn buses() -> QueueBuses {
     QueueBuses { kind: BLAKE_BUSES.xor.kind, compression: BLAKE_BUSES.compression }
 }
 pub struct InputRecord {
-    pub calls: CompressedMatrix<F>,
-    pub prefixes: CompressedMatrix<F>,
-    pub frames: CompressedMatrix<F>,
-    pub words: CompressedMatrix<F>,
+    pub traces: std::collections::BTreeMap<String, CompressedMatrix<F>>,
     pub public: Vec<F>,
-    bytes: [ByteCounts; 5],
-    compression: CompressedMatrix<F>,
+    pub bytes: [Option<ByteCounts>; 4],
 }
+
 impl InputRecord {
-    pub fn into_traces(self) -> (Vec<(String, CompressedMatrix<F>)>, [ByteCounts; 5]) {
-        let mut traces = vec![(InputAir::Compression.name(), self.compression)];
-        traces.push(("InputCalls".into(), self.calls));
-        for (name, matrix) in [
-            ("InputPrefix", self.prefixes),
-            ("InputFrame", self.frames),
-            (input::WORDS_NAME, self.words),
-        ] {
-            if matrix.main.height() != 0 {
-                traces.push((name.into(), matrix));
-            }
-        }
-        (traces, self.bytes)
-    }
     pub fn new(
         calls: &[Call],
         prefixes: &[Prefix],
         frames: &[Frame],
-        words: &[InputWord],
         before: CallState,
-    ) -> Result<(Self, CallState), &'static str> {
-        let [mut call_bytes, mut prefix_bytes, mut frame_bytes, mut word_bytes] =
-            core::array::from_fn(|_| ByteCounts::default());
+        collect_bytes: bool,
+    ) -> Result<Self, &'static str> {
+        let counts = || collect_bytes.then(ByteCounts::default);
+        let mut call_bytes = counts();
         let call_trace = CallsAir { buses: buses() }.trace(calls, before, &mut call_bytes)?;
-        let (prefixes, prefix_hashes) =
-            PrefixAir { buses: buses() }.trace(prefixes, &mut prefix_bytes)?;
-        let frames = FrameAir.trace(frames, &mut frame_bytes)?;
-        let words = WordsAir.trace(words, &mut word_bytes)?;
+        let mut traces = std::collections::BTreeMap::from([("InputCalls".into(), call_trace.rows)]);
+        let mut prefix_bytes = None;
+        let prefix_hashes = if !prefixes.is_empty() {
+            prefix_bytes = counts();
+            let (matrix, hashes) =
+                PrefixAir { buses: buses() }.trace(prefixes, &mut prefix_bytes)?;
+            traces.insert("InputPrefix".into(), matrix);
+            hashes
+        } else {
+            Vec::new()
+        };
+        let mut frame_bytes = None;
+        if !frames.is_empty() {
+            frame_bytes = counts();
+            traces.insert("InputFrame".into(), FrameAir.trace(frames, &mut frame_bytes)?);
+        }
         if call_trace.hashes.len() + prefix_hashes.len() > 1 << input::LOG_CAPACITY {
             return Err("Input queue hash capacity");
         }
         let mut hashes = BlakeRecord::default();
         for job in call_trace.hashes.into_iter().chain(prefix_hashes) {
-            visit_message(Purpose::HintQueue, &job.message(), |event| {
-                let Event::Data { input, .. } = event else {
-                    unreachable!("fixed single-block hint queue message");
-                };
-                hashes.record_compression(Purpose::HintQueue, true, input);
-            });
+            hashes.record_compression(Purpose::HintQueue, true, queue_input(&job.message()));
         }
-        let (compression, compression_bytes) = hashes.queue_compression();
-        Ok((
-            Self {
-                calls: call_trace.rows,
-                prefixes,
-                frames,
-                words,
-                public: call_trace.public,
-                bytes: [call_bytes, prefix_bytes, frame_bytes, word_bytes, compression_bytes],
-                compression,
-            },
-            call_trace.after,
-        ))
+        let (compression, compression_bytes) = hashes.queue_compression(collect_bytes);
+        traces.insert(InputAir::Compression.name(), compression);
+        Ok(Self {
+            traces,
+            public: call_trace.public,
+            bytes: [call_bytes, prefix_bytes, frame_bytes, compression_bytes],
+        })
     }
 }
 #[derive(Clone, Copy)]

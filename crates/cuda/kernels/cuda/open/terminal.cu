@@ -2,8 +2,14 @@
 #include "matrix_read.cuh"
 #include "open/compact.cuh"
 #include "boolean_fold.cuh"
-using E=field::QuinticExt;
-using F=field::Field;
+
+using E = field::QuinticExt;
+using F = field::Field;
+
+constexpr unsigned basis_factor = 1u << 31;
+constexpr unsigned xor_affine = 1u << 30;
+constexpr unsigned basis_clock_limb = 1u << 31;
+
 struct NativeLeafSpan {
     unsigned end, kind, scalar, dictionary_len, literal_stride;
     E repeated[2];
@@ -231,8 +237,6 @@ DEVICE_FORCEINLINE AuxiliaryFraction auxiliary_batch(AuxiliaryBatch batch, unsig
 
 // Four rows per inversion, with neighbouring lanes reading neighbouring rows.
 // Only the immutable I and reduced N*I are written out of a witness tile.
-constexpr unsigned basis_factor = 1u << 31;
-
 template<unsigned Colors, bool Split = false>
 __global__ void terminal_auxiliary_witness(MatrixRead factors, MatrixRead base, const unsigned *columns,
     const AuxiliarySite *sites,
@@ -326,9 +330,88 @@ __global__ void terminal_auxiliary_witness(MatrixRead factors, MatrixRead base, 
     }
 }
 
+// A single fingerprint and no counted or nonlinear sites. Four strided
+// rows form a balanced inversion tree. Missing rows are multiplicative
+// identities only inside the tree, never written to the witness.
+template<bool Split>
+__global__ void terminal_plain_witness(MatrixRead factors, MatrixRead base,
+    const unsigned *columns, const AuxiliarySite *sites, const AuxiliaryBatch *batches,
+    unsigned rows, unsigned padding, unsigned pitch, E *output, E *partials, unsigned *error) {
+    const auto batch = batches[blockIdx.y];
+    const unsigned first = blockIdx.x * 512 + threadIdx.x;
+    AuxiliaryFraction values[4];
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned row = first + i * 128;
+        values[i] = {E::zero(), E::one()};
+        if (row >= rows) continue;
+        // At the original point only the marked numerators are in F.
+        // Factor the four poles as two pairs before the final merge in E.
+        if constexpr (Split) {
+            if (batch.count == 4) {
+                unsigned n[4], d[4];
+                unsigned common = basis_factor, denominator_flags = 0;
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j) {
+                    const unsigned col = sites[batch.first + j].offset;
+                    n[j] = columns[col];
+                    d[j] = columns[col + 1 + batch.fingerprint];
+                    common &= n[j];
+                    denominator_flags |= d[j];
+                }
+                if (common && !(denominator_flags & basis_factor)) {
+                    const auto pair = [&](unsigned j) {
+                        const F a = base.at<F, false>(n[j] & ~basis_factor, row);
+                        const F b = base.at<F, false>(n[j + 1] & ~basis_factor, row);
+                        const E x = factors.at<E>(d[j], row);
+                        const E y = factors.at<E>(d[j + 1], row);
+                        return AuxiliaryFraction{y.mul_base(a) + x.mul_base(b), x * y};
+                    };
+                    values[i] = merge_fraction(pair(0), pair(2));
+                    continue;
+                }
+            }
+        }
+        const auto read = [&](unsigned col) {
+            if constexpr (Split) {
+                col = columns[col];
+                if (col & basis_factor) return E(base.at<F, false>(col & ~basis_factor, row));
+            }
+            return factors.at<E>(col, row);
+        };
+        for (unsigned j = 0; j < batch.count; ++j) {
+            unsigned col = sites[batch.first + j].offset;
+            AuxiliaryFraction term{read(col), read(col + 1 + batch.fingerprint)};
+            values[i] = j == 0 ? term : merge_fraction(values[i], term);
+        }
+    }
+    const E a = values[0].denominator * values[1].denominator;
+    const E b = values[2].denominator * values[3].denominator;
+    const E product = a * b;
+    E sum[1] = {E::zero()};
+    if (product.is_zero()) {
+        atomicOr(error, 1u);
+    } else if (first < rows) {
+        const E inverse = product.inverse();
+        const E halves[2] = {inverse * b, inverse * a};
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned row = first + i * 128;
+            if (row >= rows) continue;
+            const E value = halves[i / 2] * values[i ^ 1].denominator;
+            output[size_t(blockIdx.y) * pitch + row] = value;
+            const E x = values[i].numerator * value;
+            sum[0] = sum[0] + (padding && row == rows - 1
+                ? x.mul_base(F::from_u32_dynamic(padding)) : x);
+        }
+    }
+    write_terminal_message<1, 4>(sum, partials, size_t(gridDim.y) * gridDim.x,
+        size_t(blockIdx.y) * gridDim.x + blockIdx.x);
+}
+
 EXTERN cudaError_t terminal_auxiliary_witness_cuda(MatrixRead factors, MatrixRead base, const unsigned *columns,
     const void *sites,
-    const void *batches, unsigned width, unsigned colors, unsigned rows, unsigned padding, unsigned pitch,
+    const void *batches, unsigned width, unsigned colors, unsigned plain, unsigned rows, unsigned padding, unsigned pitch,
     void *output, void *partials, unsigned long long *counts, unsigned *error, cudaStream_t stream) {
     if (!rows || !width) return cudaSuccess;
     const dim3 grid((rows + 511) / 512, width);
@@ -336,6 +419,16 @@ EXTERN cudaError_t terminal_auxiliary_witness_cuda(MatrixRead factors, MatrixRea
     const auto typed_batches = static_cast<const AuxiliaryBatch*>(batches);
     const auto coefficients = static_cast<E*>(output);
     const auto sums = static_cast<E*>(partials);
+    if (plain) {
+        if (colors != 1 || counts) return cudaErrorInvalidValue;
+        if (columns)
+            terminal_plain_witness<true><<<grid, 128, 0, stream>>>(
+                factors, base, columns, typed_sites, typed_batches, rows, padding, pitch, coefficients, sums, error);
+        else
+            terminal_plain_witness<false><<<grid, 128, 0, stream>>>(
+                factors, base, nullptr, typed_sites, typed_batches, rows, padding, pitch, coefficients, sums, error);
+        return cudaGetLastError();
+    }
     if (columns) {
         // Native lookup groups have one fingerprint.
         if (colors != 1) return cudaErrorInvalidValue;
@@ -355,7 +448,6 @@ EXTERN cudaError_t terminal_auxiliary_witness_cuda(MatrixRead factors, MatrixRea
 
 struct XorAddress { unsigned left, right, projection; };
 struct XorByte { unsigned columns[3], shift; };
-constexpr unsigned xor_affine = 1u << 30;
 
 template<bool Provider>
 __global__ void terminal_xor_auxiliary_witness(MatrixRead factors, MatrixRead main,
@@ -466,8 +558,6 @@ DEVICE_FORCEINLINE void store_folded(F *column, unsigned stride, unsigned row, E
     #pragma unroll
     for (unsigned limb = 0; limb < 5; ++limb) column[limb * stride + row] = value.bases[limb];
 }
-
-constexpr unsigned basis_clock_limb = 1u << 31;
 
 struct BasisClock {
     unsigned start, bound_bits;
@@ -822,22 +912,66 @@ struct QuadraticFraction {
     }
 };
 
+// Multiplication by b in F[X]/(X^5 + X^2 - 1). Transpose the
+// reduction into five dot products. All factors are canonical residues.
+DEVICE_FORCEINLINE F dot_five(const E &a, F b0, F b1, F b2, F b3, F b4) {
+    static_assert(F::get_p() < (1u << 31));
+    // Four products are below 2*p*R < 2^64. Reduce before the fifth.
+    const uint64_t t = uint64_t(a.bases[0].val) * b0.val + uint64_t(a.bases[1].val) * b1.val
+                     + uint64_t(a.bases[2].val) * b2.val + uint64_t(a.bases[3].val) * b3.val;
+    return F::monty_reduce(E::reduce_wide(E::reduce_wide(t) + uint64_t(a.bases[4].val) * b4.val));
+}
+
+DEVICE_FORCEINLINE E quintic_dot_product(const E &a, const E &b) {
+    const auto &x = b.bases;
+    const F u = x[1] - x[4], v = x[0] - x[3], w = x[4] - x[2], z = x[3] - u;
+    return E{dot_five(a, x[0], x[4], x[3], x[2], u),
+             dot_five(a, x[1], x[0], x[4], x[3], x[2]),
+             dot_five(a, x[2], u, v, w, z),
+             dot_five(a, x[3], x[2], u, v, w),
+             dot_five(a, x[4], x[3], x[2], u, v)};
+}
+
 // The two affine fractions give a quadratic numerator and denominator. A
 // second difference is twice the product of the affine slopes.
+template<bool MinusOne = false, bool Dot = false>
 DEVICE_FORCEINLINE QuadraticFraction quadratic_pair(const BasisAffine &source, unsigned first,
     unsigned second, unsigned fingerprint, unsigned row) {
+    if constexpr (MinusOne) {
+        // -1/a - 1/b = -(a+b)/(ab). The numerator is linear and
+        // the second difference of the denominator is 2*da*db.
+        const auto a = source.pair(first + 1 + fingerprint, row);
+        const auto b = source.pair(second + 1 + fingerprint, row);
+        const auto ab = quintic_dot_product(a.left, b.left);
+        const auto next = quintic_dot_product(a.left + a.delta, b.left + b.delta);
+        const auto slope = quintic_dot_product(a.delta, b.delta);
+        return {{(a.left + b.left).neg(), ab},
+                {(a.delta + b.delta).neg(), next - ab},
+                {E::zero(), slope + slope}};
+    }
     const auto an = source.pair(first, row);
     const auto ad = source.pair(first + 1 + fingerprint, row);
     const auto bn = source.pair(second, row);
     const auto bd = source.pair(second + 1 + fingerprint, row);
-    const auto zero = merge_fraction({an.left, ad.left}, {bn.left, bd.left});
-    const auto one = merge_fraction({an.left + an.delta, ad.left + ad.delta},
-                                    {bn.left + bn.delta, bd.left + bd.delta});
-    const auto slope = merge_fraction({an.delta, ad.delta}, {bn.delta, bd.delta});
+    const auto merge = [](AuxiliaryFraction x, AuxiliaryFraction y) {
+        if constexpr (Dot) {
+            return AuxiliaryFraction{
+                quintic_dot_product(x.numerator, y.denominator) +
+                quintic_dot_product(y.numerator, x.denominator),
+                quintic_dot_product(x.denominator, y.denominator)};
+        } else {
+            return merge_fraction(x, y);
+        }
+    };
+    const auto zero = merge({an.left, ad.left}, {bn.left, bd.left});
+    const auto one =
+        merge({an.left + an.delta, ad.left + ad.delta}, {bn.left + bn.delta, bd.left + bd.delta});
+    const auto slope = merge({an.delta, ad.delta}, {bn.delta, bd.delta});
     return {zero, {one.numerator - zero.numerator, one.denominator - zero.denominator},
         {slope.numerator + slope.numerator, slope.denominator + slope.denominator}};
 }
 
+template<bool MinusOne, int Mode = -1>
 __global__ __launch_bounds__(128, 3) void terminal_four_affine_round(BasisAffine factors,
     MatrixRead inverses, const AuxiliarySite *sites, const AuxiliaryBatch *batches,
     const E *inverse_weights, const E *sum_weights, const E *eq, unsigned pairs,
@@ -845,36 +979,49 @@ __global__ __launch_bounds__(128, 3) void terminal_four_affine_round(BasisAffine
     unsigned batch_start, unsigned width) {
     constexpr unsigned threads = 128;
     constexpr unsigned points = 5;
+
+    // Freeze the source mode only when the caller has verified there
+    // is no projected-column indirection. Keep packed and Boolean readers.
+    if constexpr (Mode >= 0) {
+        factors.basis.mode = Mode;
+        factors.projected_columns = nullptr;
+    }
+    const auto multiply = [](E a, E b) {
+        return quintic_dot_product(a, b);
+    };
     const unsigned batch_idx = batch_start + blockIdx.y;
     const auto batch = batches[batch_idx];
-    const E iw = inverse_weights[batch_idx];
-    const E sw = sum_weights[batch.fingerprint];
     const unsigned offsets[4] = {sites[batch.first].offset, sites[batch.first + 1].offset,
         sites[batch.first + 2].offset, sites[batch.first + 3].offset};
     E sums[2 * points] = {};
     const unsigned step = gridDim.x * threads;
     for (unsigned pair = blockIdx.x * threads + threadIdx.x; pair < pairs; pair += step) {
         const unsigned row = 2 * pair;
-        const E w = (eq ? eq[pair] : E::one()) * iw;
+        const E w = eq ? eq[pair] : E::one();
         const E inv_zero = inverses.at<E>(batch_idx, row);
         const E inv_one = inverses.at<E>(batch_idx, row + 1);
         const E inv_delta = inv_one - inv_zero;
         const E first_inverse = skip == 0 ? inv_one : inv_zero;
-        E res_inverse = w * first_inverse;
-        E tot_inverse = sw * first_inverse;
-        const E res_delta = w * inv_delta;
-        const E tot_delta = sw * inv_delta;
-        auto left = quadratic_pair(factors, offsets[0], offsets[1], batch.fingerprint, row);
-        auto right = quadratic_pair(factors, offsets[2], offsets[3], batch.fingerprint, row);
+        E res_inverse = multiply(w, first_inverse);
+        E tot_inverse = first_inverse;
+        const E res_delta = multiply(w, inv_delta);
+        const E tot_delta = inv_delta;
+        auto left =
+            quadratic_pair<MinusOne, true>(factors, offsets[0], offsets[1], batch.fingerprint, row);
+        auto right =
+            quadratic_pair<MinusOne, true>(factors, offsets[2], offsets[3], batch.fingerprint, row);
         if (skip == 0) {
             left.advance();
             right.advance();
         }
 #pragma unroll
         for (unsigned pt = 0; pt < points; ++pt) {
-            const auto product = merge_fraction(left.value, right.value);
-            sums[pt] = sums[pt] + (product.denominator * res_inverse - w);
-            sums[points + pt] = sums[points + pt] + product.numerator * tot_inverse;
+            const auto product = AuxiliaryFraction{
+                multiply(left.value.numerator, right.value.denominator) +
+                multiply(right.value.numerator, left.value.denominator),
+                multiply(left.value.denominator, right.value.denominator)};
+            sums[pt] = sums[pt] + (multiply(product.denominator, res_inverse) - w);
+            sums[points + pt] = sums[points + pt] + multiply(product.numerator, tot_inverse);
             if (pt + 1 < points) {
                 left.advance();
                 right.advance();
@@ -893,9 +1040,20 @@ __global__ __launch_bounds__(128, 3) void terminal_four_affine_round(BasisAffine
         const unsigned row = 2 * pairs;
         const E inverse = inverses.at<E>(batch_idx, row);
         const auto read = [&](unsigned column) { return factors.at(column, row); };
-        const auto product = auxiliary_batch(batch, 0, sites, read, [](unsigned, E) {});
-        const E residual = pad_eq_mass * iw * (product.denominator * inverse - E::one());
-        const E total = (sw * product.numerator * inverse).mul_base(F::from_u32_dynamic(pad_repeat));
+        AuxiliaryFraction product;
+        if constexpr (MinusOne) {
+            // Each numerator is the verified constant -1 on padding too.
+            const auto pair = [&](unsigned j) {
+                const E a = read(offsets[j] + 1 + batch.fingerprint);
+                const E b = read(offsets[j + 1] + 1 + batch.fingerprint);
+                return AuxiliaryFraction{(a + b).neg(), a * b};
+            };
+            product = merge_fraction(pair(0), pair(2));
+        } else {
+            product = auxiliary_batch(batch, 0, sites, read, [](unsigned, E) {});
+        }
+        const E residual = pad_eq_mass * (product.denominator * inverse - E::one());
+        const E total = (product.numerator * inverse).mul_base(F::from_u32_dynamic(pad_repeat));
 #pragma unroll
         for (unsigned pt = 0; pt < points; ++pt) {
             sums[pt] = sums[pt] + residual;
@@ -903,15 +1061,178 @@ __global__ __launch_bounds__(128, 3) void terminal_four_affine_round(BasisAffine
         }
     }
     const size_t block_slot = size_t(batch_idx) * gridDim.x + blockIdx.x;
-    write_terminal_message<2 * points, threads / 32>(sums, partial, size_t(width) * gridDim.x, block_slot);
+    // Each column has a block-wide constant weight. Multiply only once
+    // after reducing all pairs and any padded contribution, as for two sites.
+    __shared__ E by_warp[2 * points][4];
+#pragma unroll
+    for (unsigned i = 0; i < 2 * points; ++i) {
+        const E value = terminal_warp_sum(sums[i], 0xffffffffu, 32);
+        if ((threadIdx.x & 31) == 0) by_warp[i][threadIdx.x >> 5] = value;
+    }
+    __syncthreads();
+    const unsigned t = threadIdx.x;
+    if (t < 2 * points) {
+        const E v = (by_warp[t][0] + by_warp[t][1]) + (by_warp[t][2] + by_warp[t][3]);
+        const E factor = t < points ? inverse_weights[batch_idx] : sum_weights[batch.fingerprint];
+        partial[size_t(t) * width * gridDim.x + block_slot] = v * factor;
+    }
+}
+
+// Two affine poles give two quadratics. Multiplication by the linearly
+// interpolated inverse leaves cubics before this round's EQ lift.
+DEVICE_FORCEINLINE E next_cubic(E a, E b, E c, E d) {
+    const E two_c = c + c;
+    const E x = (d + b) - c;
+    const E twice = x + x;
+    return twice + twice - two_c - a;
+}
+
+__global__ __launch_bounds__(256, 2) void terminal_two_affine_round(BasisAffine factors,
+    MatrixRead inverses, const AuxiliarySite *sites, const AuxiliaryBatch *batches,
+    const E *inverse_weights, const E *sum_weights, const E *eq, unsigned pairs,
+    unsigned skip, E pad_eq_mass, unsigned pad_repeat, E *partial,
+    unsigned batch_start, unsigned width) {
+    const unsigned col = batch_start + blockIdx.y;
+    const auto batch = batches[col];
+    const unsigned a = sites[batch.first].offset;
+    const unsigned b = sites[batch.first + 1].offset;
+    E sums[8] = {};
+    for (unsigned pair = blockIdx.x * 256 + threadIdx.x; pair < pairs; pair += gridDim.x * 256) {
+        const unsigned row = 2 * pair;
+        const E w = eq ? eq[pair] : E::one();
+        E inv = inverses.at<E>(col, row);
+        const E step = inverses.at<E>(col, row + 1) - inv;
+        E weighted = w * inv;
+        const E delta = w * step;
+        auto product = quadratic_pair(factors, a, b, batch.fingerprint, row);
+#pragma unroll
+        for (unsigned pt = 0; pt < 4; ++pt) {
+            sums[pt] = sums[pt] + product.value.denominator * weighted - w;
+            sums[4 + pt] = sums[4 + pt] + product.value.numerator * inv;
+            if (pt < 3) {
+                product.advance();
+                inv = inv + step;
+                weighted = weighted + delta;
+            }
+        }
+    }
+    if (pad_repeat && blockIdx.x == 0 && threadIdx.x == 0) {
+        const unsigned row = 2 * pairs;
+        const E inv = inverses.at<E>(col, row);
+        const auto product = auxiliary_batch(
+            batch, 0, sites, [&](unsigned i) { return factors.at(i, row); }, [](unsigned, E) {});
+        const E res = pad_eq_mass * (product.denominator * inv - E::one());
+        const E tot = (product.numerator * inv).mul_base(F::from_u32_dynamic(pad_repeat));
+#pragma unroll
+        for (unsigned t = 0; t < 4; t++) {
+            sums[t] = sums[t] + res;
+            sums[4 + t] = sums[4 + t] + tot;
+        }
+    }
+    __shared__ E partials[8][8];
+    const unsigned lane = threadIdx.x & 31;
+#pragma unroll
+    for (unsigned i = 0; i < 8; i++) {
+        const E v = terminal_warp_sum(sums[i], 0xffffffffu, 32);
+        if (lane == 0) partials[i][threadIdx.x >> 5] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < 16) {
+        const unsigned group = threadIdx.x >> 3;
+        E y[6];
+#pragma unroll
+        for (unsigned t = 0; t < 4; t++)
+            y[t] = terminal_warp_sum(partials[group * 4 + t][lane & 7], 0xffffu, 8);
+        if ((lane & 7) == 0) {
+            y[4] = next_cubic(y[0], y[1], y[2], y[3]);
+            y[5] = next_cubic(y[1], y[2], y[3], y[4]);
+            const E scale = group ? sum_weights[batch.fingerprint] : inverse_weights[col];
+            const size_t stride = size_t(width) * gridDim.x;
+            E *out = partial + size_t(col) * gridDim.x + blockIdx.x + group * 5 * stride;
+            out[0] = scale * (skip == 0 ? y[1] : y[0]);
+#pragma unroll
+            for (unsigned t = 1; t < 5; t++) out[t * stride] = scale * y[t + 1];
+        }
+    }
+}
+
+// A short folded band has only one partial per column. Let independent
+// blocks evaluate its five points, writing the same ten partial planes.
+template<bool MinusOne>
+__global__ void terminal_short_four(BasisAffine factors, MatrixRead inverses,
+    const AuxiliarySite *sites, const AuxiliaryBatch *batches,
+    const E *inverse_weights, const E *sum_weights, const E *eq, unsigned pairs,
+    unsigned skip, E *partial, unsigned batch_start, unsigned width) {
+    const unsigned col = batch_start + blockIdx.y;
+    const auto batch = batches[col];
+    const unsigned pt = blockIdx.z;
+    const unsigned point = pt + unsigned(pt >= skip);
+    const F t = F::from_u32_dynamic(point);
+    // The caller admits only non-projected, limb-major folded inputs.
+    factors.basis.mode = 2;
+    E residual = E::zero(), total = E::zero();
+    for (unsigned i = threadIdx.x; i < pairs; i += blockDim.x) {
+        const unsigned row = 2 * i;
+        const auto affine = [&](unsigned form) {
+            const unsigned start = factors.start + row;
+            E v = factors.constants[form];
+            for (unsigned k = factors.offsets[form]; k < factors.offsets[form + 1]; ++k) {
+                const auto term = factors.terms[k];
+                const E a = factors.basis.at(term.column, start);
+                const E b = factors.basis.at(term.column, start + 1);
+                v = v + quintic_dot_product(term.weight, a + (b - a).mul_base(t));
+            }
+            return v;
+        };
+        const auto pole = [&](unsigned j) {
+            const unsigned offset = sites[batch.first + j].offset;
+            const E numerator = MinusOne ? E::one().neg() : affine(offset);
+            return AuxiliaryFraction{numerator, affine(offset + 1 + batch.fingerprint)};
+        };
+        const auto combine = [](AuxiliaryFraction x, AuxiliaryFraction y) {
+            return AuxiliaryFraction{
+                quintic_dot_product(x.numerator, y.denominator) +
+                quintic_dot_product(y.numerator, x.denominator),
+                quintic_dot_product(x.denominator, y.denominator)};
+        };
+        const auto pair = [&](unsigned j) {
+            const auto x = pole(j), y = pole(j + 1);
+            if constexpr (MinusOne) {
+                return AuxiliaryFraction{(x.denominator + y.denominator).neg(),
+                    quintic_dot_product(x.denominator, y.denominator)};
+            }
+            return combine(x, y);
+        };
+        const auto value = combine(pair(0), pair(2));
+        const E a = inverses.at<E>(col, row);
+        const E inv = a + (inverses.at<E>(col, row + 1) - a).mul_base(t);
+        const E weight = eq ? eq[i] : E::one();
+        residual = residual +
+            quintic_dot_product(value.denominator, quintic_dot_product(weight, inv)) - weight;
+        total = total + quintic_dot_product(value.numerator, inv);
+    }
+    __shared__ E sums[2][4];
+    const E r = terminal_warp_sum(residual, 0xffffffffu, 32);
+    const E s = terminal_warp_sum(total, 0xffffffffu, 32);
+    if ((threadIdx.x & 31) == 0) {
+        sums[0][threadIdx.x >> 5] = r;
+        sums[1][threadIdx.x >> 5] = s;
+    }
+    __syncthreads();
+    const unsigned j = threadIdx.x;
+    if (j < 2) {
+        const E value = (sums[j][0] + sums[j][1]) + (sums[j][2] + sums[j][3]);
+        const E scale = j == 0 ? inverse_weights[col] : sum_weights[batch.fingerprint];
+        partial[size_t(pt + j * 5) * width + col] = value * scale;
+    }
 }
 
 EXTERN cudaError_t terminal_auxiliary_round_fused_cuda(const BasisAffine *factors, MatrixRead inverses,
     const void *sites, const void *batches, const void *inverse_weights, const void *sum_weights,
     const void *count_weights, const void *eq, unsigned pairs, unsigned points, unsigned skip, unsigned width,
-    unsigned batch_start, unsigned batch_count, bool four_affine, unsigned blocks_x,
+    unsigned batch_start, unsigned batch_count, unsigned char affine_count, unsigned blocks_x,
     const void *pad_eq_mass, unsigned pad_repeat, void *partial, cudaStream_t stream) {
-    if (four_affine && points != 5) return cudaErrorInvalidValue;
+    if (affine_count && points != 5) return cudaErrorInvalidValue;
     if (!batch_count || (!pairs && !pad_repeat) || !blocks_x) return cudaSuccess;
     const dim3 grid(blocks_x, batch_count);
     const auto s = static_cast<const AuxiliarySite*>(sites);
@@ -922,8 +1243,38 @@ EXTERN cudaError_t terminal_auxiliary_round_fused_cuda(const BasisAffine *factor
     const auto eq_p = static_cast<const E*>(eq);
     const E pm = pad_eq_mass ? *static_cast<const E*>(pad_eq_mass) : E{F::zero()};
     auto out = static_cast<E*>(partial);
-    if (four_affine) {
-        terminal_four_affine_round<<<grid, 128, 0, stream>>>(*factors, inverses, s, b, iw, sw,
+    if (affine_count == 2 && skip <= 1) {
+        terminal_two_affine_round<<<grid, 256, 0, stream>>>(*factors, inverses, s, b, iw, sw,
+            eq_p, pairs, skip, pm, pad_repeat, out, batch_start, width);
+        return cudaGetLastError();
+    }
+    if ((affine_count == 4 || affine_count == 0x84) && blocks_x == 1 && pairs <= 256
+        && !pad_repeat && skip <= 1 && factors->basis.mode == 2 && !factors->projected_columns) {
+        const dim3 short_grid(1, batch_count, 5);
+        if (affine_count == 0x84) {
+            terminal_short_four<true><<<short_grid, 128, 0, stream>>>(
+                *factors, inverses, s, b, iw, sw, eq_p, pairs, skip, out, batch_start, width);
+        } else {
+            terminal_short_four<false><<<short_grid, 128, 0, stream>>>(
+                *factors, inverses, s, b, iw, sw, eq_p, pairs, skip, out, batch_start, width);
+        }
+        return cudaGetLastError();
+    }
+    if (affine_count == 0x84) {
+        const auto launch = [&](auto mode) {
+            terminal_four_affine_round<true, decltype(mode)::value><<<grid, 128, 0, stream>>>(
+                *factors, inverses, s, b, iw, sw, eq_p, pairs, skip, pm, pad_repeat,
+                out, batch_start, width);
+        };
+        const unsigned mode = factors->basis.mode;
+        if (factors->projected_columns || mode > 2) launch(std::integral_constant<int, -1>{});
+        else if (mode == 0) launch(std::integral_constant<int, 0>{});
+        else if (mode == 1) launch(std::integral_constant<int, 1>{});
+        else launch(std::integral_constant<int, 2>{});
+        return cudaGetLastError();
+    }
+    if (affine_count == 4) {
+        terminal_four_affine_round<false><<<grid, 128, 0, stream>>>(*factors, inverses, s, b, iw, sw,
             eq_p, pairs, skip, pm, pad_repeat, out, batch_start, width);
         return cudaGetLastError();
     }
@@ -1381,9 +1732,9 @@ __global__ void terminal_transpose_row_to_col(const F *src, const F *pad, F *dst
 }
 EXTERN cudaError_t terminal_transpose_row_to_col_cuda(const void *src, const void *pad, void *dst,
     unsigned stored, unsigned stride, unsigned width, bool padded, cudaStream_t stream) {
-    const unsigned rows = stored + unsigned(padded);
     constexpr unsigned tile = 32;
     constexpr unsigned grid_y_limit = 65535;
+    const unsigned rows = stored + unsigned(padded);
     if (width == 0) return cudaSuccess;
     for (unsigned start = 0; start < rows; start += grid_y_limit * tile) {
         const unsigned batch = min(rows - start, grid_y_limit * tile);
@@ -1480,6 +1831,78 @@ EXTERN cudaError_t gkr_sparse_denominators_cuda(const void *terms, unsigned widt
     return cudaGetLastError();
 }
 struct GkrAddressWindow { const unsigned *codes; unsigned len, mask_offset; };
+
+static_assert(sizeof(TerminalSource) == 16 && alignof(TerminalSource) == 8 && offsetof(TerminalSource, spans) == 0 && offsetof(TerminalSource, count) == 8);
+static_assert(sizeof(NativeLeafSpan) == 96 && alignof(NativeLeafSpan) == 8 &&
+              offsetof(NativeLeafSpan, end) == 0 && offsetof(NativeLeafSpan, kind) == 4 &&
+              offsetof(NativeLeafSpan, scalar) == 8 &&
+              offsetof(NativeLeafSpan, dictionary_len) == 12 &&
+              offsetof(NativeLeafSpan, literal_stride) == 16 &&
+              offsetof(NativeLeafSpan, repeated) == 20 &&
+              offsetof(NativeLeafSpan, multiplicity) == 64 &&
+              offsetof(NativeLeafSpan, addresses) == 72 &&
+              offsetof(NativeLeafSpan, dictionary) == 80 &&
+              offsetof(NativeLeafSpan, denominators) == 88);
+static_assert(sizeof(GkrSpan) == 96 && alignof(GkrSpan) == 8 && offsetof(GkrSpan, end) == 0 &&
+              offsetof(GkrSpan, stride) == 4 && offsetof(GkrSpan, values) == 8 &&
+              offsetof(GkrSpan, constant) == 16);
+static_assert(sizeof(GkrRows) == 48 && alignof(GkrRows) == 8 && offsetof(GkrRows, leaves) == 0 &&
+              offsetof(GkrRows, spans) == 16 && offsetof(GkrRows, values) == 24 &&
+              offsetof(GkrRows, count) == 32 && offsetof(GkrRows, packed) == 36 &&
+              offsetof(GkrRows, stride) == 40);
+static_assert(sizeof(GkrParentSpan) == 8 && alignof(GkrParentSpan) == 4 &&
+              offsetof(GkrParentSpan, end) == 0 && offsetof(GkrParentSpan, first_pair) == 4);
+static_assert(sizeof(AuxiliarySite) == 20 && alignof(AuxiliarySite) == 4 &&
+              offsetof(AuxiliarySite, offset) == 0 && offsetof(AuxiliarySite, kind) == 4 &&
+              offsetof(AuxiliarySite, activation) == 8 && offsetof(AuxiliarySite, negative) == 12 &&
+              offsetof(AuxiliarySite, maximum) == 16);
+static_assert(sizeof(AuxiliaryBatch) == 20 && alignof(AuxiliaryBatch) == 4 &&
+              offsetof(AuxiliaryBatch, first) == 0 && offsetof(AuxiliaryBatch, count) == 4 &&
+              offsetof(AuxiliaryBatch, fingerprint) == 8 &&
+              offsetof(AuxiliaryBatch, fingerprints) == 12 &&
+              offsetof(AuxiliaryBatch, count_sites) == 16);
+static_assert(sizeof(BasisClock) == 68 && alignof(BasisClock) == 4 &&
+              offsetof(BasisClock, start) == 0 && offsetof(BasisClock, bound_bits) == 4 &&
+              offsetof(BasisClock, low) == 8 && offsetof(BasisClock, high) == 28 &&
+              offsetof(BasisClock, carry) == 48);
+static_assert(sizeof(FoldColumn) == 16 && alignof(FoldColumn) == 8 &&
+              offsetof(FoldColumn, bits) == 0 && offsetof(FoldColumn, dense) == 8 &&
+              offsetof(FoldColumn, origin) == 12);
+static_assert(sizeof(FoldJob) == 48 && alignof(FoldJob) == 8 && offsetof(FoldJob, input) == 0 &&
+              offsetof(FoldJob, offset) == 8 && offsetof(FoldJob, first_block) == 16 &&
+              offsetof(FoldJob, cells) == 20 && offsetof(FoldJob, in_active) == 24 &&
+              offsetof(FoldJob, in_stride) == 28 && offsetof(FoldJob, out_active) == 32 &&
+              offsetof(FoldJob, out_stride) == 36 && offsetof(FoldJob, padded) == 40);
+static_assert(sizeof(BooleanFoldView) == 24 && alignof(BooleanFoldView) == 8 &&
+              offsetof(BooleanFoldView, columns) == 0 && offsetof(BooleanFoldView, table) == 8 &&
+              offsetof(BooleanFoldView, stored) == 16 && offsetof(BooleanFoldView, group) == 20);
+static_assert(sizeof(BasisRead) == 224 && alignof(BasisRead) == 8 &&
+              offsetof(BasisRead, main) == 0 && offsetof(BasisRead, prep) == 32 &&
+              offsetof(BasisRead, extra) == 64 && offsetof(BasisRead, main_width) == 96 &&
+              offsetof(BasisRead, prep_width) == 100 && offsetof(BasisRead, mode) == 104 &&
+              offsetof(BasisRead, replay) == 108 && offsetof(BasisRead, clock) == 128 &&
+              offsetof(BasisRead, boolean) == 200);
+static_assert(sizeof(BasisAffine) == 280 && alignof(BasisAffine) == 8 &&
+              offsetof(BasisAffine, basis) == 0 && offsetof(BasisAffine, terms) == 224 &&
+              offsetof(BasisAffine, offsets) == 232 && offsetof(BasisAffine, constants) == 240 &&
+              offsetof(BasisAffine, start) == 248 && offsetof(BasisAffine, projected) == 256 &&
+              offsetof(BasisAffine, projected_columns) == 264 &&
+              offsetof(BasisAffine, projected_stride) == 272 &&
+              offsetof(BasisAffine, projected_active) == 276);
+static_assert(sizeof(BasisTrack) == 344 && alignof(BasisTrack) == 8 &&
+              offsetof(BasisTrack, input) == 0 && offsetof(BasisTrack, eq) == 280 &&
+              offsetof(BasisTrack, out) == 288 && offsetof(BasisTrack, pad_mass) == 296 &&
+              offsetof(BasisTrack, form) == 316 && offsetof(BasisTrack, live) == 320 &&
+              offsetof(BasisTrack, pad_repeat) == 324 && offsetof(BasisTrack, pairs) == 328 &&
+              offsetof(BasisTrack, stripes) == 332 && offsetof(BasisTrack, first_block) == 336 &&
+              offsetof(BasisTrack, end_block) == 340);
+static_assert(sizeof(GkrAddressWindow) == 16 && alignof(GkrAddressWindow) == 8 &&
+              offsetof(GkrAddressWindow, codes) == 0 && offsetof(GkrAddressWindow, len) == 8 &&
+              offsetof(GkrAddressWindow, mask_offset) == 12);
+static_assert(sizeof(LinearWeight) == 80 && alignof(LinearWeight) == 8 &&
+              offsetof(LinearWeight, prefix) == 0 && offsetof(LinearWeight, selector) == 8 &&
+              offsetof(LinearWeight, same) == 28 && offsetof(LinearWeight, edge) == 48 &&
+              offsetof(LinearWeight, mode) == 68 && offsetof(LinearWeight, offset) == 72);
 
 __global__ void terminal_gkr_find_misses(const GkrAddressWindow *windows, unsigned *output) {
     const auto w = windows[blockIdx.y];

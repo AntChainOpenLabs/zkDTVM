@@ -1,9 +1,9 @@
 //! Device matrix owners and views shared by PCS commitment and the CUDA backend.
 //!
-//! DeviceAllocation<T> owns its device buffer and, for asynchronous allocations,
-//! retains an Arc<CudaStream> and an optional allocator lifetime token.
-//! DeviceCompressedMatrixRef_ is a repr(C) view with u32 dimensions/counts,
-//! a device pointer and a bool flag, matching cuda/matrix.cuh for kernel input.
+//! `DeviceAllocation<T>` owns its device buffer and, for asynchronous allocations,
+//! retains an `Arc<CudaStream>` and an optional allocator lifetime token.
+//! `DeviceCompressedMatrixRef_` is a `repr(C)` view with `u32` dimensions and counts,
+//! a device pointer and a `bool` flag, matching `cuda/matrix.cuh` for kernel input.
 use std::{ffi::c_void, mem::size_of, sync::Arc};
 
 use crate::cudart::{allocation::DeviceAllocation, memory_pool::CudaMemPool, stream::CudaStream};
@@ -19,6 +19,20 @@ use prover_core::engine::raw::{plane_bytes, plane_start, PackedBytes};
 use prover_core::protocol::staged::AIR_TRANSFER_ROWS;
 // Native packed-column ABI: u64 offset, u32 byte width, u32 kind.
 use prover_core::protocol::staged::PACKED_COLUMN_FORMAT_BYTES;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct PackedColumnFormat {
+    offset: u64,
+    bytes: u32,
+    kind: u32,
+}
+cuda_layout!(PackedColumnFormat, PACKED_COLUMN_FORMAT_BYTES, 8, offset: 0, bytes: 8, kind: 12);
+cuda_layout!(MatrixRead, 32, 8, ptr: 0, stride: 8, row_origin: 12, active_rows: 16, packed: 24);
+cuda_layout!(
+    DeviceCompressedMatrixRef_, 32, 8,
+    ptr: 0, log_n: 8, num_poly: 12, truly_height: 16, gpu_mem_height: 20, no_pad: 24,
+);
 
 /// Read-only kernel descriptor. The typed view borrows the allocation owner;
 /// row origins and padding describe logical reads independently of its pitch.
@@ -122,7 +136,7 @@ pub struct PackedMatrix<T: Field> {
     pub stride: usize,
     pub element_bytes: Vec<u8>,
     pub offsets: Vec<usize>,
-    pub formats: DeviceAllocation<u8>,
+    pub formats: DeviceAllocation<PackedColumnFormat>,
     pub(crate) host_storage: Option<Arc<prover_core::engine::working_set::Lease>>,
     _field: std::marker::PhantomData<T>,
 }
@@ -201,14 +215,16 @@ impl<T: Field> PackedMatrix<T> {
             _field: std::marker::PhantomData,
         }
     }
-    fn format_descriptors(offsets: &[usize], element_bytes: &[u8]) -> Vec<u8> {
-        let mut descriptors = Vec::with_capacity(element_bytes.len() * PACKED_COLUMN_FORMAT_BYTES);
-        for (&offset, &bytes) in offsets.iter().zip(element_bytes) {
-            descriptors.extend_from_slice(&(offset as u64).to_ne_bytes());
-            descriptors.extend_from_slice(&(bytes as u32).to_ne_bytes());
-            descriptors.extend_from_slice(&0u32.to_ne_bytes());
-        }
-        descriptors
+    fn format_descriptors(offsets: &[usize], element_bytes: &[u8]) -> Vec<PackedColumnFormat> {
+        offsets
+            .iter()
+            .zip(element_bytes)
+            .map(|(&offset, &bytes)| PackedColumnFormat {
+                offset: offset as u64,
+                bytes: bytes.into(),
+                kind: 0,
+            })
+            .collect()
     }
     pub fn device_view(&self) -> Option<MatrixView<'_, T>> {
         let PackedBacking::Device(values) = &self.backing else { return None };
@@ -259,6 +275,7 @@ impl<T: Field> PackedMatrix<T> {
             bytes: u32,
             kind: u32,
         }
+        cuda_layout!(Column, 16, 8, ptr: 0, bytes: 8, kind: 12);
         let upload;
         let columns = match &self.backing {
             PackedBacking::Device(m) => self
@@ -795,22 +812,6 @@ unsafe extern "C" {
         element_size: u32,
         stream: crate::cudart::binding::cudaStream_t,
     ) -> crate::cudart::binding::cudaError_t;
-}
-
-/// Non-owning column-major device view with `2^log_n` elements per column.
-/// Copying the descriptor does not extend allocation lifetime or order stream access.
-#[derive(Clone, Copy, Debug)]
-pub struct DeviceMatrixRef<T: Sized> {
-    pub ptr: *mut T,
-    /// Log2 logical evaluation height.
-    pub log_n: usize,
-    /// Number of polynomial columns.
-    pub num_poly: usize,
-}
-impl<T: Sized> DeviceMatrixRef<T> {
-    pub fn as_c_void_ptr(&self) -> *const c_void {
-        self.ptr.cast()
-    }
 }
 
 /// Own a column-major compressed matrix: element `(row, column)` is at

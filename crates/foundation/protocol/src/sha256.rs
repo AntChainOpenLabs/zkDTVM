@@ -38,7 +38,7 @@ pub fn compression_round(v: &mut [u32; 8], word: u32, constant: u32) {
     ];
 }
 
-/// Compute W[i] from W[i-15], W[i-2], W[i-16], and W[i-7], modulo 2^32.
+/// Compute `W[i]` from `W[i-15]`, `W[i-2]`, `W[i-16]`, and `W[i-7]` modulo `2^32`.
 #[inline]
 pub fn schedule_word(minus15: u32, minus2: u32, minus16: u32, minus7: u32) -> u32 {
     let s0 = minus15.rotate_right(7) ^ minus15.rotate_right(18) ^ (minus15 >> 3);

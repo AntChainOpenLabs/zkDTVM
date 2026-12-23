@@ -294,9 +294,9 @@ where
             polys.push(poly);
         }
     }
+    drop(mirrors);
     let final_poly =
         polynomials[0].evals.to_host_vec_on(stream).map_err(|_| "compact terminal download")?;
-    drop(mirrors);
     transcript.observe_extension(&final_poly);
     for _ in 0..height.min(CORE_TERMINAL_BITS) {
         let (poly, _) = scalar_sumcheck_round(

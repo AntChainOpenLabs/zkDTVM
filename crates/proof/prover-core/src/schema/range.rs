@@ -1,4 +1,5 @@
 //! Physical consecutive-range statements for the native CPU protocol.
+
 use crate::{
     protocol::{hash::BlakePurpose, Challenge, Val},
     schema::{
@@ -44,7 +45,9 @@ pub const MAX_NATIVE_GATE_DEGREE: usize = 95;
 /// Request pole cap derived with unique decoding, 23-bit lookup grinding and
 /// a conservative key degree of 256. Preparation enforces degree 71.
 pub const MAX_NATIVE_POLES: u64 = 64_042_896_400;
-pub const MEMORY_END_WIDTH: usize = 7;
+/// A `SortedRam` boundary stores three address limbs, two step limbs, a site
+/// and four limbs for the cell value after the last effect.
+pub const MEMORY_END_WIDTH: usize = 10;
 pub const INPUT_END_WIDTH: usize = 37;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

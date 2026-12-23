@@ -11,6 +11,7 @@ set(GPU_OPS_SOURCES
     blake3_witness.cu
     cpu_witness.cu
     keccak_witness.cu
+    blake2f_witness.cu
     ram_witness.cu
     matrix_utils.cu
     matrix_rows.cu

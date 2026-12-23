@@ -8,6 +8,8 @@ struct PackedColumn
     const unsigned char *ptr;
     unsigned bytes, kind;
 };
+static_assert(sizeof(PackedColumn) == 16 && alignof(PackedColumn) == 8 &&
+              offsetof(PackedColumn, bytes) == 8 && offsetof(PackedColumn, kind) == 12);
 __global__ void stage_packed_kernel(const PackedColumn *columns, unsigned width, unsigned start,
                                     unsigned active, unsigned count, Field *output)
 {

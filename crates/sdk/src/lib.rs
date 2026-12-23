@@ -1,4 +1,4 @@
-//! Execute, prove, and verify RV32 applications.
+//! Execute, prove, and verify RV64 applications.
 //!
 //! The default build provides portable, allocator-backed Seal verification.
 //! Enable the `cpu` or `cuda` feature for local execution and proving.
@@ -74,7 +74,7 @@ pub fn verify_seal(key: &SealKey, seal: &[u8], public: &[u8]) -> Result<Verified
 /// Authenticate the Seal and public bytes in a serialized receipt against a trusted key.
 #[cfg(feature = "std")]
 pub fn verify_receipt(key: &SealKey, receipt: &[u8]) -> Result<VerifiedSeal, VerifyError> {
-    Verifier::new()?.verify_receipt(key, &Receipt::from_bytes(receipt)?)
+    Verifier::new()?.verify_receipt_bytes(key, receipt).map(|(seal, _)| seal)
 }
 
 /// Resource and execution errors raised during proof generation.
@@ -96,9 +96,9 @@ pub enum ProverError {
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutionError {
     #[error(transparent)]
-    Image(#[from] rv32::ImageError),
+    Image(#[from] rv64::ImageError),
     #[error(transparent)]
-    Guest(#[from] rv32::RunError),
+    Guest(#[from] rv64::RunError),
 }
 
 #[cfg(feature = "cuda")]
@@ -153,4 +153,4 @@ pub use config::CpuConfig;
 #[cfg(feature = "cuda")]
 pub use config::GpuConfig;
 #[cfg(feature = "cpu")]
-pub use host::{derive_seal_key, execute, App, ExecutionReport, Prover};
+pub use host::{derive_seal_key, execute, execute_with_debug, App, ExecutionReport, Prover};

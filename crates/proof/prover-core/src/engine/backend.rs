@@ -1,13 +1,17 @@
 //! Storage and numerical seams of the native proving graph.
+
 use crate::{
     engine::{
         auxiliary::{self, CpuSource},
-        multilinear::eq_table,
+        global_rows::LinearClaim,
+        hart_rows::{stride_dimensions, stride_matrix, NativePacking},
+        multilinear::numeric_eq_table,
         openings::evaluate_columns,
         proof::UnitMainData,
-        raw::{BackendTrace, IdentifiedMatrix, RowBacking},
+        raw::{BackendTrace, IdentifiedMatrix, RowBacking, Rows},
         row_protocol::{CpuTerminal, TerminalNumerics},
         rows::{self, JointProof, LocalAuxiliaryInput, RowSources},
+        twist::{self, REGISTERS, WORD_LIMBS},
         working_set::{LocalWorkspace, WorkingSet},
     },
     ir::program::{Affine, Program},
@@ -69,14 +73,13 @@ impl<'a, S: ProofProtocol, B: MatrixBackend<S>> Batch<'a, S, B> {
     }
 }
 
-pub type TwistResult =
-    (crate::engine::twist::Proof<E>, [crate::engine::global_rows::LinearClaim<E>; 2]);
+pub type TwistResult = (twist::Proof<E>, [LinearClaim<E>; 2]);
 
 #[derive(Clone, Copy)]
 pub struct TwistInput<'a, R> {
-    pub rows: crate::engine::raw::Rows<'a, F, R>,
-    pub initial: &'a [[F; 2]; crate::engine::twist::REGISTERS],
-    pub final_: &'a [[F; 2]; crate::engine::twist::REGISTERS],
+    pub rows: Rows<'a, F, R>,
+    pub initial: &'a [[F; WORD_LIMBS]; REGISTERS],
+    pub final_: &'a [[F; WORD_LIMBS]; REGISTERS],
 }
 
 pub trait MatrixBackend<S: ProofProtocol>: TraceBackend + Sync + Sized {
@@ -136,20 +139,17 @@ pub trait Backend<S: ProofProtocol>: MatrixBackend<S> {
     /// Prove Twist register-file consistency over the committed Main register columns.
     fn prove_twist(
         &self,
-        main: crate::engine::raw::Rows<'_, F, Self::Resident>,
+        main: Rows<'_, F, Self::Resident>,
         first_column: usize,
-        initial: &[[F; 2]; crate::engine::twist::REGISTERS],
-        final_: &[[F; 2]; crate::engine::twist::REGISTERS],
+        initial_registers: &[[F; WORD_LIMBS]; REGISTERS],
+        final_registers: &[[F; WORD_LIMBS]; REGISTERS],
         tape: &mut ProtocolDriver<S>,
-    ) -> Result<
-        (crate::engine::twist::Proof<E>, [crate::engine::global_rows::LinearClaim<E>; 2]),
-        &'static str,
-    > {
-        let (proof, claims) = crate::engine::twist::prove_original(
+    ) -> Result<TwistResult, &'static str> {
+        let (proof, claims) = twist::prove_original(
             main.height(),
             |row, column| main.get(row, first_column + column),
-            initial,
-            final_,
+            initial_registers,
+            final_registers,
             tape,
         )?;
         Ok((proof, claims.main_openings(0, first_column)))
@@ -175,7 +175,7 @@ pub trait Backend<S: ProofProtocol>: MatrixBackend<S> {
         &self,
         suite: &S,
         columns: &[&Self::Aux],
-        native: Option<CompactGeometry>,
+        packing: Option<NativePacking>,
     ) -> Result<(ByteDigest, Batch<'a, S, Self>), &'static str>;
 
     fn native_stride_claims(
@@ -184,7 +184,7 @@ pub trait Backend<S: ProofProtocol>: MatrixBackend<S> {
         logical: &[Dimensions],
         coefficients: usize,
         point: &[E],
-        geometry: CompactGeometry,
+        packing: NativePacking,
     ) -> Result<Vec<Vec<E>>, &'static str>;
 
     fn write_local_auxiliary(
@@ -253,8 +253,8 @@ pub struct LocalRows {
     pub point: Vec<E>,
     pub endpoint: E,
     pub inverses: Vec<Vec<E>>,
-    pub main: Option<Vec<Vec<E>>>,
-    pub prep: Option<Vec<Vec<E>>>,
+    pub main: Vec<Vec<E>>,
+    pub prep: Vec<Vec<E>>,
 }
 
 #[derive(Clone, Copy)]
@@ -449,7 +449,7 @@ impl CoreBackend for Cpu {
         point: &[E],
         columns: &[usize],
     ) -> Result<Vec<E>, &'static str> {
-        Ok(evaluate_columns(raw, &eq_table(point), columns))
+        Ok(evaluate_columns(raw, &numeric_eq_table(point), columns))
     }
 }
 
@@ -479,7 +479,7 @@ where
     }
 
     fn evaluate(&self, raw: &CompressedMatrix<F>, point: &[E]) -> Result<Vec<E>, &'static str> {
-        Ok(evaluate_columns(raw, &eq_table(point), &(0..raw.width()).collect::<Vec<_>>()))
+        Ok(evaluate_columns(raw, &numeric_eq_table(point), &(0..raw.width()).collect::<Vec<_>>()))
     }
 }
 
@@ -550,17 +550,32 @@ where
                 }
             }
         }
-        Ok(rows::prove_auxiliary_many(inputs, tape)?
+        rows::prove_auxiliary_many(inputs, tape)?
             .into_iter()
-            .map(|rows::AuxiliaryRowResult { proof, point, endpoint, inverses }| LocalRows {
-                proof,
-                point,
-                endpoint,
-                inverses,
-                main: None,
-                prep: None,
+            .zip(inputs.iter())
+            .map(|(rows::AuxiliaryRowResult { proof, point, endpoint, inverses }, input)| {
+                let mut main = Vec::with_capacity(input.programs.len());
+                let mut prep = Vec::with_capacity(input.programs.len());
+                for (p, &rows) in input.programs.iter().zip(input.sources) {
+                    let at = &point[..rows.main().height().ilog2() as usize];
+                    main.push(<Self as Backend<S>>::evaluate_rows(
+                        self,
+                        rows,
+                        p.main_width,
+                        false,
+                        at,
+                    )?);
+                    prep.push(<Self as Backend<S>>::evaluate_rows(
+                        self,
+                        rows,
+                        p.prep_width,
+                        true,
+                        at,
+                    )?);
+                }
+                Ok(LocalRows { proof, point, endpoint, inverses, main, prep })
             })
-            .collect())
+            .collect()
     }
 
     fn evaluate_rows(
@@ -573,40 +588,40 @@ where
         if width == 0 {
             return Ok(Vec::new());
         }
-        let columns = (0..width).collect::<Vec<_>>();
-        if prep {
-            return Ok(match rows.prep().ok_or("missing original Prep")? {
-                rows::PrepRows::Original(matrix) => {
-                    evaluate_columns(matrix.matrix, &eq_table(point), &columns)
-                }
-                rows::PrepRows::Virtual(matrix) => matrix.evaluate(point),
-            });
-        }
-        let crate::engine::raw::Rows::Compressed(matrix) = rows.main() else {
-            return Err("CPU rows require compressed originals");
+        let matrix = if prep {
+            match rows.prep().ok_or("missing original Prep")? {
+                rows::PrepRows::Original(matrix) => matrix,
+                rows::PrepRows::Virtual(matrix) => return Ok(matrix.evaluate(point)),
+            }
+        } else {
+            let Rows::Compressed(matrix) = rows.main() else {
+                return Err("CPU rows require compressed originals");
+            };
+            matrix
         };
-        Ok(evaluate_columns(matrix.matrix, &eq_table(point), &columns))
+        let columns = (0..width).collect::<Vec<_>>();
+        Ok(evaluate_columns(matrix.matrix, &numeric_eq_table(point), &columns))
     }
 
     fn commit_auxiliary<'a>(
         &self,
         suite: &S,
         columns: &[&Self::Aux],
-        native: Option<CompactGeometry>,
+        packing: Option<NativePacking>,
     ) -> Result<(ByteDigest, Batch<'a, S, Self>), &'static str> {
         let raw = columns
             .iter()
             .map(|column| {
-                if let Some(geometry) = native {
-                    crate::engine::hart_rows::stride_matrix(&column.coefficients, 5, geometry)
+                if let Some(packing) = packing {
+                    stride_matrix(&column.coefficients, auxiliary::COEFFICIENTS, packing)
                 } else {
                     Arc::clone(&column.coefficients)
                 }
             })
             .collect::<Vec<_>>();
-        let options = native.map_or_else(
+        let options = packing.map_or_else(
             || suite.batch_commit_options(PairedBatchKind::P, None),
-            |geometry| MlCommitOptions::paired_with_geometry(PairedBatchKind::P, geometry),
+            |packing| MlCommitOptions::paired_with_geometry(PairedBatchKind::P, packing.geometry),
         );
         let (root, original) = auxiliary::commit_cpu(suite, &raw, options);
         Ok((
@@ -624,24 +639,23 @@ where
         logical: &[Dimensions],
         coefficients: usize,
         point: &[E],
-        geometry: CompactGeometry,
+        packing: NativePacking,
     ) -> Result<Vec<Vec<E>>, &'static str> {
-        use crate::engine::hart_rows::{stride_dimensions, stride_matrix};
         use p3_field::AbstractExtensionField;
         batch
             .raw
             .iter()
             .zip(logical)
             .filter_map(|(trace, &dims)| {
-                let split = stride_dimensions(dims, coefficients, geometry);
+                let split = stride_dimensions(dims, coefficients, packing);
                 (split.width != dims.width).then_some((trace, split))
             })
             .map(|(trace, split)| {
                 let BackendTrace::Compressed(matrix) = trace else {
                     return Err("native PCS CPU rows");
                 };
-                let matrix = stride_matrix(&matrix.original(), coefficients, geometry);
-                let weights = eq_table(&point[..split.height.ilog2() as usize]);
+                let matrix = stride_matrix(&matrix.original(), coefficients, packing);
+                let weights = numeric_eq_table(&point[..split.height.ilog2() as usize]);
                 let columns = (0..split.width).collect::<Vec<_>>();
                 let values = evaluate_columns(&matrix, &weights, &columns);
                 Ok(values

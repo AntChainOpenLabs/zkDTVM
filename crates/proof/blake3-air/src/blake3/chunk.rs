@@ -182,6 +182,12 @@ pub fn eval<AB: NativeAirBuilder>(
     );
 }
 
+pub fn position_bytes(offset: u32, end: u32, length: u32) -> ([u8; 3], [u8; 4], [u8; 4]) {
+    let [a, b, c, _] = (offset / 1024).to_le_bytes();
+    let delta = if length > 1024 { length - 1025 } else { 1024 - length };
+    ([a, b, c], (length - end).to_le_bytes(), delta.to_le_bytes())
+}
+
 impl<F: PrimeField32> ChunkCols<F> {
     pub fn populate(&mut self, offset: u32, end: u32, length: u32) {
         assert!(
@@ -189,10 +195,8 @@ impl<F: PrimeField32> ChunkCols<F> {
         );
         let position = offset / 64;
         self.block = core::array::from_fn(|i| F::from_bool(position & (1 << i) != 0));
-        self.counter = (offset / 1024).to_le_bytes()[..3]
-            .try_into()
-            .map(|bytes: [u8; 3]| bytes.map(F::from_canonical_u8))
-            .unwrap();
+        let (counter, remaining, delta) = position_bytes(offset, end, length);
+        self.counter = counter.map(F::from_canonical_u8);
         let first = offset == 0;
         let last = end == length;
         let start = position.is_multiple_of(16);
@@ -208,14 +212,12 @@ impl<F: PrimeField32> ChunkCols<F> {
         self.publish_cv = F::from_bool(chunk_end && multi);
         self.completion = F::from_bool(last && multi);
         self.short_root = F::from_bool(last && !multi);
-        let counter_sum: usize = (offset / 1024).to_le_bytes().into_iter().map(usize::from).sum();
+        let counter_sum: usize = counter.into_iter().map(usize::from).sum();
         self.first_inverse = small_inverse((position & 15).count_ones() as usize + counter_sum);
         self.start_inverse = small_inverse((position & 15).count_ones() as usize);
         self.fifteen_inverse = small_inverse(4 - (position & 15).count_ones() as usize);
-        self.remaining = (length - end).to_le_bytes().map(F::from_canonical_u8);
-        self.last_inverse =
-            small_inverse((length - end).to_le_bytes().iter().map(|b| usize::from(*b)).sum());
-        let delta = if multi { length - 1025 } else { 1024 - length };
-        self.length_delta = delta.to_le_bytes().map(F::from_canonical_u8);
+        self.remaining = remaining.map(F::from_canonical_u8);
+        self.last_inverse = small_inverse(remaining.into_iter().map(usize::from).sum());
+        self.length_delta = delta.map(F::from_canonical_u8);
     }
 }

@@ -6,6 +6,7 @@ use crate::schema::statement::Stage;
 pub struct ExecutionTopology {
     pub worker_count: usize,
     pub cooperative_stage: bool,
+    /// The host can replay the terminal proof body while the GPU finishes its opening.
     pub streaming_seal: bool,
     pub device_offloaded_codewords: bool,
 }
@@ -22,7 +23,7 @@ impl ExecutionTopology {
         Self {
             worker_count,
             cooperative_stage: worker_count == 2,
-            streaming_seal: worker_count == 2,
+            streaming_seal: matches!(worker_count, 1 | 2),
             device_offloaded_codewords,
         }
     }

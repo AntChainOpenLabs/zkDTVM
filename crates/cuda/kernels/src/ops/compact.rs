@@ -1,5 +1,6 @@
 //! Compact physical-column packing and query gathering. Sources retain original
 //! row coordinates, compressed padding and explicit extension coefficient strides.
+
 use crate::cudart::binding::{cudaError_t, cudaStream_t};
 use std::ffi::c_void;
 
@@ -62,20 +63,23 @@ extern "C" {
         rows: u32,
         scalar_width: u32,
         stride_bits: u32,
+        high_p: u32,
         stream: cudaStream_t,
     ) -> cudaError_t;
-    /// Gather full requested rows across successive encoded column tiles.
-    /// Queries are mapped storage addresses; column_stride may be non-power-of-two.
-    /// Output owns all requested row columns.
+    /// Gather `column_count` columns at the storage rows named by `queries`.
+    /// Input columns are `column_stride` elements apart, with no power-of-two
+    /// requirement. A zero `row_width` selects column-major output with `query_count`
+    /// rows. Otherwise `row_width` is the row-major output stride. Both layouts
+    /// start at `first_column`.
     pub fn compact_gather_columns(
         tile: *const c_void,
         queries: *const u32,
         rows: *mut c_void,
         column_stride: usize,
-        count: u32,
+        column_count: u32,
         query_count: u32,
         row_width: u32,
-        offset: u32,
+        first_column: u32,
         stream: cudaStream_t,
     ) -> cudaError_t;
 }

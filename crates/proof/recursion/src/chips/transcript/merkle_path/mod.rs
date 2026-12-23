@@ -2,8 +2,7 @@ pub mod air;
 pub mod bounds;
 pub mod bus;
 pub mod columns;
-#[doc(hidden)]
-pub mod compact;
+pub(crate) mod compact;
 pub mod trace;
 
 pub use air::MerklePathAir;

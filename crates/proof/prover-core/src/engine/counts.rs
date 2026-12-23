@@ -31,7 +31,10 @@ pub fn bounds<E: AbstractField + Copy>(
     let mut counts = [[0u64; 2]; ACCOUNT_COUNT];
     let mut tally = 0u64;
     for site in sites {
-        let bound = (1u64 << site.height).checked_mul(1).ok_or("member count bound overflow")?;
+        if site.height >= u64::BITS as usize {
+            return Err("member count bound overflow");
+        }
+        let bound = 1u64 << site.height;
         if let Some((a, s)) = site.account() {
             counts[a][s] = counts[a][s].checked_add(bound).ok_or("member count bound overflow")?;
         }

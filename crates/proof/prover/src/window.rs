@@ -1,49 +1,52 @@
 //! Replay prepared guest windows into the proof's native record families.
 
-use rv32::native_record::HintImportRecord;
-use rv32_vm::Image;
+use rv64_vm::Image;
 use std::{sync::Arc, time::Instant};
 
-mod windows;
+pub(crate) mod precompiles;
+pub(crate) mod windows;
 
 /// Native application facts.
 pub struct Program {
-    pub(super) rom: Arc<[rv32_air::cpu::RomRow]>,
-    pub(super) rom_records: Arc<[rv32::native_record::CpuRomRecord]>,
-    pub pc_start: u32,
+    pub(super) image: Arc<Image>,
+    pub(super) rom: Arc<[rv64_air::cpu::rom::RomRow]>,
+    rom_records: std::sync::OnceLock<Vec<rv64::native_record::CpuRomRecord>>,
+    /// Absolute instruction index (entry PC in four-byte units).
+    pub entry_index: u32,
     pub pc_base: u32,
-    pub ordered_memory: Arc<[(u32, u32)]>,
+    pub ordered_memory: Arc<[(u64, u64)]>,
 }
 
 impl Program {
-    pub fn from_image(image: &Image) -> Self {
-        let memory = image.memory_image.iter().collect::<Vec<_>>();
-        let rom = image
-            .instructions
-            .iter()
-            .enumerate()
-            .map(|(i, &instruction)| {
-                rv32_air::cpu::RomRow::from_inst(image.pc_base + 4 * i as u32, instruction)
-            })
-            .collect::<Vec<_>>();
-        let rom_records =
-            rom.iter().copied().map(rv32_air::cpu::RomRow::device_record).collect::<Arc<[_]>>();
-        Self {
-            rom: rom.into(),
-            rom_records,
-            pc_start: image.pc_start,
-            pc_base: image.pc_base,
-            ordered_memory: memory.into(),
+    pub(super) fn rom_records(&self) -> &[rv64::native_record::CpuRomRecord] {
+        self.rom_records.get_or_init(|| self.rom.iter().map(|row| row.device_record()).collect())
+    }
+
+    pub fn from_image(
+        image: Arc<Image>,
+        ordered_memory: Arc<[(u64, u64)]>,
+    ) -> Result<Self, &'static str> {
+        if !rv64::semantics::decoded::valid_pc(u64::from(image.pc_start)) {
+            return Err("invalid RV64 entry PC");
         }
+        let rom = super::dictionary::decode_rom(image.pc_base, &image.instructions)?;
+        Ok(Self {
+            rom: rom.into(),
+            rom_records: std::sync::OnceLock::new(),
+            entry_index: image.pc_start / 4,
+            pc_base: image.pc_base,
+            ordered_memory,
+            image,
+        })
     }
 }
 
 /// Incremental whole-request owner: every concrete Chip family packs full shards independently.
-pub struct Request<'a, W: rv32::witness::Rv32DeviceWitness> {
+pub struct Request<'a, W: rv64::witness::DeviceWitness> {
     registry: &'a super::packet::Registry,
     cpu: super::core::CpuBuilder<W>,
     alu: super::alu::AluPools,
-    pools: super::packing::Packer,
+    pools: super::packing::Packer<'a>,
     input: super::input::Builder,
     sorted_ram: super::memory::SortedRamBuilder<W>,
     demand: super::static_keys::Demand<W>,
@@ -56,11 +59,11 @@ pub(crate) fn capture_memory_need() -> usize {
     64 << 20
 }
 
-impl<'a, W: rv32::witness::Rv32DeviceWitness> Request<'a, W> {
+impl<'a, W: rv64::witness::DeviceWitness> Request<'a, W> {
     pub fn new(
         registry: &'a super::packet::Registry,
         inputs: &'a crate::backend::DeviceInputs<W>,
-        lengths: impl IntoIterator<Item = u64>,
+        lengths: impl ExactSizeIterator<Item = u64> + DoubleEndedIterator,
         emit: &impl super::packet::NativeSink<Witness = W>,
     ) -> Result<Self, &'static str> {
         let budget = registry.cpu.working_set.clone();
@@ -72,16 +75,13 @@ impl<'a, W: rv32::witness::Rv32DeviceWitness> Request<'a, W> {
                     .map(|counts| (rom.clone(), counts))
             })
             .transpose()?;
-        let cpu = super::core::CpuBuilder::new(
-            Arc::clone(&registry.facts.program.rom),
-            registry.facts.program.pc_base,
-            device,
-        );
+        let program = &registry.facts.program;
+        let cpu = super::core::CpuBuilder { rom: Arc::clone(&program.image), device };
         Ok(Self {
             registry,
             cpu,
             alu: super::alu::AluPools::new(budget.clone()),
-            pools: registry.facts.pools.empty(),
+            pools: registry.facts.geometry.packer(),
             input: super::input::InputKeys::builder(&registry.input, lengths)?,
             sorted_ram: super::memory::SortedRamBuilder::with_budget(budget),
             demand: super::static_keys::Demand::new(
@@ -119,15 +119,15 @@ impl<'a, W: rv32::witness::Rv32DeviceWitness> Request<'a, W> {
         // Submit numeric row writers before the remaining ALU and input queues drain.
         let (state, accesses) =
             self.sorted_ram.finish(registry, self.ram_image, &mut self.demand, emit, |emit| {
-                for packet in self.pools.finish()? {
+                let mut packets = self.pools.finish()?;
+                emit.prepare_computations(&mut packets)?;
+                for packet in packets {
                     Self::computation(registry, self.started, packet, emit)?;
                 }
                 self.alu.finish(registry, emit)?;
                 self.input.finish(registry, emit)
             })?;
-        if let Some(counts) = self.cpu.device_program_counts() {
-            self.demand.device_program = Some(counts.clone());
-        }
+        self.demand.device_program = self.cpu.device.map(|(_, counts)| counts);
         emit.submit_ram_accesses(registry, accesses, self.demand)?;
         Ok(state)
     }

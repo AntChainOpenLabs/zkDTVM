@@ -28,6 +28,7 @@ use crate::{
         arithmetic::VerifierArithmetic,
         backend::{Backend, Batch as CommittedBatch, TraceBackend},
         global_rows::{Numerator, Site},
+        hart_rows::{stride_dimensions, NativePacking},
         multilinear::eq,
         raw::RowBacking,
         rows::{sum_lanes, LocalAuxiliaryInput, LocalColumns, PrepRows, RowFactors, RowSources},
@@ -408,13 +409,13 @@ where
     S: ProofProtocol,
     S::Pcs: MlPCS<Commitment = ByteDigest>,
 {
-    use crate::ir::air::{active_shape_transcript_words, derive_active_shape};
-    let shape = derive_active_shape(
+    use crate::ir::air::{active_shape_transcript_words, derive_active_shape_from};
+    let shape = derive_active_shape_from(
         names
             .iter()
             .zip(programs)
             .zip(heights)
-            .map(|((name, p), &h)| (name.clone(), p.main_width, h)),
+            .map(|((name, p), &h)| (name.as_str(), p.main_width, h)),
     )
     .map_err(|_| "auxiliary active shape")?;
     driver.observe_commitment(root);
@@ -724,45 +725,15 @@ where
             .iter()
             .zip(outputs)
             .map(|(m, output)| {
-                let prep = match output.prep {
-                    Some(prep) => prep,
-                    None => {
-                        let mut prep = Vec::with_capacity(m.rows.len());
-                        for ((p, &h), &rows) in m.programs.iter().zip(&m.heights).zip(&m.rows) {
-                            prep.push(backend.evaluate_rows(
-                                rows,
-                                p.prep_width,
-                                true,
-                                &output.point[..h],
-                            )?);
-                        }
-                        prep
-                    }
-                };
-                let main = match output.main {
-                    Some(main) => main,
-                    None => {
-                        let mut main = Vec::with_capacity(m.rows.len());
-                        for ((p, &h), &rows) in m.programs.iter().zip(&m.heights).zip(&m.rows) {
-                            main.push(backend.evaluate_rows(
-                                rows,
-                                p.main_width,
-                                false,
-                                &output.point[..h],
-                            )?);
-                        }
-                        main
-                    }
-                };
                 let proof = LocalProof {
                     lookup_nonce: m.lookup_nonce,
                     log_heights: m.heights.clone(),
                     joint: output.proof,
                     inverses: output.inverses,
                 };
-                Ok(ProvedLocal { proof, point: output.point, main, prep })
+                ProvedLocal { proof, point: output.point, main: output.main, prep: output.prep }
             })
-            .collect::<Result<Vec<_>, &'static str>>()?;
+            .collect::<Vec<_>>();
         Ok((proofs, commit.map(|(root, batch)| (root, batch.rebind()))))
     })
 }
@@ -770,7 +741,7 @@ where
 pub fn append_compact<S: ProofProtocol>(
     context: &mut MlOpeningContext,
     sources: &[SourceLayout],
-    native_strides: bool,
+    packing: Option<NativePacking>,
 ) -> Result<(), &'static str> {
     let MlOpeningContext { layouts, active_sources } = context;
     let geometry = layouts.first().map_or_else(S::compact_geometry, PairedBatchLayout::geometry);
@@ -790,13 +761,7 @@ pub fn append_compact<S: ProofProtocol>(
     let dimensions = sources
         .iter()
         .map(SourceLayout::dimensions)
-        .map(|dims| {
-            if native_strides {
-                crate::engine::hart_rows::stride_dimensions(dims, 5, geometry)
-            } else {
-                dims
-            }
-        })
+        .map(|dims| packing.map_or(dims, |packing| stride_dimensions(dims, COEFFICIENTS, packing)))
         .collect::<Vec<_>>();
     let auxiliary = PairedBatchLayout::with_geometry(PairedBatchKind::P, &dimensions, geometry)
         .map_err(|_| "auxiliary Compact layout")?;

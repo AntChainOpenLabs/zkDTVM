@@ -1,5 +1,6 @@
 //! Tiled native fractional GKR. Raw leaves retain their typed storage, and
 //! immutable tree levels and folded generations have independent host leases.
+use crate::eq_basis::{prefix_mass, prefix_weight};
 use crate::pcs_config::{BackendChallenge as E, BackendVal as F};
 use cuda_kernels::{
     cuda_sum::reduce_uniform_lanes,
@@ -431,7 +432,7 @@ impl DeviceLeaves {
     }
 
     pub(crate) fn park(&self, stream: &Arc<CudaStream>) -> Result<LeafBlock<E>, &'static str> {
-        let polys =
+        let mut polys =
             self.ext.to_host_vec_on(stream).map_err(|_| "terminal GKR parked field planes")?;
         let multiplicity = match &self.multiplicity {
             DeviceMultiplicity::Constant(m) => Multiplicity::Constant(*m),
@@ -442,6 +443,9 @@ impl DeviceLeaves {
                     .map(|x| x.as_canonical_u32())
                     .collect(),
             ),
+            DeviceMultiplicity::Extension if polys.len() == self.len => {
+                Multiplicity::Extension(std::mem::take(&mut polys))
+            }
             DeviceMultiplicity::Extension => Multiplicity::Extension(polys[..self.len].to_vec()),
         };
         let denominators = if let Some((codes, dictionary)) = &self.codes {
@@ -462,9 +466,10 @@ impl DeviceLeaves {
             Denominators::Literal(
                 literals.to_host_vec_on(stream).map_err(|_| "terminal GKR literal download")?,
             )
+        } else if self.ext_len() == 0 {
+            Denominators::Literal(polys)
         } else {
-            let values = &polys[self.ext_len()..];
-            Denominators::Literal(values.to_vec())
+            Denominators::Literal(polys[self.ext_len()..].to_vec())
         };
         Ok(LeafBlock { multiplicity, denominators })
     }
@@ -728,32 +733,6 @@ impl<R: Rows<2>> Rows<4> for Pairs<R> {
             use_window(input)
         })
     }
-}
-
-fn prefix_weight(point: &[E], index: usize) -> E {
-    point
-        .iter()
-        .enumerate()
-        .map(|(i, &z)| if index >> (point.len() - 1 - i) & 1 != 0 { z } else { E::one() - z })
-        .product()
-}
-
-/// Mass of Boolean addresses less than bound, without expanding a repeated run.
-fn prefix_mass(point: &[E], bound: usize) -> E {
-    if bound == 1 << point.len() {
-        return E::one();
-    }
-    let mut prefix = E::one();
-    let mut mass = E::zero();
-    for (i, &z) in point.iter().enumerate() {
-        if bound >> (point.len() - 1 - i) & 1 != 0 {
-            mass += prefix * (E::one() - z);
-            prefix *= z;
-        } else {
-            prefix *= E::one() - z;
-        }
-    }
-    mass
 }
 
 struct Device<'a> {

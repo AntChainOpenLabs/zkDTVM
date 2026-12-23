@@ -150,20 +150,34 @@ impl CudaMemPool {
         self.inner.unconfirmed.load(Ordering::Acquire)
     }
 
+    fn attribute(&self, attribute: crate::cudart::binding::cudaMemPoolAttr) -> CudaResult<u64> {
+        let mut value = 0u64;
+        cuda_check(unsafe {
+            crate::cudart::binding::cudaMemPoolGetAttribute(
+                self.as_raw(),
+                attribute,
+                (&mut value as *mut u64).cast(),
+            )
+        })?;
+        Ok(value)
+    }
+
     /// Available capacity after the caller's phase completion barrier. Cached
     /// pool bytes are reusable; pending frees must first complete on their streams.
     pub fn available_bytes(&self) -> CudaResult<usize> {
         let _device = super::resource::CudaDeviceScope::new(self.device_id() as usize)?;
-        let usage = self.usage()?;
+        use crate::cudart::binding::*;
+        let used = self.attribute(cudaMemPoolAttr_cudaMemPoolAttrUsedMemCurrent)?;
+        let reserved = self.attribute(cudaMemPoolAttr_cudaMemPoolAttrReservedMemCurrent)?;
         let (mut free, mut total) = (0, 0);
         cuda_check(unsafe { crate::cudart::binding::cudaMemGetInfo(&mut free, &mut total) })?;
         let outside = (total - free) as u64;
         self.inner
             .sampled_outside_peak
-            .fetch_max(outside.saturating_sub(usage.reserved), Ordering::Relaxed);
-        let capacity = (free as u64).saturating_add(usage.reserved);
+            .fetch_max(outside.saturating_sub(reserved), Ordering::Relaxed);
+        let capacity = (free as u64).saturating_add(reserved);
         self.inner.cached_capacity.store(capacity, Ordering::Relaxed);
-        Ok(capacity.saturating_sub(usage.used) as usize)
+        Ok(capacity.saturating_sub(used) as usize)
     }
 
     /// Fast capacity estimate inside an admitted phase without calling `cudaMemGetInfo`.
@@ -174,36 +188,18 @@ impl CudaMemPool {
         if capacity == 0 {
             return self.available_bytes();
         }
-        let mut used = 0u64;
-        cuda_check(unsafe {
-            crate::cudart::binding::cudaMemPoolGetAttribute(
-                self.as_raw(),
-                crate::cudart::binding::cudaMemPoolAttr_cudaMemPoolAttrUsedMemCurrent,
-                (&mut used as *mut u64).cast(),
-            )
-        })?;
+        let used =
+            self.attribute(crate::cudart::binding::cudaMemPoolAttr_cudaMemPoolAttrUsedMemCurrent)?;
         Ok(capacity.saturating_sub(used) as usize)
     }
     /// Read actual live and reserved high-water marks from this allocator.
     pub fn usage(&self) -> CudaResult<CudaMemPoolUsage> {
         use crate::cudart::binding::*;
-        let mut values = [0u64; 4];
-        for (value, attribute) in values.iter_mut().zip([
-            cudaMemPoolAttr_cudaMemPoolAttrUsedMemCurrent,
-            cudaMemPoolAttr_cudaMemPoolAttrReservedMemCurrent,
-            cudaMemPoolAttr_cudaMemPoolAttrUsedMemHigh,
-            cudaMemPoolAttr_cudaMemPoolAttrReservedMemHigh,
-        ]) {
-            cuda_check(unsafe {
-                cudaMemPoolGetAttribute(self.as_raw(), attribute, (value as *mut u64).cast())
-            })?;
-        }
-        let [used, reserved, peak_used, peak_reserved] = values;
         Ok(CudaMemPoolUsage {
-            used,
-            reserved,
-            peak_used,
-            peak_reserved,
+            used: self.attribute(cudaMemPoolAttr_cudaMemPoolAttrUsedMemCurrent)?,
+            reserved: self.attribute(cudaMemPoolAttr_cudaMemPoolAttrReservedMemCurrent)?,
+            peak_used: self.attribute(cudaMemPoolAttr_cudaMemPoolAttrUsedMemHigh)?,
+            peak_reserved: self.attribute(cudaMemPoolAttr_cudaMemPoolAttrReservedMemHigh)?,
             sampled_outside_peak: self.inner.sampled_outside_peak.load(Ordering::Relaxed),
         })
     }

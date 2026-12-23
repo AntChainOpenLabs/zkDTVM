@@ -15,7 +15,7 @@ use prover_core::{
     protocol::HartSuite,
     AirSet,
 };
-use rv32_air::SourceProfile;
+use rv64_air::SourceProfile;
 fn input(value: EF) -> V {
     V::input(value, Input::Private)
 }

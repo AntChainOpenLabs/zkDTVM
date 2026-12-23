@@ -54,12 +54,19 @@ fn file_identity(path: &Path) -> io::Result<same_file::Handle> {
 }
 
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_with(path, |file| file.write_all(bytes))
+}
+
+pub(crate) fn write_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let temp = parent(path).join(format!(".zkdtvm-{}-{seq}.tmp", std::process::id()));
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
     let result = (|| {
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temp, path)
@@ -72,4 +79,19 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn parent(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+#[test]
+fn failed_receipt_write_leaves_destination_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("proof.receipt");
+    fs::write(&path, b"original").unwrap();
+    let error = write_with(&path, |file| {
+        file.write_all(b"header")?;
+        Err(io::Error::other("interrupted"))
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "interrupted");
+    assert_eq!(fs::read(path).unwrap(), b"original");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }

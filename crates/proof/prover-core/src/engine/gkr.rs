@@ -5,7 +5,7 @@ use p3_maybe_rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
-    multilinear::{eq, eq_table},
+    multilinear::{eq, numeric_eq_table},
     sumcheck::SumcheckTranscript,
 };
 
@@ -273,6 +273,7 @@ struct Span<E, const C: usize> {
 #[derive(Clone)]
 pub(crate) struct Plane<E, const C: usize> {
     pub(crate) len: usize,
+    dense: usize,
     spans: Vec<Span<E, C>>,
 }
 impl<E: Field, const C: usize> Plane<E, C> {
@@ -324,10 +325,18 @@ impl<E: Field, const C: usize> Plane<E, C> {
             spans.push(Span { start: len, len: n, data });
             len += n;
         }
-        Self { len, spans }
+        Self { len, dense, spans }
     }
     fn dense_len(&self) -> usize {
-        self.spans.iter().filter_map(|s| matches!(s.data, Payload::Dense(_)).then_some(s.len)).sum()
+        #[cfg(test)]
+        assert_eq!(
+            self.dense,
+            self.spans
+                .iter()
+                .filter_map(|s| matches!(s.data, Payload::Dense(_)).then_some(s.len))
+                .sum::<usize>()
+        );
+        self.dense
     }
     pub(crate) fn at(&self, i: usize) -> [E; C] {
         self.row(&self.view(i, 1), 0)
@@ -490,7 +499,7 @@ impl<E: Field> EqWeights<E> {
             point: point.to_vec(),
             prefix_len: prefix.len(),
             prefix_evals,
-            low: eq_table(&point[point.len() - bits..]),
+            low: numeric_eq_table(&point[point.len() - bits..]),
         }
     }
     pub(crate) fn mass(&self, start: usize, len: usize) -> E {
@@ -681,6 +690,7 @@ pub(crate) fn prove_dense_layer<
         let next = index.checked_sub(1);
         let eq = next.map(|j| EqWeights::new(&r[..j], table.dense_len() / 8, table.len / 8));
         let initial = index == last;
+        let packed = std::sync::OnceLock::new();
         let parts = table
             .jobs(if next.is_some() { 8 } else { 4 })
             .par_iter()
@@ -722,9 +732,13 @@ pub(crate) fn prove_dense_layer<
                     return (len, Payload::Alternating(left, right), [endpoint, E::zero()]);
                 }
                 let mut rows = vec![[E::zero(); C]; len];
-                let challenge = E::ExtensionPacking::from_f(challenge);
-                let packed_shift = shift.map(E::ExtensionPacking::from_f);
-                let packed_weights = weights.map(E::ExtensionPacking::from_f);
+                let &(challenge, packed_shift, packed_weights) = packed.get_or_init(|| {
+                    (
+                        E::ExtensionPacking::from_f(challenge),
+                        shift.map(E::ExtensionPacking::from_f),
+                        weights.map(E::ExtensionPacking::from_f),
+                    )
+                });
                 let fold = |i, step, width| {
                     let a = pack_plane::<F, E, C>(table, job, i, step, width);
                     let b = pack_plane::<F, E, C>(table, job, i + 2, step, width);

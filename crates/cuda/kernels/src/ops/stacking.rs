@@ -61,8 +61,13 @@ pub struct FactorSourceCuda {
     pub stacked_col: u32,
 }
 
-const _: [(); 16] = [(); std::mem::size_of::<FactorGroupCuda>()];
-const _: [(); 24] = [(); std::mem::size_of::<FactorSourceCuda>()];
+cuda_layout!(StackedSourceCuda, 12, 4, stacked_col: 0, slot: 4, selector_bits: 8);
+cuda_layout!(MergedSourceCuda, 32, 4, coeff: 0, selector_bits: 20, slot: 24, stacked_col: 28);
+cuda_layout!(
+    FactorGroupCuda, 16, 4,
+    source_offset: 0, source_count: 4, selector_bits: 8, slot: 12,
+);
+cuda_layout!(FactorSourceCuda, 24, 4, coeff: 0, stacked_col: 20);
 
 extern "C" {
     /// Build `(R_group, selector * eq_group)` as two Ext column-major matrices.

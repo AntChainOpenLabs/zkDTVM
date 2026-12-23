@@ -7,7 +7,7 @@ fn absorb(selector: u32, state: *mut u32, input: *const u8) {
     unsafe {
         asm!(
             "ecall",
-            inlateout("t0") selector => _,
+            inlateout("t0") selector as usize => _,
             inlateout("a0") state => _,
             inlateout("a1") input => _,
         );

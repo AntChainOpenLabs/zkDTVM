@@ -1,6 +1,7 @@
 use super::{
     Aligned256Slot, DivRemProjection, RecoveryInput, RecoveryOutput, RlpBranchDescriptor,
-    REVERSE_COPY32, RLP_BRANCH_SCAN, SECP256K1_RECOVER, STORE_U32_ZEXT256, UINT256_DIVREM,
+    BLAKE2B_ROUNDS, REVERSE_COPY32, RLP_BRANCH_SCAN, SECP256K1_RECOVER, STORE_U32_ZEXT256,
+    UINT256_DIVREM,
 };
 use abi::rlp_branch::OFFSETS;
 
@@ -9,9 +10,10 @@ use abi::rlp_branch::OFFSETS;
 unsafe fn ecall(selector: u32, first: usize, second: usize) {
     #[cfg(target_os = "zkvm")]
     unsafe {
+        // The runtime checks all 64 bits of t0. Zero-extend the encoded selector.
         core::arch::asm!(
             "ecall",
-            inlateout("t0") selector => _,
+            inlateout("t0") selector as usize => _,
             inlateout("a0") first => _,
             inlateout("a1") second => _,
         );
@@ -24,7 +26,7 @@ unsafe fn ecall(selector: u32, first: usize, second: usize) {
 ///
 /// # Safety
 ///
-/// `dst` must be 32-byte aligned and writable for eight words of guest RAM.
+/// `dst` must be 32-byte aligned and writable for 32 bytes of guest RAM.
 #[inline]
 pub unsafe fn syscall_store_u32_zext256(dst: *mut Aligned256Slot, value: u32) {
     unsafe { ecall(STORE_U32_ZEXT256, dst as usize, value as usize) };
@@ -52,8 +54,8 @@ pub unsafe fn syscall_uint256_divrem_project(
 /// # Safety
 ///
 /// `len` must be in `1..=31`. `dst` must be 32-byte aligned and writable
-/// for eight guest RAM words. `src` may be unaligned and must be readable
-/// for `len` initialized bytes in guest RAM. The machine reads the source first.
+/// for 32 bytes. `src` may be unaligned and must be readable for `len`
+/// initialized bytes in guest RAM. The machine reads the source first.
 #[inline]
 pub unsafe fn syscall_reverse_to_slot(dst: *mut Aligned256Slot, src: *const u8, len: usize) {
     debug_assert!((1..=31).contains(&len));
@@ -94,15 +96,17 @@ pub unsafe fn syscall_secp256k1_recover(
 }
 
 #[inline]
-unsafe fn scan_branch(
+unsafe fn scan_rlp_branch(
     node: *const u8,
     begin: u32,
     end: u32,
-    offsets: usize,
+    offsets_addr: usize,
     selector: u32,
 ) -> bool {
-    let mut descriptor = RlpBranchDescriptor { node: node as usize as u32, begin, end, matched: 0 };
-    unsafe { ecall(selector, (&raw mut descriptor) as usize, offsets) };
+    // The node address occupies one RV64 cell. The u32 bounds share the next.
+    let mut descriptor =
+        RlpBranchDescriptor { node: node.addr() as u64, begin, end, matched: 0, reserved: 0 };
+    unsafe { ecall(selector, (&raw mut descriptor) as usize, offsets_addr) };
     descriptor.matched != 0
 }
 
@@ -121,7 +125,7 @@ pub unsafe fn syscall_rlp_branch_scan_u16(
     end: u32,
     offsets: *mut [u16; OFFSETS],
 ) -> bool {
-    unsafe { scan_branch(node, begin, end, offsets as usize, RLP_BRANCH_SCAN) }
+    unsafe { scan_rlp_branch(node, begin, end, offsets as usize, RLP_BRANCH_SCAN) }
 }
 
 /// Scan an RLP branch and write its 18 wide offsets on a match.
@@ -138,5 +142,17 @@ pub unsafe fn syscall_rlp_branch_scan_u32(
     end: u32,
     offsets: *mut [u32; OFFSETS],
 ) -> bool {
-    unsafe { scan_branch(node, begin, end, offsets as usize, RLP_BRANCH_SCAN | (1 << 16)) }
+    unsafe { scan_rlp_branch(node, begin, end, offsets as usize, RLP_BRANCH_SCAN | (1 << 16)) }
+}
+
+/// Run BLAKE2b compression rounds in place on the first half of `buffer`.
+///
+/// # Safety
+///
+/// `buffer` must refer to initialized, eight-byte-aligned guest RAM containing
+/// 16 state words followed by 16 message words. The state must be writable.
+/// `rounds` must be in `1..=abi::blake2f::MAX_ROUNDS`.
+#[inline]
+pub unsafe fn syscall_blake2b_rounds(buffer: *mut [u64; abi::blake2f::TOTAL_WORDS], rounds: u32) {
+    unsafe { ecall(BLAKE2B_ROUNDS, buffer as usize, rounds as usize) };
 }

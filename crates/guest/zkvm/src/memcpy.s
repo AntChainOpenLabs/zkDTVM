@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Shared RV32IM copy implementation for Rust and C++ guests.
-// Word accesses are aligned and stay within the requested range. Copy forward:
-// memmove.s also uses this routine for overlapping ranges when dst <= src.
+// RV64IM forward copy. Word and doubleword accesses are naturally aligned
+// and stay within the requested ranges. memmove.s also uses this routine
+// for overlapping ranges when dst <= src.
 
     .text
     .globl memcpy
@@ -28,6 +28,43 @@ memcpy:
 .Lmc_src_aligned:
     andi t0, a3, 3
     bnez t0, .Lmc_misaligned
+
+    // Both pointers are word-aligned. Use ld and sd only when both are
+    // also eight-byte aligned.
+    or t0, a3, a1
+    andi t0, t0, 7
+    bnez t0, .Lmc_aligned4
+
+    li t0, 32
+    bltu a2, t0, .Lmc_double_tail
+.Lmc_double32:
+    ld t1, 0(a1)
+    ld t2, 8(a1)
+    ld t3, 16(a1)
+    ld t4, 24(a1)
+    sd t1, 0(a3)
+    sd t2, 8(a3)
+    sd t3, 16(a3)
+    sd t4, 24(a3)
+    addi a1, a1, 32
+    addi a3, a3, 32
+    addi a2, a2, -32
+    bgeu a2, t0, .Lmc_double32
+
+.Lmc_double_tail:
+    // Copy whole doublewords before sharing the word and byte tails.
+    li t0, 8
+    bltu a2, t0, .Lmc_word_tail
+.Lmc_double8:
+    ld t1, 0(a1)
+    sd t1, 0(a3)
+    addi a1, a1, 8
+    addi a3, a3, 8
+    addi a2, a2, -8
+    bgeu a2, t0, .Lmc_double8
+    j .Lmc_word_tail
+
+.Lmc_aligned4:
     li t0, 16
     bltu a2, t0, .Lmc_word_tail
 .Lmc_word16:

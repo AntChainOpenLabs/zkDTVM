@@ -158,47 +158,181 @@ impl Identity {
     }
 }
 
+// The wrapper is compiled by rustc alone. Recognize only direct dependency
+// keys and splice their values without rewriting the rest of the manifest.
+fn dependency_path(key: &[&str]) -> bool {
+    if key.contains(&"\0") {
+        return false;
+    }
+    match key {
+        [table, _, "path"] | ["target", _, table, _, "path"] => {
+            matches!(*table, "dependencies" | "dev-dependencies" | "build-dependencies")
+        }
+        ["workspace", "dependencies", _, "path"] | ["patch", _, _, "path"] => true,
+        _ => false,
+    }
+}
+
+fn basic_string(raw: &str) -> Option<String> {
+    let mut chars = raw.chars();
+    let mut value = String::new();
+    while let Some(c) = chars.next() {
+        value.push(if c == '\\' {
+            match chars.next()? {
+                'b' => '\x08',
+                't' => '\t',
+                'n' => '\n',
+                'f' => '\x0c',
+                'r' => '\r',
+                'e' => '\x1b',
+                c @ ('"' | '\\') => c,
+                code @ ('x' | 'u' | 'U') => {
+                    let digits = match code {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    let mut n = 0;
+                    for _ in 0..digits {
+                        n = (n << 4) | chars.next()?.to_digit(16)?;
+                    }
+                    char::from_u32(n)?
+                }
+                _ => return None,
+            }
+        } else {
+            c
+        });
+    }
+    Some(value)
+}
+
+// Consume embedded TOML-looking lines too. Multiline strings are opaque.
+fn quoted(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let quote = bytes[start];
+    let multi = bytes[start..].starts_with(&[quote; 3]);
+    let mut i = start + if multi { 3 } else { 1 };
+    while i < bytes.len() {
+        if bytes[i] == quote {
+            if !multi {
+                return Some((i + 1, false));
+            }
+            let begin = i;
+            while bytes.get(i) == Some(&quote) {
+                i += 1;
+            }
+            if i - begin >= 3 {
+                return Some((i, true));
+            }
+        } else {
+            i += if quote == b'"' && bytes[i] == b'\\' { 2 } else { 1 };
+        }
+    }
+    None
+}
+
 fn normalize_manifest(contents: &[u8]) -> Vec<u8> {
-    let Ok(text) = std::str::from_utf8(contents) else {
-        return contents.to_vec();
-    };
-    let mut output = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let mut normalized = line.to_owned();
-        if let Some(path_key) = line.find("path") {
-            if let Some(equals) = line[path_key + 4..].find('=') {
-                let value_start = path_key + 4 + equals + 1;
-                if let Some(open_rel) = line[value_start..].find('"') {
-                    let open = value_start + open_rel;
-                    if let Some(close_rel) = line[open + 1..].find('"') {
-                        let close = open + 1 + close_rel;
-                        if Path::new(&line[open + 1..close]).is_absolute() {
-                            normalized.replace_range(open + 1..close, "<absolute-path>");
-                        }
+    let Ok(text) = std::str::from_utf8(contents) else { return contents.to_vec() };
+    let mut output = Vec::with_capacity(contents.len());
+    let mut copied = 0;
+    let mut key = Vec::new();
+    let mut table = 0;
+    let mut inline = Vec::new();
+    let mut array = 0;
+    let mut value = false;
+    let mut header = false;
+    let bare = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-');
+    let mut i = 0;
+    while i < contents.len() {
+        let start = i;
+        let c = contents[i];
+        i += 1;
+        match c {
+            b'#' => i += text[i..].find('\n').unwrap_or(contents.len() - i),
+            b'\'' | b'"' => {
+                let Some((end, multi)) = quoted(contents, start) else { break };
+                i = end;
+                if array != 0 {
+                    continue;
+                }
+                let raw = &text[start + 1..end - 1];
+                let escaped = c == b'"' && raw.contains('\\');
+                if !value {
+                    key.push(if multi || escaped { "\0" } else { raw });
+                } else if !multi && dependency_path(&key) {
+                    let decoded;
+                    let path = if escaped {
+                        let Some(s) = basic_string(raw) else { continue };
+                        decoded = s;
+                        decoded.as_str()
+                    } else {
+                        raw
+                    };
+                    if Path::new(path).is_absolute() {
+                        output.extend_from_slice(&contents[copied..start + 1]);
+                        output.extend_from_slice(b"<absolute-path>");
+                        copied = end - 1;
                     }
                 }
             }
+            b'[' if value => array += 1,
+            b']' if array != 0 => array -= 1,
+            _ if array != 0 => (),
+            b'[' => {
+                key.clear();
+                header = true;
+                if contents.get(i) == Some(&b'[') {
+                    key.push("\0");
+                    i += 1;
+                }
+            }
+            b']' if header => {
+                table = key.len();
+                header = false;
+            }
+            b'=' => value = true,
+            b'{' if value => {
+                inline.push(key.len());
+                value = false;
+            }
+            b'}' => {
+                inline.pop();
+                value = true;
+            }
+            b',' | b'\n' => {
+                key.truncate(inline.last().copied().unwrap_or(table));
+                value = false;
+            }
+            _ if !value && bare(c) => {
+                while i < contents.len() && bare(contents[i]) {
+                    i += 1;
+                }
+                key.push(&text[start..i]);
+            }
+            _ => (),
         }
-        output.push_str(&normalized);
     }
-    output.into_bytes()
+    output.extend_from_slice(&contents[copied..]);
+    output
 }
 
-fn collect_tree(root: &Path, directory: &Path, output: &mut Vec<PathBuf>) -> io::Result<()> {
+fn collect_tree(
+    directory: &Path,
+    excluded: &[PathBuf],
+    output: &mut Vec<PathBuf>,
+) -> io::Result<()> {
     let mut entries = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
         let path = entry.path();
-        let relative = path.strip_prefix(root).expect("tree entry is below root");
-        if relative.components().any(|component| {
-            let name = component.as_os_str();
-            name == ".git" || name == "target"
-        }) {
+        if entry.file_name() == ".git" {
             continue;
         }
         let metadata = fs::symlink_metadata(&path)?;
         if metadata.is_dir() {
-            collect_tree(root, &path, output)?;
+            if !excluded.contains(&path) {
+                collect_tree(&path, excluded, output)?;
+            }
         } else if metadata.is_file() || metadata.file_type().is_symlink() {
             output.push(path);
         }
@@ -208,7 +342,13 @@ fn collect_tree(root: &Path, directory: &Path, output: &mut Vec<PathBuf>) -> io:
 
 fn hash_crate_tree(identity: &mut Identity, manifest_dir: &Path) -> io::Result<()> {
     let mut paths = Vec::new();
-    collect_tree(manifest_dir, manifest_dir, &mut paths)?;
+    // Exclude the package's default target directory and the builder's private
+    // guest target. A file or nested source directory named "target" is input.
+    let mut excluded = vec![manifest_dir.join("target")];
+    if let Some(target) = env::var_os("CARGO_TARGET_DIR").and_then(|p| fs::canonicalize(p).ok()) {
+        excluded.push(target);
+    }
+    collect_tree(manifest_dir, &excluded, &mut paths)?;
     for path in paths {
         let relative = path.strip_prefix(manifest_dir).expect("crate file is below manifest");
         identity.field("crate-path", relative.to_string_lossy().as_bytes());
@@ -298,7 +438,7 @@ fn hash_search_path(identity: &mut Identity, argument: &str) -> io::Result<()> {
         return Ok(());
     }
     let mut files = Vec::new();
-    collect_tree(path, path, &mut files)?;
+    collect_tree(path, &[], &mut files)?;
     for file in files {
         let relative = file.strip_prefix(path).expect("library search file is below root");
         identity.field("library-path", relative.to_string_lossy().as_bytes());
@@ -317,6 +457,24 @@ fn hash_invocation(
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
+        let target = if arg == "--target" {
+            args.get(index + 1).map(String::as_str)
+        } else {
+            arg.strip_prefix("--target=")
+        };
+        if let Some(target) = target {
+            let path = Path::new(target);
+            if path.extension().is_some_and(|ext| ext == "json") {
+                // The JSON file can move between builds. Its stem and contents identify the target.
+                identity
+                    .field("target-name", path.file_stem().unwrap_or_default().as_encoded_bytes());
+                identity.file("target-spec", path)?;
+            } else {
+                identity.field("target-name", target.as_bytes());
+            }
+            index += if arg == "--target" { 2 } else { 1 };
+            continue;
+        }
         if arg == "-C" {
             let value = args.get(index + 1).map(String::as_str).unwrap_or_default();
             if !value.starts_with("metadata=") && !value.starts_with("extra-filename=") {
@@ -616,7 +774,7 @@ mod tests {
             "same_name".into(),
             root.join("src/lib.rs").to_string_lossy().into_owned(),
             "--target".into(),
-            "riscv32im-risc0-zkvm-elf".into(),
+            "riscv64im-antchain-zkvm-elf".into(),
             "--cfg".into(),
             "feature=\"accelerated\"".into(),
             "-C".into(),
@@ -635,6 +793,52 @@ mod tests {
     }
 
     #[test]
+    fn embedded_build_directory_is_not_a_crate_input() {
+        let root = temp_root("embedded");
+        let default_target = root.join("target");
+        let target = root.join("custom/elf-compilation/clang");
+        for dir in [&default_target, &target] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("generated"), b"build").unwrap();
+        }
+        let data = root.join("custom/invoice.elf");
+        fs::write(&data, b"input").unwrap();
+        let embedded = root.join("custom/target");
+        fs::write(&embedded, b"data").unwrap();
+        fs::create_dir_all(root.join("src/target")).unwrap();
+        let source = root.join("src/target/mod.rs");
+        fs::write(&source, b"").unwrap();
+        let mut paths = Vec::new();
+        super::collect_tree(&root, &[default_target, target], &mut paths).unwrap();
+        assert_eq!(paths, [data, embedded, source]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn custom_target_identity_uses_its_name_and_contents_across_directories() {
+        let left = temp_root("target-left");
+        let right = temp_root("target-right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let left_spec = left.join("guest.json");
+        let right_spec = right.join("guest.json");
+        fs::write(&left_spec, "{}").unwrap();
+        fs::write(&right_spec, "{}").unwrap();
+
+        let left_id =
+            stable_metadata(&["--target".into(), left_spec.display().to_string()], None, &[])
+                .unwrap();
+        let right_args = [format!("--target={}", right_spec.display())];
+        assert_eq!(left_id, stable_metadata(&right_args, None, &[]).unwrap());
+
+        fs::write(&right_spec, r#"{"arch":"riscv64"}"#).unwrap();
+        assert_ne!(left_id, stable_metadata(&right_args, None, &[]).unwrap());
+
+        fs::remove_dir_all(left).unwrap();
+        fs::remove_dir_all(right).unwrap();
+    }
+
+    #[test]
     fn sha256_known_vector() {
         let mut hash = Sha256::new();
         hash.update(b"abc");
@@ -643,11 +847,52 @@ mod tests {
     }
 
     #[test]
+    fn only_direct_dependency_paths_are_normalized() {
+        let paths = r#"[dependencies]
+'a.b' = { "path" = '/one', version = "1" }
+dep.path = "\u002ftwo"
+[dev-dependencies.z]
+path = "/three"
+[build-dependencies]
+x = { path = "/four", features = ["path"] }
+[workspace.dependencies]
+a = { path = '/five' }
+[target.'cfg(unix)'.dependencies]
+b = { version = "1", path = "/six" }
+[patch."https://example.org"]
+a = { path = '/seven' }
+"#;
+        let mut expected = paths.to_owned();
+        for raw in ["/one", r"\u002ftwo", "/three", "/four", "/five", "/six", "/seven"] {
+            expected = expected.replace(raw, "<absolute-path>");
+        }
+        assert_eq!(super::normalize_manifest(paths.as_bytes()), expected.as_bytes());
+        let unchanged = r#"[dependencies]
+x = { other_path = "/a", path = "../dep", note = 'path = "/b"' } # path = "/c"
+y = { path = "\q/unknown" }
+[package.metadata.dependencies]
+x.path = "/d"
+[workspace.metadata]
+path = "/e"
+text = """
+[dependencies.z]
+path = "/f"
+"""
+[[bin]]
+path = "/g"
+"#;
+        assert_eq!(super::normalize_manifest(unchanged.as_bytes()), unchanged.as_bytes());
+    }
+
+    #[test]
     fn checkout_paths_are_normalized_but_source_and_extern_identity_are_not() {
         let left = temp_root("left");
         let right = temp_root("right");
-        let left_extern = left.join("dep.rmeta");
-        let right_extern = right.join("dep.rmeta");
+        // Keep raw externs out of the crate tree so only --extern binds their contents.
+        let externs = temp_root("raw-externs");
+        fs::create_dir_all(&externs).unwrap();
+        let left_extern = externs.join("left.rmeta");
+        let right_extern = externs.join("right.rmeta");
         crate_at(&left, "pub fn value() -> u8 { 1 }\n", "/checkout-a/dependency");
         crate_at(&right, "pub fn value() -> u8 { 1 }\n", "/checkout-b/dependency");
         fs::write(&left_extern, b"same dependency metadata").unwrap();
@@ -658,6 +903,26 @@ mod tests {
         let right_id =
             stable_metadata(&args(&right, &right_extern), Some(&right), &package).unwrap();
         assert_eq!(left_id, right_id);
+        for root in [&left, &right] {
+            fs::create_dir(root.join("nested")).unwrap();
+            fs::write(root.join("nested/Cargo.toml"), format!(
+                "[dependencies]\n'dep.with.dot' = {{ path = '{}/dep' }}\n[package.metadata]\npath = '/fixed'\n", root.display()
+            )).unwrap();
+        }
+        let left_id = stable_metadata(&args(&left, &left_extern), Some(&left), &package).unwrap();
+        let current =
+            || stable_metadata(&args(&right, &right_extern), Some(&right), &package).unwrap();
+        assert_eq!(left_id, current());
+        let nested = right.join("nested/Cargo.toml");
+        let original = fs::read_to_string(&nested).unwrap();
+        fs::write(&nested, original.replace("/fixed", "/changed")).unwrap();
+        assert_ne!(left_id, current());
+        fs::write(&nested, original).unwrap();
+        let manifest = right.join("Cargo.toml");
+        let original = fs::read_to_string(&manifest).unwrap();
+        fs::write(&manifest, original.replace("1.0.0", "1.0.1")).unwrap();
+        assert_ne!(left_id, current());
+        fs::write(&manifest, original).unwrap();
 
         fs::write(right.join("src/lib.rs"), "pub fn value() -> u8 { 2 }\n").unwrap();
         let changed_source =
@@ -670,6 +935,7 @@ mod tests {
             stable_metadata(&args(&right, &right_extern), Some(&right), &package).unwrap();
         assert_ne!(left_id, changed_extern);
 
+        fs::remove_dir_all(externs).unwrap();
         fs::remove_dir_all(left).unwrap();
         fs::remove_dir_all(right).unwrap();
     }

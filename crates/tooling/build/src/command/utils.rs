@@ -1,11 +1,13 @@
 use anyhow::{Context, Result};
+use cargo_metadata::{camino::Utf8PathBuf, Message, PackageId};
 use std::{
+    collections::HashSet,
     io::{BufRead, BufReader},
     process::{Command, Stdio},
     thread,
 };
 
-use crate::{BuildArgs, BUILD_TARGET};
+use crate::BuildArgs;
 
 const PRODUCTION_CODEGEN_OPTIONS: [&str; 6] = [
     "embed-bitcode=yes",
@@ -65,12 +67,13 @@ fn reject_production_codegen_overrides(args: &BuildArgs) -> Result<()> {
 }
 
 /// Get the arguments to build the program with the arguments from the [`BuildArgs`] struct.
-pub(crate) fn get_program_build_args(args: &BuildArgs) -> Vec<String> {
+pub(crate) fn get_program_build_args(args: &BuildArgs, target_spec: &str) -> Vec<String> {
     let mut build_args = vec![
         "build".to_string(),
         "--release".to_string(),
         "--target".to_string(),
-        BUILD_TARGET.to_string(),
+        target_spec.to_owned(),
+        "-Zjson-target-spec".to_string(),
         "-Z".to_string(),
         "build-std=std,panic_abort".to_string(),
     ];
@@ -103,22 +106,22 @@ pub(crate) fn get_program_build_args(args: &BuildArgs) -> Vec<String> {
     build_args
 }
 
-/// Encode the Rust flags for the RV32IM guest.
+/// Encode the Rust flags for the RV64IM guest.
 pub(crate) fn get_rust_compiler_flags(args: &BuildArgs) -> Result<String> {
     anyhow::ensure!(
         args.rustflags.iter().all(|flag| !flag.contains(['\x1f', '\0'])),
         "a rustflag must not contain the encoded-flags separator or NUL"
     );
     reject_production_codegen_overrides(args)?;
+    let base = format!("link-arg=--image-base=0x{:08x}", abi::consts::GUEST_IMAGE_BASE);
     let rust_flags = [
         "-C",
         "passes=lower-atomic",
-        // Keep `--image-base` aligned with `abi::consts::GUEST_IMAGE_BASE` (0x0020_0800)
-        // and text segment above the fixed stack slot (`0x0020_0400`).
+        // Keep the text segment above the fixed stack slot (`0x0020_0400`).
         "-C",
         "link-arg=-Ttext=0x00201000",
         "-C",
-        "link-arg=--image-base=0x00200800",
+        &base,
         // The ELF image starts on a 2 KiB boundary in the guest address space.
         "-C",
         "link-arg=-z",
@@ -154,7 +157,10 @@ pub(crate) fn command_output(mut command: Command, description: &str) -> Result<
 
 /// Execute the command and handle the output depending on the context.
 #[allow(clippy::print_stderr)] // Relay child diagnostics without mixing them with artifacts.
-pub(crate) fn execute_command(mut command: Command) -> Result<Vec<cargo_metadata::Artifact>> {
+pub(crate) fn execute_command(
+    mut command: Command,
+    packages: &HashSet<&PackageId>,
+) -> Result<Vec<(String, Utf8PathBuf)>> {
     // Add necessary tags for stdout and stderr from the command.
     let mut child = command
         .arg("--message-format=json-render-diagnostics")
@@ -172,31 +178,41 @@ pub(crate) fn execute_command(mut command: Command) -> Result<Vec<cargo_metadata
         }
         std::io::Result::Ok(())
     });
-    let artifacts = cargo_metadata::Message::parse_stream(stdout)
-        .filter_map(|message| match message {
-            Ok(cargo_metadata::Message::CompilerArtifact(artifact)) => Some(Ok(artifact)),
-            Ok(cargo_metadata::Message::CompilerMessage(message)) => {
+    let mut artifacts = Vec::new();
+    let mut parse_error = None;
+    for message in Message::parse_stream(stdout) {
+        match message {
+            Ok(Message::CompilerArtifact(artifact))
+                if packages.contains(&artifact.package_id)
+                    && artifact.target.kind.iter().any(|kind| kind == "bin") =>
+            {
+                if let Some(path) = artifact.executable {
+                    artifacts.push((artifact.target.name, path));
+                }
+            }
+            Ok(Message::CompilerMessage(message)) => {
                 if let Some(rendered) = message.message.rendered {
                     eprint!("{rendered}");
                 }
-                None
             }
-            Ok(cargo_metadata::Message::TextLine(line)) => {
-                eprintln!("[zkdtvm] {line}");
-                None
+            Ok(Message::TextLine(line)) => eprintln!("[zkdtvm] {line}"),
+            Ok(_) => {}
+            Err(error) => {
+                parse_error.get_or_insert(error);
             }
-            Ok(_) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .collect::<std::io::Result<Vec<_>>>();
-    stderr_handle.join().expect("guest stderr reader panicked")?;
-
-    // Wait for the child process to finish and check the result.
-    let result = child.wait()?;
+        }
+    }
+    let stderr = stderr_handle.join();
+    let result = child.wait();
+    stderr.expect("guest stderr reader panicked")?;
+    let result = result?;
     if !result.success() {
         anyhow::bail!("guest build command exited with {result}");
     }
-    Ok(artifacts?)
+    if let Some(error) = parse_error {
+        return Err(error.into());
+    }
+    Ok(artifacts)
 }
 
 #[cfg(test)]
@@ -218,6 +234,10 @@ mod tests {
             .filter(|option| PRODUCTION_CODEGEN_OPTIONS.contains(option))
             .collect();
         assert_eq!(actual, PRODUCTION_CODEGEN_OPTIONS);
+        assert!(flags
+            .windows(4)
+            .any(|w| w
+                == ["-C", "link-arg=-Ttext=0x00201000", "-C", "link-arg=--image-base=0x00200800"]));
     }
 
     #[test]

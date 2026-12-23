@@ -9,7 +9,7 @@ use prover_core::{
 #[test]
 fn analytic_p_matches_all_original_columns_at_extension_prefixes() {
     let byte = prover_core::engine::trace::CompressedMatrix::from_full_matrix_no_padding(
-        rv32_air::bytes::byte_air::ByteChipAir::trace::<F>(),
+        rv64_air::bytes::byte_air::ByteChipAir::trace::<F>(),
     );
     use p3_matrix::dense::RowMajorMatrix;
     use prover_core::{

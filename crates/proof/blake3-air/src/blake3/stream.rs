@@ -266,6 +266,33 @@ pub enum Event {
     Data { offset: u32, input: CompressionInput, output: [u32; 8] },
     Merge { start: u32, count: u32, root: bool, input: CompressionInput, output: [u32; 8] },
 }
+fn data_input(
+    cv: [u32; 8],
+    counter: u32,
+    block: &[u8; 64],
+    block_len: u8,
+    first: bool,
+    last: bool,
+    root: bool,
+) -> CompressionInput {
+    CompressionInput {
+        cv,
+        block: core::array::from_fn(|j| {
+            u32::from_le_bytes(block[4 * j..4 * j + 4].try_into().unwrap())
+        }),
+        counter,
+        block_len,
+        flags: 64 | u8::from(first) | (u8::from(last) << 1) | (u8::from(root && last) << 3),
+    }
+}
+
+/// The queue already has the digest. Only the compression tuple is needed.
+pub fn queue_input(message: &[u8; 44]) -> CompressionInput {
+    let mut block = [0; 64];
+    block[..message.len()].copy_from_slice(message);
+    data_input(Purpose::HintQueue.key_words(), 0, &block, message.len() as u8, true, true, true)
+}
+
 pub fn visit_message(purpose: Purpose, message: &[u8], mut event: impl FnMut(Event)) -> [u8; 32] {
     fn visit(
         purpose: Purpose,
@@ -283,18 +310,7 @@ pub fn visit_message(purpose: Purpose, message: &[u8], mut event: impl FnMut(Eve
                 let mut block = [0; 64];
                 block[..end - begin].copy_from_slice(&message[begin..end]);
                 let last = i + 1 == geometry.data_blocks;
-                let input = CompressionInput {
-                    cv,
-                    block: core::array::from_fn(|j| {
-                        u32::from_le_bytes(block[4 * j..4 * j + 4].try_into().unwrap())
-                    }),
-                    counter: start,
-                    block_len: (end - begin) as u8,
-                    flags: 64
-                        | if i == 0 { 1 } else { 0 }
-                        | if last { 2 } else { 0 }
-                        | if root && last { 8 } else { 0 },
-                };
+                let input = data_input(cv, start, &block, (end - begin) as u8, i == 0, last, root);
                 cv = native::compress(cv, &block, input.block_len, u64::from(start), input.flags);
                 event(Event::Data { offset: start * 1024 + begin as u32, input, output: cv });
             }

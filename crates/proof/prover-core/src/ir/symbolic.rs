@@ -493,58 +493,65 @@ fn request_affine<F: Field + QuinticExtendable>(
 }
 
 impl<F: Field + QuinticExtendable> SymbolicAirBuilder<F> {
-    pub(crate) fn is_request_byte(denominator: &SymbolicExpression<SymbolicVar, F>) -> bool {
-        use ::protocol::interaction::NativeLookupKey;
-        use SymbolicExpression::{Add, Constant, Mul, Variable};
-        let Add { y: marker, .. } = denominator else { return false };
-        let Mul { x: power, y: tag, .. } = marker.as_ref() else { return false };
-        matches!(power.as_ref(), Variable(SymbolicVar::BetaPowers(7 | 18)))
-            && matches!(tag.as_ref(), Constant(tag) if *tag == F::from_canonical_u32(NativeLookupKey::RequestByte as u32))
-    }
-
-    pub(crate) fn request_byte_mask(denominator: &SymbolicExpression<SymbolicVar, F>) -> u8 {
+    pub(crate) fn request_byte_mask(
+        denominator: &SymbolicExpression<SymbolicVar, F>,
+        native: bool,
+        explicit: Option<u8>,
+    ) -> Result<u8, &'static str> {
         use crate::schema::range::{byte_opcode_class, ALL_BYTE_DEMAND_MASK};
         use ::protocol::interaction::{ByteOpcode, NativeLookupKey};
         use SymbolicExpression::{Add, Constant, Mul, Variable};
-        let Add { x: body, y: marker, .. } = denominator else { return 0 };
-        let Mul { x: power, y: tag, .. } = marker.as_ref() else { return 0 };
-        if !matches!(tag.as_ref(), Constant(tag) if *tag == F::from_canonical_u32(NativeLookupKey::RequestByte as u32))
-        {
-            return 0;
-        }
-        match power.as_ref() {
-            Variable(SymbolicVar::BetaPowers(18)) => 1u8 << byte_opcode_class(ByteOpcode::BitVec),
-            Variable(SymbolicVar::BetaPowers(7)) => {
-                let mut cur = body.as_ref();
-                while let Add { x, y, .. } = cur {
-                    match y.as_ref() {
-                        Variable(SymbolicVar::BetaPowers(2)) => {
-                            return 1u8 << byte_opcode_class(ByteOpcode::OR);
-                        }
-                        Mul { x: lhs, y: rhs, .. }
-                            if matches!(lhs.as_ref(), Variable(SymbolicVar::BetaPowers(2))) =>
-                        {
-                            if let Constant(op) = rhs.as_ref() {
-                                for candidate in ByteOpcode::all() {
-                                    if *op == F::from_canonical_u8(candidate as u8) {
-                                        return 1u8 << byte_opcode_class(candidate);
-                                    }
-                                }
-                                // Unassigned opcodes have no dictionary entry. They still
-                                // need an integer bound to exclude characteristic-p sends.
-                                return 1u8 << (crate::schema::range::BYTE_DEMAND_CLASSES - 1);
-                            }
-                            return ALL_BYTE_DEMAND_MASK;
-                        }
-                        _ => cur = x.as_ref(),
-                    }
-                }
-                // `BetaPowers(2) * Constant(0)` folds away in `compress_lookup`;
-                // opcode 0 is `ByteOpcode::AND`.
-                1u8 << byte_opcode_class(ByteOpcode::AND)
+        let marker = || {
+            let Add { x: body, y: marker, .. } = denominator else { return None };
+            let Mul { x: power, y: tag, .. } = marker.as_ref() else { return None };
+            let Variable(SymbolicVar::BetaPowers(n @ (7 | 18))) = power.as_ref() else {
+                return None;
+            };
+            matches!(tag.as_ref(), Constant(tag) if *tag == F::from_canonical_u32(NativeLookupKey::RequestByte as u32))
+                .then_some((*n, body.as_ref()))
+        };
+        let Some((power, mut cur)) = native.then(marker).flatten() else {
+            return if explicit.is_some() {
+                Err("explicit byte lookup opcodes attached to non-request-byte lookup")
+            } else {
+                Ok(0)
+            };
+        };
+        if let Some(mask) = explicit {
+            if mask == 0 || mask & !ALL_BYTE_DEMAND_MASK != 0 {
+                return Err("invalid explicit request byte opcode mask");
             }
-            _ => 0,
+            return Ok(mask);
         }
+        if power == 18 {
+            return Ok(1u8 << byte_opcode_class(ByteOpcode::BitVec));
+        }
+        while let Add { x, y, .. } = cur {
+            match y.as_ref() {
+                Variable(SymbolicVar::BetaPowers(2)) => {
+                    return Ok(1u8 << byte_opcode_class(ByteOpcode::OR));
+                }
+                Mul { x: lhs, y: rhs, .. }
+                    if matches!(lhs.as_ref(), Variable(SymbolicVar::BetaPowers(2))) =>
+                {
+                    if let Constant(op) = rhs.as_ref() {
+                        for candidate in ByteOpcode::iter() {
+                            if *op == F::from_canonical_u8(candidate as u8) {
+                                return Ok(1u8 << byte_opcode_class(candidate));
+                            }
+                        }
+                        // Unassigned opcodes have no dictionary entry. They still
+                        // need an integer bound to exclude characteristic-p sends.
+                        return Ok(1u8 << (crate::schema::range::BYTE_DEMAND_CLASSES - 1));
+                    }
+                    return Ok(ALL_BYTE_DEMAND_MASK);
+                }
+                _ => cur = x.as_ref(),
+            }
+        }
+        // `BetaPowers(2) * Constant(0)` folds away in `compress_lookup`;
+        // opcode 0 is `ByteOpcode::AND`.
+        Ok(1u8 << byte_opcode_class(ByteOpcode::AND))
     }
 
     fn compress_lookup(

@@ -1,9 +1,11 @@
 //! Canonical physical packet order, fixed by the native application authority.
+
 use serde::{Deserialize, Serialize};
 
-pub const LOGICAL_COUNT: usize = 56;
+pub const CPU_FULL_WIDTH: usize = 80;
+pub const LOGICAL_COUNT: usize = 59;
 pub const COUNT: usize = LOGICAL_COUNT + 1;
-pub const TAIL_MEMBERS: usize = LOGICAL_COUNT - 11;
+pub const TAIL_MEMBERS: usize = LOGICAL_COUNT - 14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -44,6 +46,7 @@ pub enum Profile {
     ShortShift,
     K1Recover,
     RlpBranchScan,
+    Blake2f,
     Keccak,
     ShaExtend,
     ShaCompress,
@@ -64,19 +67,28 @@ pub enum Profile {
     Shift,
     Mul,
     DivRem,
+    WideHigh,
+    ByteMem,
     TailBundle,
 }
 
 impl Profile {
-    pub const ALU: [Self; 4] = [Self::Bitwise, Self::Shift, Self::Mul, Self::DivRem];
+    pub const ALU: [Self; 6] =
+        [Self::Bitwise, Self::Shift, Self::Mul, Self::DivRem, Self::WideHigh, Self::ByteMem];
 
     pub const fn is_alu(self) -> bool {
-        matches!(self, Self::Bitwise | Self::Shift | Self::Mul | Self::DivRem)
+        matches!(
+            self,
+            Self::Bitwise | Self::Shift | Self::Mul | Self::DivRem | Self::WideHigh | Self::ByteMem
+        )
     }
 
+    /// ALU transport lanes per trace row. Other profiles use a single lane.
     pub const fn lanes(self) -> usize {
         match self {
             Self::Bitwise | Self::Shift | Self::Mul => 4,
+            Self::WideHigh => 8,
+            Self::ByteMem => 2,
             _ => 1,
         }
     }
@@ -117,7 +129,7 @@ impl Profile {
         }
     }
 
-    pub const NUMERIC: [Self; 35] = [
+    pub const NUMERIC: [Self; 36] = [
         Self::U256,
         Self::Uint256,
         Self::BnFp,
@@ -153,6 +165,7 @@ impl Profile {
         Self::ShortShift,
         Self::K1Recover,
         Self::RlpBranchScan,
+        Self::Blake2f,
     ];
 
     pub const ALL: [Self; LOGICAL_COUNT] = {
@@ -177,6 +190,8 @@ impl Profile {
             Self::Shift,
             Self::Mul,
             Self::DivRem,
+            Self::WideHigh,
+            Self::ByteMem,
         ];
         let mut profiles = [Self::Cpu; LOGICAL_COUNT];
         let mut index = 0;
@@ -206,11 +221,14 @@ impl Profile {
                     | Self::Program
                     | Self::Image
                     | Self::Byte
+                    | Self::WideHigh
+                    | Self::ByteMem
                     | Self::Bitwise
                     | Self::Shift
                     | Self::Mul
                     | Self::Jumpdest
                     | Self::K1Recover
+                    | Self::Blake2f
             ) {
                 members[j] = profile;
                 j += 1;

@@ -66,9 +66,25 @@ fn formats() -> Vec<u8> {
     widths
 }
 
-pub enum CompressionRows {
-    Resident(PackedMatrix<F>),
+pub enum WitnessRows<P = ()> {
+    Resident(PackedMatrix<F>, P),
     Host(Arc<Packed<F>>),
+}
+
+fn counter_table(
+    len: usize,
+    stream: &Arc<CudaStream>,
+    pool: &CudaMemPool,
+    allocation_error: &'static str,
+    clear_error: &'static str,
+) -> Result<DeviceAllocation<u64>, &'static str> {
+    let counts = DeviceAllocation::<u64>::alloc_async_from_pool(len, stream.clone(), pool)
+        .map_err(|_| allocation_error)?;
+    cuda_check(unsafe {
+        cudaMemsetAsync(counts.as_mut_ptr().cast(), 0, counts.byte_len(), stream.as_raw())
+    })
+    .map_err(|_| clear_error)?;
+    Ok(counts)
 }
 
 /// Consume the already admitted native layout and add compression demand
@@ -77,13 +93,13 @@ pub enum CompressionRows {
 pub fn write_compressions(
     tuples: &[(CompressionInput, u32)],
     layout: Layout,
-    xor: &mut XorByteCounts,
+    xor: Option<&mut XorByteCounts>,
     host: &Arc<WorkingSet>,
     device_workspace: usize,
     mut resident_bytes: usize,
     stream: &Arc<CudaStream>,
     pool: &CudaMemPool,
-) -> Result<Vec<(&'static str, CompressionRows)>, &'static str> {
+) -> Result<Vec<(&'static str, WitnessRows)>, &'static str> {
     if tuples.len() > layout.heights.iter().sum()
         || layout.heights.iter().any(|&h| h > 1 << MAX_LOG_HEIGHT)
     {
@@ -99,12 +115,20 @@ pub fn write_compressions(
     let _staging = host
         .reserve(fixed + per_row * tile, "native BLAKE3 writer staging")
         .map_err(|_| "native BLAKE3 host staging budget")?;
-    let counts = DeviceAllocation::<u64>::alloc_async_from_pool(COUNTS, stream.clone(), pool)
-        .map_err(|_| "native BLAKE3 XOR counts")?;
-    cuda_check(unsafe {
-        cudaMemsetAsync(counts.as_mut_ptr().cast(), 0, counts.byte_len(), stream.as_raw())
-    })
-    .map_err(|_| "native BLAKE3 XOR initialization")?;
+    // A replica keeps the same admitted tile geometry but owns no supply table.
+    let counts = xor
+        .is_some()
+        .then(|| {
+            counter_table(
+                COUNTS,
+                stream,
+                pool,
+                "native BLAKE3 XOR counts",
+                "native BLAKE3 XOR initialization",
+            )
+        })
+        .transpose()?;
+    let count_ptr = counts.as_ref().map_or(std::ptr::null_mut(), DeviceAllocation::as_mut_ptr);
 
     let mut result = Vec::with_capacity(layout.heights.len());
     for (name, source, height) in layout.spans(tuples) {
@@ -127,7 +151,7 @@ pub fn write_compressions(
                         start as u32,
                         (source.len() + 1) as u32,
                         backing.as_mut_ptr(),
-                        counts.as_mut_ptr(),
+                        count_ptr,
                         stream.as_raw(),
                     )
                 })
@@ -135,14 +159,17 @@ pub fn write_compressions(
             }
             result.push((
                 name,
-                CompressionRows::Resident(PackedMatrix::new(
-                    PackedBacking::Device(backing),
-                    height,
-                    source.len(),
-                    formats.clone(),
-                    stream,
-                    pool,
-                )),
+                WitnessRows::Resident(
+                    PackedMatrix::new(
+                        PackedBacking::Device(backing),
+                        height,
+                        source.len(),
+                        formats.clone(),
+                        stream,
+                        pool,
+                    ),
+                    (),
+                ),
             ));
             continue;
         }
@@ -169,7 +196,7 @@ pub fn write_compressions(
                     0,
                     (end - start) as u32,
                     output.as_mut_ptr(),
-                    counts.as_mut_ptr(),
+                    count_ptr,
                     stream.as_raw(),
                 )
             })
@@ -186,7 +213,7 @@ pub fn write_compressions(
         }
         result.push((
             name,
-            CompressionRows::Host(Arc::new(Packed {
+            WitnessRows::Host(Arc::new(Packed {
                 id: prover_core::engine::raw::MatrixId::fresh(),
                 bytes: prover_core::engine::raw::PackedBytes::Owned(Arc::new(backing)),
                 widths: formats.clone(),
@@ -199,6 +226,9 @@ pub fn write_compressions(
             })),
         ));
     }
+    let (Some(xor), Some(counts)) = (xor, counts) else {
+        return Ok(result);
+    };
     let demand = counts.to_host_vec_on(stream).map_err(|_| "native BLAKE3 XOR download")?;
     for (i, n) in demand.into_iter().enumerate().filter(|(_, n)| *n != 0) {
         xor.record_count((i / (3 * 256)) as u8, (i / 3 % 256) as u8, i % 3, canonical_count(n)?);
@@ -330,23 +360,27 @@ impl Output {
 
     fn finish(
         self,
-        width: usize,
+        pad: Vec<F>,
         stored: usize,
         height: usize,
         stream: &Arc<CudaStream>,
         pool: &CudaMemPool,
-    ) -> CompressionRows {
+    ) -> WitnessRows<Vec<F>> {
+        let width = pad.len();
         let widths = vec![4; width];
         match self {
-            Self::Device(bytes) => CompressionRows::Resident(PackedMatrix::new(
-                PackedBacking::Device(bytes),
-                height,
-                stored,
-                widths,
-                stream,
-                pool,
-            )),
-            Self::Host { bytes, lease } => CompressionRows::Host(Arc::new(Packed {
+            Self::Device(bytes) => WitnessRows::Resident(
+                PackedMatrix::new(
+                    PackedBacking::Device(bytes),
+                    height,
+                    stored,
+                    widths,
+                    stream,
+                    pool,
+                ),
+                pad,
+            ),
+            Self::Host { bytes, lease } => WitnessRows::Host(Arc::new(Packed {
                 id: prover_core::engine::raw::MatrixId::fresh(),
                 bytes: prover_core::engine::raw::PackedBytes::Owned(Arc::new(bytes)),
                 widths,
@@ -366,39 +400,49 @@ fn words(bytes: &[u8], output: &mut [u32]) {
     }
 }
 
+const INPUT_WORDS: usize = 59;
+const PAYLOAD_WORDS: [usize; 4] = [44, 30, INPUT_WORDS, 44];
+
 pub fn write_controllers(
     sources: &[Sources<'_>],
     placements: Option<Placement<'_>>,
-    demand: &mut Demand,
+    demand: Option<&mut Demand>,
     host: &Arc<WorkingSet>,
     capacity: usize,
     mut resident_bytes: usize,
     stream: &Arc<CudaStream>,
     pool: &CudaMemPool,
-) -> Result<[CompressionRows; 4], &'static str> {
+) -> Result<[WitnessRows<Vec<F>>; 4], &'static str> {
     const MASKS: usize = 4096;
     let mask_offset = COUNTS;
     let initial_offset = mask_offset + MASKS;
     let fixed = (initial_offset + 2 * CONSTANT_HEIGHT) * size_of::<u64>();
     let largest = WIDTHS.into_iter().max().unwrap();
     let max_rows = sources.iter().flat_map(|s| (0..4).map(|k| s.len(k))).max().unwrap_or(0) + 1;
-    let tile = (capacity.saturating_sub(fixed) / (4 * (largest + 68))).min(max_rows).min(8192);
+    let tile =
+        (capacity.saturating_sub(fixed) / (4 * (largest + INPUT_WORDS))).min(max_rows).min(8192);
     if tile == 0 {
         return Err("native BLAKE3 controller capacity");
     }
     let _staging = host
-        .reserve(fixed + 4 * (largest + 68) * tile, "native BLAKE3 controller staging")
+        .reserve(fixed + 4 * (largest + INPUT_WORDS) * tile, "native BLAKE3 controller staging")
         .map_err(|_| "native BLAKE3 controller host budget")?;
-    let counts = DeviceAllocation::<u64>::alloc_async_from_pool(
-        initial_offset + 2 * CONSTANT_HEIGHT,
-        stream.clone(),
-        pool,
-    )
-    .map_err(|_| "native BLAKE3 controller counts")?;
-    cuda_check(unsafe {
-        cudaMemsetAsync(counts.as_mut_ptr().cast(), 0, counts.byte_len(), stream.as_raw())
-    })
-    .map_err(|_| "native BLAKE3 controller count initialization")?;
+    let counts = demand
+        .is_some()
+        .then(|| {
+            counter_table(
+                initial_offset + 2 * CONSTANT_HEIGHT,
+                stream,
+                pool,
+                "native BLAKE3 controller counts",
+                "native BLAKE3 controller count initialization",
+            )
+        })
+        .transpose()?;
+    let [xor, mask, initial] = counts.as_ref().map_or([std::ptr::null_mut(); 3], |table| {
+        let base = table.as_mut_ptr();
+        [base, base.wrapping_add(mask_offset), base.wrapping_add(initial_offset)]
+    });
     let mut result = Vec::with_capacity(4);
     for (kind, width) in WIDTHS.into_iter().enumerate() {
         let layout = placements.map(|p| p[kind]);
@@ -431,7 +475,7 @@ pub fn write_controllers(
             let source = &sources[slot];
             let n = source.len(kind);
             let padding = piece_height - n;
-            let payload = [44, 30, 68, 44][kind];
+            let payload = PAYLOAD_WORDS[kind];
             for start in (0..=n).step_by(tile) {
                 let end = (start + tile).min(n + 1);
                 let live = n.min(end) - start;
@@ -467,9 +511,9 @@ pub fn write_controllers(
                         start_row as u32,
                         row_step as u32,
                         pitch as u32,
-                        counts.as_mut_ptr(),
-                        counts.as_mut_ptr().add(mask_offset),
-                        counts.as_mut_ptr().add(initial_offset),
+                        xor,
+                        mask,
+                        initial,
                         stream.as_raw(),
                     )
                 })
@@ -490,8 +534,13 @@ pub fn write_controllers(
                 }
             }
         }
-        result.push(output.finish(width, stored, height, stream, pool));
+        result.push(output.finish(pad, stored, height, stream, pool));
     }
+    let result = result.try_into().unwrap_or_else(|_| unreachable!());
+    // Replica completion is checked by the peer submitter on this stream.
+    let (Some(demand), Some(counts)) = (demand, counts) else {
+        return Ok(result);
+    };
     let counts =
         counts.to_host_vec_on(stream).map_err(|_| "native BLAKE3 controller counts download")?;
     for (i, &n) in counts[..mask_offset].iter().enumerate().filter(|(_, n)| **n != 0) {
@@ -510,7 +559,7 @@ pub fn write_controllers(
     for (dst, n) in demand.constants.as_flattened_mut().iter_mut().zip(&counts[initial_offset..]) {
         *dst = F::from_canonical_u32(canonical_count(u64::from(dst.as_canonical_u32()) + n)?);
     }
-    Ok(result.try_into().unwrap_or_else(|_| unreachable!()))
+    Ok(result)
 }
 
 fn canonical_count(count: u64) -> Result<u32, &'static str> {
@@ -556,7 +605,7 @@ fn encode_controller(sources: &Sources<'_>, kind: usize, i: usize, row: &mut [u3
                 s.proof_idx as u32,
                 s.flush_idx as u32,
                 s.block_idx as u32,
-                0,
+                u32::from(s.result),
                 u32::from(s.have_seed),
                 s.total_observations as u32,
                 s.processed as u32,
@@ -568,8 +617,8 @@ fn encode_controller(sources: &Sources<'_>, kind: usize, i: usize, row: &mut [u3
             words(&s.before_h, &mut row[18..26]);
             words(&s.after_h, &mut row[26..34]);
             row[34..50].copy_from_slice(&s.fields);
-            words(&s.message, &mut row[50..66]);
-            row[66..68].copy_from_slice(&[u32::from(s.result), s.length as u32]);
+            row[50..58].copy_from_slice(&s.first_message);
+            row[58] = s.length as u32;
         }
         _ => {
             let s = &sources.merges[i];
@@ -588,15 +637,16 @@ pub fn write_providers(
     mut resident_bytes: usize,
     stream: &Arc<CudaStream>,
     pool: &CudaMemPool,
-) -> Result<[CompressionRows; 3], &'static str> {
+) -> Result<[WitnessRows<Vec<F>>; 3], &'static str> {
     let initial = demand.constants.map(|row| row.map(|n| n.as_canonical_u32()));
     let mut write = |counts: &[u32], width, height| {
         let stride = height + 1;
+        let pad = vec![F::zero(); width];
         let mut rows = Output::new(
             width * stride * 4,
             width,
             stride,
-            &vec![F::zero(); width],
+            &pad,
             &mut resident_bytes,
             host,
             stream,
@@ -631,11 +681,15 @@ pub fn write_providers(
                 }
             }
         }
-        Ok(rows.finish(width, height, height, stream, pool))
+        Ok(rows.finish(pad, height, height, stream, pool))
     };
-    Ok([
+    let result = [
         write(initial.as_flattened(), 2, CONSTANT_HEIGHT)?,
         write(demand.xor.native_counts(), XOR_TABLE_WIDTH, XOR_TABLE_HEIGHT)?,
         write(demand.masks.native_counts(), MASK_TABLE_WIDTH, MASK_TABLE_HEIGHT)?,
-    ])
+    ];
+    if result.iter().any(|row| matches!(row, WitnessRows::Resident(..))) {
+        stream.synchronize().map_err(|_| "native BLAKE3 provider completion")?;
+    }
+    Ok(result)
 }

@@ -16,7 +16,7 @@ pub unsafe extern "C" fn syscall_sha256_compress(w: *mut [u32; 64], state: *mut 
     unsafe {
         asm!(
             "ecall",
-            in("t0") crate::syscalls::SHA_COMPRESS,
+            in("t0") crate::syscalls::SHA_COMPRESS as usize,
             in("a0") w,
             in("a1") state,
         );

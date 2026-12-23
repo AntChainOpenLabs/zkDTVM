@@ -17,11 +17,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let run = zkdtvm::execute(&elf, stdin.clone())?;
     check_output(&run.public_output, args.n);
     println!("Interpreter executed {} instructions", run.cycles);
+    let key = zkdtvm::derive_seal_key(&elf, OutputHash::Sha256)?;
     let app = Prover::cpu(CpuConfig::default())?.prepare(&elf, OutputHash::Sha256)?;
+    drop(elf);
+    assert_eq!(app.seal_key(), key);
     let receipt = app.prove(stdin)?;
-    // Self-check only: a real verifier must use a SealKey derived independently
-    // from the trusted ELF (`zkdtvm key` or `derive_seal_key`), never one taken from the prover.
-    Verifier::new()?.verify_receipt(&app.seal_key(), &receipt)?;
+    Verifier::new()?.verify_receipt(&key, &receipt)?;
     let (a, b) = check_output(receipt.public_bytes(), args.n);
     println!("Verified Seal: F({}) = {a}, next = {b} (mod 7919)", args.n);
     Ok(())

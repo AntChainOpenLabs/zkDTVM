@@ -16,16 +16,29 @@ extern "C" cudaError_t compact_pack_columns(const CompactColumn *columns,void *o
     return cudaGetLastError();
 }
 
+template <bool HighP>
 __global__ void compact_stride_dot_kernel(const OriginalColumn *columns,
-    const field::QuinticExt *eq, field::QuinticExt *partial, unsigned rows,
-    unsigned scalar_width, unsigned stride_bits) {
+                                          const field::QuinticExt *eq, field::QuinticExt *partial,
+                                          unsigned rows, unsigned scalar_width,
+                                          unsigned stride_bits) {
     const unsigned row = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto column = columns[blockIdx.y % scalar_width];
-    const unsigned lane = blockIdx.y / scalar_width;
     __shared__ field::QuinticExt sums[256];
-    sums[threadIdx.x] = row < rows
-        ? eq[row].mul_base(column.at((row << stride_bits) | lane))
-        : field::QuinticExt::zero();
+    auto value = field::QuinticExt::zero();
+    if (row < rows) {
+        if constexpr (HighP) {
+            // Six Ext5 columns, lane-major claims. Read each scalar once
+            // and share a single EQ load and reduction across coefficients.
+            const unsigned original = (row << 2) | (blockIdx.y / 6);
+            #pragma unroll
+            for (unsigned k = 0; k < 5; ++k)
+                value.bases[k] = columns[(blockIdx.y % 6) * 5 + k].at(original);
+            value = value * eq[row];
+        } else {
+            const auto column = columns[blockIdx.y % scalar_width];
+            value = eq[row].mul_base(column.at((row << stride_bits) | (blockIdx.y / scalar_width)));
+        }
+    }
+    sums[threadIdx.x] = value;
     __syncthreads();
     for (unsigned offset = 128; offset; offset >>= 1) {
         if (threadIdx.x < offset) {
@@ -36,20 +49,39 @@ __global__ void compact_stride_dot_kernel(const OriginalColumn *columns,
     if (!threadIdx.x) partial[size_t(blockIdx.y) * gridDim.x + blockIdx.x] = sums[0];
 }
 
-extern "C" cudaError_t compact_stride_dot(const void *columns, const void *eq,
-    void *partial, unsigned rows, unsigned scalar_width, unsigned stride_bits, cudaStream_t stream) {
-    compact_stride_dot_kernel<<<dim3((rows + 255) / 256, scalar_width << stride_bits), 256, 0, stream>>>(
-        static_cast<const OriginalColumn *>(columns), static_cast<const field::QuinticExt *>(eq),
-        static_cast<field::QuinticExt *>(partial), rows, scalar_width, stride_bits);
+extern "C" cudaError_t compact_stride_dot(const void *columns, const void *eq, void *partial,
+                                          unsigned rows, unsigned scalar_width,
+                                          unsigned stride_bits, unsigned high_p,
+                                          cudaStream_t stream) {
+    if (high_p) {
+        if (scalar_width != 30 || stride_bits != 2) return cudaErrorInvalidValue;
+        compact_stride_dot_kernel<true><<<dim3((rows + 255) / 256, 24), 256, 0, stream>>>(
+            static_cast<const OriginalColumn *>(columns), static_cast<const field::QuinticExt *>(eq),
+            static_cast<field::QuinticExt *>(partial), rows, scalar_width, stride_bits);
+        return cudaGetLastError();
+    }
+    compact_stride_dot_kernel<false>
+        <<<dim3((rows + 255) / 256, scalar_width << stride_bits), 256, 0, stream>>>(
+            static_cast<const OriginalColumn *>(columns),
+            static_cast<const field::QuinticExt *>(eq), static_cast<field::QuinticExt *>(partial),
+            rows, scalar_width, stride_bits);
     return cudaGetLastError();
 }
-__global__ void compact_gather_kernel(const field::Field *tile,const uint32_t *queries,
-                                      field::Field *rows,size_t column_stride,unsigned count,
-                                      unsigned query_count,unsigned row_width,unsigned offset) {
-    unsigned gid=blockIdx.x*blockDim.x+threadIdx.x;
-    if(gid>=query_count*count) return;
-    unsigned q=gid/count,c=gid%count;
-    rows[size_t(q)*row_width+offset+c]=tile[size_t(c)*column_stride+queries[q]];
+
+__global__ void compact_gather_kernel(const field::Field *tile, const uint32_t *queries,
+                                      field::Field *rows, size_t column_stride, unsigned count,
+                                      unsigned query_count, unsigned row_width, unsigned offset) {
+    unsigned gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= query_count * count) return;
+    // Parked subtree leaves feed a column-major absorber. Keep a warp on
+    // consecutive queries so a complete bottom subtree reads coalesced.
+    if (row_width == 0) {
+        unsigned q = gid % query_count, c = gid / query_count;
+        rows[size_t(offset + c) * query_count + q] = tile[size_t(c) * column_stride + queries[q]];
+        return;
+    }
+    unsigned q = gid / count, c = gid % count;
+    rows[size_t(q) * row_width + offset + c] = tile[size_t(c) * column_stride + queries[q]];
 }
 extern "C" cudaError_t compact_gather_columns(const void *tile,const uint32_t *queries,
                                                void *rows,size_t column_stride,unsigned count,

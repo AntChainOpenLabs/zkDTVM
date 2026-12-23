@@ -97,10 +97,7 @@ impl<S: ProofProtocol> Proof<S> {
             + vec_bytes(&self.public_values, |_| 0)
             + opening(&self.opening_proof);
         if let Some(t) = &self.terminal {
-            bytes += vec_bytes(&t.log_heights, |_| 0)
-                + vec_bytes(&t.gkr.layers, |layer| vec_bytes(&layer.rounds, |_| 0))
-                + vec_bytes(&t.joint.rounds, |round| vec_bytes(round, |_| 0))
-                + vec_bytes(&t.endpoint.layers, |layer| vec_bytes(&layer.rounds, |_| 0));
+            bytes += t.owned_bytes();
         }
         bytes
     }

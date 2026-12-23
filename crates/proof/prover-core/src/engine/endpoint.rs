@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     engine::{
-        multilinear::{eq_table, fold},
+        multilinear::{eq_table, expand_eq, fold},
         sumcheck::{Cubic, SumcheckTranscript},
     },
     ir::program::{Known, Node, Program, Source},
@@ -194,8 +194,12 @@ impl<E: VerifierArithmetic> Circuit<E> {
             }
             let rho = transcript.sample();
             claim = claim - subtotal + rho * children[0] + rho * rho * children[1];
-            point.reverse();
-            let eq = eq_table(&point);
+            // Folding samples low bits first. Reuse the folded weights for the table.
+            let mut eq = w;
+            eq[0] = E::one();
+            for r in point {
+                expand_eq(&mut eq, r);
+            }
             for (j, &gate) in gates.iter().enumerate() {
                 let Wire::Product(left, right) = self.wires[gate] else { unreachable!() };
                 coefficients[gate] = E::zero();

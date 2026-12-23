@@ -130,86 +130,92 @@ fn c<AB: NativeAirBuilder>(i: usize) -> AB::VarMaybeExt {
 }
 fn geometry(compact: pcs::whir::paired::CompactGeometry, contexts: usize) -> Vec<Geometry<F>> {
     let mut rows = Vec::new();
-    for proof in 0..contexts {
-        for height in compact.prefix_bits()..=22 {
-            let schedule = CompactTranscriptLayout::with_geometry(
-                0,
-                height,
-                prover_core::protocol::COMPACT_NUM_QUERIES,
-                compact,
-                prover_core::protocol::COMPACT_FOLDING_POW_BITS != 0,
-            )
-            .unwrap();
-            let bits = height.min(6);
-            let base = Geometry {
-                iopp_base: F::zero(),
-                proof: f(proof),
-                height: f(height),
-                f: f(bits),
-                header: F::zero(),
-                round: F::zero(),
-                final_row: F::zero(),
-                round_idx: F::zero(),
-                next_round: F::zero(),
-                leaf_width: F::zero(),
-                coefficient_offset: F::zero(),
-                challenge_offset: F::zero(),
-                non_terminal: F::zero(),
-                folding_bits: F::zero(),
-                root: F::zero(),
-                root_offset: F::zero(),
-                group: F::zero(),
-                folds: F::zero(),
-                row_height: F::zero(),
-                next_challenges: [F::zero(); 2],
-                challenge_demand: F::zero(),
-                terminal_offset: f(schedule.terminal_offset),
-                query_pow_offset: f(schedule.query_pow_offset),
-                queries_offset: f(schedule.queries_offset),
+    for height in compact.prefix_bits()..=22 {
+        let schedule = CompactTranscriptLayout::with_geometry(
+            0,
+            height,
+            prover_core::protocol::COMPACT_NUM_QUERIES,
+            compact,
+            prover_core::protocol::COMPACT_FOLDING_POW_BITS != 0,
+        )
+        .unwrap();
+        let bits = height.min(6);
+        let base = Geometry {
+            iopp_base: F::zero(),
+            proof: F::zero(),
+            height: f(height),
+            f: f(bits),
+            header: F::zero(),
+            round: F::zero(),
+            final_row: F::zero(),
+            round_idx: F::zero(),
+            next_round: F::zero(),
+            leaf_width: F::zero(),
+            coefficient_offset: F::zero(),
+            challenge_offset: F::zero(),
+            non_terminal: F::zero(),
+            folding_bits: F::zero(),
+            root: F::zero(),
+            root_offset: F::zero(),
+            group: F::zero(),
+            folds: F::zero(),
+            row_height: F::zero(),
+            next_challenges: [F::zero(); 2],
+            challenge_demand: F::zero(),
+            terminal_offset: f(schedule.terminal_offset),
+            query_pow_offset: f(schedule.query_pow_offset),
+            queries_offset: f(schedule.queries_offset),
+        };
+        rows.push(Geometry { header: F::one(), ..base.clone() });
+        for (round, event) in schedule.rounds.iter().enumerate() {
+            let mut row = Geometry {
+                round: F::one(),
+                round_idx: f(round),
+                next_round: f(round + 1),
+                coefficient_offset: f(event.coefficients_offset),
+                challenge_offset: f(event.challenge_offset),
+                non_terminal: F::from_bool(event.pow_offset.is_some()),
+                folding_bits: if event.pow_offset.is_some() {
+                    f(pcs::whir::paired::compact_folding_pow_bits(
+                        prover_core::protocol::COMPACT_FOLDING_POW_BITS,
+                        height - round,
+                    ))
+                } else {
+                    F::zero()
+                },
+                ..base.clone()
             };
-            rows.push(Geometry { header: F::one(), ..base.clone() });
-            for (round, event) in schedule.rounds.iter().enumerate() {
-                let mut row = Geometry {
-                    round: F::one(),
-                    round_idx: f(round),
-                    next_round: f(round + 1),
-                    coefficient_offset: f(event.coefficients_offset),
-                    challenge_offset: f(event.challenge_offset),
-                    non_terminal: F::from_bool(event.pow_offset.is_some()),
-                    folding_bits: if event.pow_offset.is_some() {
-                        f(pcs::whir::paired::compact_folding_pow_bits(
-                            prover_core::protocol::COMPACT_FOLDING_POW_BITS,
-                            height - round,
-                        ))
-                    } else {
-                        F::zero()
-                    },
-                    ..base.clone()
-                };
-                if round >= height - bits {
-                    row.challenge_demand = f(1 << (height - round - 1));
-                }
-                if let Some((group, root)) =
-                    schedule.roots.iter().enumerate().find(|(_, root)| root.first_round == round)
-                {
-                    row.root = F::one();
-                    row.root_offset = f(root.offset);
-                    row.group = f(group);
-                    row.folds = f(root.folding_bits);
-                    row.leaf_width = f(5 << root.folding_bits);
-                    row.row_height = f(height + 2 - round - root.folding_bits);
-                    for next in 1..root.folding_bits {
-                        row.next_challenges[next - 1] = F::one();
-                    }
-                }
-                if schedule.roots.iter().any(|root| {
-                    round > root.first_round && round < root.first_round + root.folding_bits
-                }) {
-                    row.challenge_demand += F::one();
-                }
-                rows.push(row);
+            if round >= height - bits {
+                row.challenge_demand = f(1 << (height - round - 1));
             }
-            rows.push(Geometry { final_row: F::one(), round_idx: f(height), ..base });
+            if let Some((group, root)) =
+                schedule.roots.iter().enumerate().find(|(_, root)| root.first_round == round)
+            {
+                row.root = F::one();
+                row.root_offset = f(root.offset);
+                row.group = f(group);
+                row.folds = f(root.folding_bits);
+                row.leaf_width = f(5 << root.folding_bits);
+                row.row_height = f(height + 2 - round - root.folding_bits);
+                for next in 1..root.folding_bits {
+                    row.next_challenges[next - 1] = F::one();
+                }
+            }
+            if schedule.roots.iter().any(|root| {
+                round > root.first_round && round < root.first_round + root.folding_bits
+            }) {
+                row.challenge_demand += F::one();
+            }
+            rows.push(row);
+        }
+        rows.push(Geometry { final_row: F::one(), round_idx: f(height), ..base });
+    }
+    let stride = rows.len();
+    rows.reserve(stride * contexts.saturating_sub(1));
+    for proof in 1..contexts {
+        rows.extend_from_within(..stride);
+        for row in &mut rows[proof * stride..] {
+            row.proof = f(proof);
         }
     }
     rows
@@ -283,7 +289,8 @@ fn denominators<AB: NativeAirBuilder<F = F>>(
         crate::chips::interaction_registry::CORE_LEAF_GEOMETRY_SCHEMA,
         vec![
             g.group.clone() + g.iopp_base.clone(),
-            (g.group.clone() + g.iopp_base.clone()) * f(32) + g.row_height.clone(),
+            (g.group.clone() + g.iopp_base.clone()) * f(super::twiddle::WHIR_UNIT_KEY_SLOT_STRIDE)
+                + g.row_height.clone(),
             c::<AB>(0),
             g.leaf_width.clone(),
             c::<AB>(0),
@@ -590,6 +597,9 @@ impl RecursionAirRows for CoreRoundAir {
             })
             .map_or(0, |i| i + 1);
         let mut values = vec![F::zero(); populated * WIDTH];
+        let mut initial = EF::zero();
+        let mut claim = EF::zero();
+        let mut eq = EF::one();
         for (dst, g) in values.chunks_exact_mut(WIDTH).zip(rows) {
             let proof_idx = g.proof.as_canonical_u32() as usize;
             let Some(proof) = record.proof_records.iter().find(|p| p.proof_idx == proof_idx) else {
@@ -607,21 +617,20 @@ impl RecursionAirRows for CoreRoundAir {
             q.air_height = f(core.original_point.len());
             q.claim_count = f(core.inventory.claim_count);
             q.claims_tidx = f(core.claims_tidx);
-            let initial =
-                core.preparation.blocks.iter().map(|block| block.gamma * block.claim).sum::<EF>();
+            if g.header == F::one() {
+                initial = core
+                    .preparation
+                    .blocks
+                    .iter()
+                    .map(|block| block.gamma * block.claim)
+                    .sum::<EF>();
+                claim = initial;
+                eq = EF::one();
+            }
             q.initial_claim.copy_from_slice(initial.as_base_slice());
             q.batching_pow = core.messages.batching_pow;
             q.query_pow = core.messages.query_pow;
             let round = g.round_idx.as_canonical_u32() as usize;
-            let mut claim = initial;
-            let mut eq = EF::one();
-            for i in 0..round {
-                let [c0, c1, c2] = core.messages.polynomials[i];
-                let r = core.challenges[i];
-                let y = core.preparation.point[h - 1 - i];
-                claim = c0 + r * (c1 + r * c2);
-                eq *= EF::one() - y - r + (y * r) * F::from_canonical_usize(2);
-            }
             q.claim_in.copy_from_slice(claim.as_base_slice());
             q.eq_in.copy_from_slice(eq.as_base_slice());
             if g.round == F::one() {
@@ -639,10 +648,10 @@ impl RecursionAirRows for CoreRoundAir {
                 q.point.copy_from_slice(y.as_base_slice());
                 let factor = EF::one() - y - r + y * r * F::from_canonical_usize(2);
                 q.eq_factor.copy_from_slice(factor.as_base_slice());
-                q.eq_out.copy_from_slice((eq * factor).as_base_slice());
-                q.claim_out.copy_from_slice(
-                    (coefficients[0] + r * (coefficients[1] + r * coefficients[2])).as_base_slice(),
-                );
+                eq *= factor;
+                claim = coefficients[0] + r * (coefficients[1] + r * coefficients[2]);
+                q.eq_out.copy_from_slice(eq.as_base_slice());
+                q.claim_out.copy_from_slice(claim.as_base_slice());
                 if g.root == F::one() {
                     let group = g.group.as_canonical_u32() as usize;
                     q.root = core.messages.roots[group];

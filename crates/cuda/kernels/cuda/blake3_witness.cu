@@ -7,7 +7,8 @@
 namespace {
 using F = field::Field;
 using Count = unsigned long long;
-__device__ void add_demand(Count *counts, unsigned slot, unsigned weight) {
+__device__ __forceinline__ void add_demand(Count *counts, unsigned slot, unsigned weight) {
+    if (!counts) return;
     const Count key = (Count(slot) << 32) | weight;
     const unsigned peers = __match_any_sync(__activemask(), key);
     if ((threadIdx.x & 31) == unsigned(__ffs(peers) - 1))
@@ -60,6 +61,7 @@ struct Writer {
     }
 };
 
+template<bool Collect>
 __global__ void compression_rows(const Source *inputs, unsigned live, unsigned rows,
         unsigned padding, unsigned origin, unsigned stride, unsigned char *out, Count *xor_counts) {
     const unsigned row = blockIdx.x*blockDim.x + threadIdx.x;
@@ -67,7 +69,7 @@ __global__ void compression_rows(const Source *inputs, unsigned live, unsigned r
     // One dummy supplies the padding row. It sends XOR requests on behalf
     // of the logical padding, while its outer compression count stays zero.
     const Source source = row < live ? inputs[row] : Source{};
-    Writer w{out, origin + row, stride, xor_counts, row < live ? 1u : padding};
+    Writer w{out, origin + row, stride, xor_counts, Collect ? (row < live ? 1u : padding) : 0u};
     uint32_t v[16]{};
     for (unsigned i = 0; i < 8; ++i) {
         v[i] = source.cv[i];
@@ -114,7 +116,10 @@ __global__ void compression_rows(const Source *inputs, unsigned live, unsigned r
 
 EXTERN cudaError_t native_blake3_compression_rows(const Source *in, unsigned live,
         unsigned rows, unsigned padding, unsigned origin, unsigned stride, unsigned char *out, Count *xor_counts, cudaStream_t stream) {
-    compression_rows<<<(rows+255)/256,256,0,stream>>>(in,live,rows,padding,origin,stride,out,xor_counts);
+    if (xor_counts)
+        compression_rows<true><<<(rows+255)/256,256,0,stream>>>(in,live,rows,padding,origin,stride,out,xor_counts);
+    else
+        compression_rows<false><<<(rows+255)/256,256,0,stream>>>(in,live,rows,padding,origin,stride,out,nullptr);
     return cudaGetLastError();
 }
 
@@ -185,12 +190,18 @@ __device__ void uint21(ControllerWriter &w, unsigned col, uint32_t value) {
     w.put(col+Uint21_low,value&255);w.put(col+Uint21_low+1,(value>>8)&255);
     for(unsigned i=0;i<5;++i)w.put(col+Uint21_high+i,(value>>(16+i))&1);
 }
+template<bool Collect>
 __global__ void blake_controller_rows(unsigned kind, const uint32_t *sources,
     unsigned count, unsigned padding, unsigned rows, F *output, unsigned origin, unsigned step, unsigned pitch,
     Count *xor_counts, Count *mask_counts, Count *initial_counts) {
-    const unsigned payload_width = kind==1?30:kind==2?68:44;
+    if constexpr (!Collect) {
+        xor_counts = nullptr;
+        mask_counts = nullptr;
+    }
+    const unsigned payload_width = kind==1?30:kind==2?59:44;
     const unsigned width = kind==0?BlockCols_width:kind==1?TranscriptStateCols_width:kind==2?TranscriptInputCols_width:MergeCols_width;
     for(unsigned row=blockIdx.x*blockDim.x+threadIdx.x;row<rows;row+=blockDim.x*gridDim.x) {
+        if (!Collect && row == count) continue;
         const size_t target = step ? origin + size_t(row)*step : size_t(row)*width;
         ControllerWriter w{row < count ? output+target : nullptr, pitch, xor_counts};
         if (row < count) for(unsigned col=0;col<width;++col) w.put(col,0);
@@ -219,7 +230,7 @@ __global__ void blake_controller_rows(unsigned kind, const uint32_t *sources,
                 w.put(BlockCols_message+i,byte);xor_byte(xor_counts,byte,0,1);
             }
             digest_limbs(w,BlockCols_cv,s+12);digest_limbs(w,BlockCols_output,s+36);
-            if(s[10]%1024==0)atomicAdd(initial_counts+2*s[1],Count(1));
+            if(Collect&&s[10]%1024==0)atomicAdd(initial_counts+2*s[1],Count(1));
         } else if(kind==1) {
             const unsigned raw=s[4], high=(raw>>24)&127;
             const bool field=s[5]==0xffffffffu;
@@ -251,7 +262,7 @@ __global__ void blake_controller_rows(unsigned kind, const uint32_t *sources,
             w.put(TranscriptStateCols_next_lane,s[20]);w.put(TranscriptStateCols_next_have_seed,s[21]);
             digest_limbs(w,TranscriptStateCols_next_seed,s+22);
         } else if(kind==2) {
-            const bool result=s[66]!=0;const unsigned length=s[67],offset=result?0:s[2]*64;
+            const bool result=s[3]!=0;const unsigned length=s[58],offset=result?0:s[2]*64;
             for(unsigned i=0;i<16;++i)canonical(w,TranscriptInputCols_fields + Canonical_width*i,s[34+i]);
             canonical(w,TranscriptInputCols_offset,offset);canonical(w,TranscriptInputCols_end,s[7]);
             canonical(w,TranscriptInputCols_length,length);
@@ -269,7 +280,7 @@ __global__ void blake_controller_rows(unsigned kind, const uint32_t *sources,
             digest_limbs(w,TranscriptInputCols_old_seed,s+10);digest_limbs(w,TranscriptInputCols_before_h,s+18);
             digest_limbs(w,TranscriptInputCols_after_h,s+26);
             digest_limbs(w,TranscriptInputCols_first_message_limbs,s+50);
-            if(!result&&offset%1024==0)atomicAdd(initial_counts+2*transcript_purpose,Count(1));
+            if(Collect&&!result&&offset%1024==0)atomicAdd(initial_counts+2*transcript_purpose,Count(1));
         } else {
             const bool active=row<count,root=s[11]!=0;
             const unsigned start=s[9],chunks=s[10],exponent=31-__clz(chunks-1),split=1u<<exponent;
@@ -285,7 +296,7 @@ __global__ void blake_controller_rows(unsigned kind, const uint32_t *sources,
             }
             digest_limbs(w,MergeCols_key,s+12);digest_limbs(w,MergeCols_left,s+20);
             digest_limbs(w,MergeCols_right,s+28);digest_limbs(w,MergeCols_output,s+36);
-            if(active) { atomicAdd(initial_counts+2*s[1],Count(1));atomicAdd(initial_counts+2*exponent+1,Count(1)); }
+            if(Collect&&active) { atomicAdd(initial_counts+2*s[1],Count(1));atomicAdd(initial_counts+2*exponent+1,Count(1)); }
 
         }
     }
@@ -305,8 +316,12 @@ EXTERN cudaError_t native_blake3_controller_rows(unsigned kind, const uint32_t *
         unsigned count, unsigned padding, unsigned rows, F *output,
         unsigned origin, unsigned step, unsigned pitch,
         Count *xor_counts, Count *mask_counts, Count *initial_counts, cudaStream_t stream) {
-    blake_controller_rows<<<(rows+255)/256,256,0,stream>>>(kind,sources,count,padding,rows,output,
+    if (xor_counts)
+        blake_controller_rows<true><<<(rows+255)/256,256,0,stream>>>(kind,sources,count,padding,rows,output,
         origin,step,pitch,xor_counts,mask_counts,initial_counts);
+    else
+        blake_controller_rows<false><<<(rows+255)/256,256,0,stream>>>(kind,sources,count,padding,rows,output,
+        origin,step,pitch,nullptr,nullptr,nullptr);
     return cudaGetLastError();
 }
 

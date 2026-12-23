@@ -11,10 +11,12 @@ categories = { workspace = true }
 autobins = false
 
 [dependencies]
+abi = { workspace = true }
+curves = { workspace = true }
 zkdtvm-verifier = { workspace = true, features = ["catalog", "std"] }
-rv32-air = { workspace = true, default-features = false }
-rv32-vm = { workspace = true, default-features = false }
-rv32 = { workspace = true }
+rv64-air = { workspace = true, default-features = false }
+rv64-vm = { workspace = true, default-features = false }
+rv64 = { workspace = true }
 prover-core = { workspace = true, default-features = false }
 protocol = { workspace = true, features = ["p3", "serde"] }
 

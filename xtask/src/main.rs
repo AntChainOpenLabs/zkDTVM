@@ -1,7 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use anyhow::{ensure, Context, Result};
@@ -31,7 +31,13 @@ enum Action {
     },
     SealModes,
     VerifyWasm,
+    /// Export protocol-spec.json and run the pinned model with python3 from PATH.
+    ///
+    /// Use the model's Python environment and compare the export's SHA-256
+    /// with the release reference separately. Require a successful exit and
+    /// the final overall_rbr, joint_unique and joint_list summary.
     Soundness {
+        /// Clean checkout of the model at the revision pinned by scripts/soundness.py.
         #[arg(long)]
         model_dir: PathBuf,
     },
@@ -82,14 +88,7 @@ fn e2e(args: &[&str], internal_modes: bool) -> Result<()> {
 
 fn test_unit() -> Result<()> {
     cargo(&["test", "--release", "--locked", "--workspace", "--exclude", "xtask"])?;
-    let metadata =
-        Command::new("cargo").args(["metadata", "--format-version", "1", "--locked"]).output()?;
-    ensure!(
-        metadata.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&metadata.stderr)
-    );
-    let metadata: serde_json::Value = serde_json::from_slice(&metadata.stdout)?;
+    let metadata = metadata("Cargo.toml", false)?;
     let packages = metadata["packages"].as_array().context("Cargo package metadata")?;
     for name in ["whir-pcs", "whir-verify"] {
         let mut matches = packages.iter().filter(|package| package["name"] == name);
@@ -105,8 +104,26 @@ fn test_unit() -> Result<()> {
 
 fn check() -> Result<()> {
     cargo(&["fmt", "--check"])?;
-    cargo(&["fmt", "--manifest-path", BENCH_HOST, "--check"])?;
-    cargo(&["fmt", "--manifest-path", BENCH_GUESTS, "--check"])?;
+    run(Command::new("python3").arg("scripts/check-includes.py"))?;
+    for manifest in [
+        BENCH_HOST,
+        BENCH_GUESTS,
+        E2E,
+        "examples/batch-settlement/program/Cargo.toml",
+        "examples/fibonacci/program/Cargo.toml",
+        "examples/tendermint/program/Cargo.toml",
+    ] {
+        cargo(&["fmt", "--manifest-path", manifest, "--check"])?;
+    }
+    let guests = metadata("tests/guests/Cargo.toml", true)?;
+    let members = guests["workspace_members"].as_array().context("guest workspace members")?;
+    ensure!(!members.is_empty(), "empty guest workspace");
+    let packages = guests["packages"].as_array().context("guest packages")?;
+    for id in members {
+        let package = packages.iter().find(|p| p["id"] == *id).context("guest member")?;
+        let manifest = package["manifest_path"].as_str().context("guest member manifest")?;
+        cargo(&["fmt", "--manifest-path", manifest, "--check"])?;
+    }
     for features in [None, Some("cpu")] {
         let mut args = vec![
             "check",
@@ -138,60 +155,13 @@ fn check() -> Result<()> {
         "--locked",
         "--no-deps",
         "--keep-going",
-        "-p",
-        "abi",
-        "-p",
-        "protocol",
-        "-p",
-        "curves",
-        "-p",
-        "rv32",
-        "-p",
-        "rv32-vm",
-        "-p",
-        "prover-core",
-        "-p",
-        "rv32-air",
-        "-p",
-        "blake3-air",
-        "-p",
-        "recursion",
-        "-p",
-        "pq-signature",
-        "-p",
-        "prover",
-        "-p",
-        "derive",
-        "-p",
-        "seal-bake",
-        "-p",
-        "xtask",
-        "-p",
-        "zkdtvm",
-        "-p",
-        "zkdtvm-build",
-        "-p",
-        "zkdtvm-cli",
-        "-p",
-        "zkdtvm-verifier",
-        "-p",
-        "zkdtvm-verify",
-        "-p",
-        "aot",
-        "-p",
-        "zkdtvm-guest",
-        "-p",
-        "fibonacci-host",
-        "-p",
-        "batch-settlement-host",
-        "-p",
-        "batch-settlement-types",
-        "-p",
-        "tendermint-host",
-        "-p",
-        "tendermint-types",
-        "-p",
-        "sdk-workflows",
+        "--workspace",
+        "--exclude",
+        "cuda-kernels",
+        "--exclude",
+        "cuda-backend",
+        "--exclude",
+        "zkdtvm-verifier-wasm",
         "--",
         "-D",
         "warnings",
@@ -225,17 +195,22 @@ fn check() -> Result<()> {
         "warnings",
     ])?;
     cargo(&["run", "--release", "--locked", "-p", "seal-bake", "--", "--verify", CATALOG])?;
-    run(Command::new("cargo").env("CARGO_TARGET_DIR", target_dir()).args([
-        "clippy",
-        "--release",
-        "--locked",
-        "--manifest-path",
-        BENCH_HOST,
-        "--no-deps",
-        "--",
-        "-D",
-        "warnings",
-    ]))?;
+    let target = target_dir()?;
+    for manifest in [BENCH_HOST, E2E] {
+        let mut lint = Command::new("cargo");
+        lint.env("CARGO_TARGET_DIR", &target).args([
+            "clippy",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            manifest,
+            "--no-deps",
+        ]);
+        if manifest == E2E {
+            lint.args(["--all-targets", "--features", "internal-modes"]);
+        }
+        run(lint.args(["--", "-D", "warnings"]))?;
+    }
     run(Command::new("cargo").env("RUSTDOCFLAGS", "-D warnings").args([
         "doc",
         "--release",
@@ -253,8 +228,6 @@ fn check() -> Result<()> {
         "zkdtvm-cli",
         "-p",
         "zkdtvm-verify",
-        "-p",
-        "pq-signature",
     ]))?;
     run(Command::new("cargo").env("RUSTDOCFLAGS", "-D warnings").args([
         "doc",
@@ -269,15 +242,65 @@ fn check() -> Result<()> {
     test_unit()
 }
 
-fn target_dir() -> PathBuf {
-    std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(|| PathBuf::from("target"), PathBuf::from)
+fn cargo_stdout(command: &mut Command) -> Result<Vec<u8>> {
+    let output =
+        command.stderr(Stdio::inherit()).output().with_context(|| format!("start {command:?}"))?;
+    ensure!(output.status.success(), "{command:?} exited {}", output.status);
+    Ok(output.stdout)
+}
+
+fn metadata(manifest: &str, no_deps: bool) -> Result<serde_json::Value> {
+    let mut command = Command::new("cargo");
+    command.args(["metadata", "--locked", "--format-version", "1", "--manifest-path", manifest]);
+    if no_deps {
+        command.arg("--no-deps");
+    }
+    Ok(serde_json::from_slice(&cargo_stdout(&mut command)?)?)
+}
+
+fn target_dir() -> Result<PathBuf> {
+    metadata("Cargo.toml", true)?["target_directory"]
+        .as_str()
+        .map(PathBuf::from)
+        .context("Cargo target directory")
+}
+
+fn verifier_artifact(package: &str, args: &[&str]) -> Result<PathBuf> {
+    let stdout = cargo_stdout(
+        Command::new("cargo")
+            .args(["build", "--locked", "--message-format=json-render-diagnostics", "-p", package])
+            .args(args),
+    )?;
+    let mut paths = Vec::new();
+    for line in std::str::from_utf8(&stdout)?.lines() {
+        let message: serde_json::Value = serde_json::from_str(line)?;
+        if message["reason"] != "compiler-artifact" {
+            continue;
+        }
+        let target = &message["target"];
+        if package == "zkdtvm-verify" {
+            if target["name"] == package && target["kind"] == serde_json::json!(["bin"]) {
+                let path = message["executable"].as_str().context("verifier executable")?;
+                paths.push(PathBuf::from(path));
+            }
+        } else if target["name"] == "zkdtvm_verifier_wasm"
+            && target["kind"] == serde_json::json!(["cdylib"])
+        {
+            for file in message["filenames"].as_array().context("WASM outputs")? {
+                let path = file.as_str().context("WASM output path")?;
+                if path.ends_with(".wasm") {
+                    paths.push(PathBuf::from(path));
+                }
+            }
+        }
+    }
+    ensure!(paths.len() == 1, "expected one {package} artifact, got {paths:?}");
+    Ok(paths.remove(0))
 }
 
 fn bench(args: &[String]) -> Result<()> {
     let mut command = Command::new("cargo");
-    command.env("CARGO_TARGET_DIR", target_dir()).args([
+    command.env("CARGO_TARGET_DIR", target_dir()?).args([
         "run",
         "--release",
         "--locked",
@@ -297,8 +320,7 @@ fn bench(args: &[String]) -> Result<()> {
 }
 
 fn seal_modes(output: &Path) -> Result<()> {
-    cargo(&["build", "--release", "--locked", "-p", "zkdtvm-verify"])?;
-    let verifier = target_dir().canonicalize()?.join("release/zkdtvm-verify");
+    let verifier = verifier_artifact("zkdtvm-verify", &["--release"])?;
     for mode in ["direct", "single", "pair", "multi"] {
         let output = output.join(mode);
         let cli_path = output.to_str().context("non-UTF-8 Seal output path")?;
@@ -312,17 +334,10 @@ fn seal_modes(output: &Path) -> Result<()> {
 }
 
 fn verify_wasm(output: &Path) -> Result<()> {
-    cargo(&[
-        "build",
-        "--locked",
-        "--profile",
-        "wasm-release",
-        "--target",
-        "wasm32-unknown-unknown",
-        "-p",
+    let wasm = verifier_artifact(
         "zkdtvm-verifier-wasm",
-    ])?;
-    let wasm = target_dir().join("wasm32-unknown-unknown/wasm-release/zkdtvm_verifier_wasm.wasm");
+        &["--profile", "wasm-release", "--target", "wasm32-unknown-unknown"],
+    )?;
     for (mode, tag) in [("direct", "0"), ("single", "1"), ("pair", "2"), ("multi", "3")] {
         run(Command::new("node")
             .arg("scripts/verify-wasm.mjs")
@@ -334,7 +349,7 @@ fn verify_wasm(output: &Path) -> Result<()> {
 }
 
 fn soundness(model_dir: &Path) -> Result<()> {
-    let dir = target_dir();
+    let dir = target_dir()?;
     fs::create_dir_all(&dir)?;
     let spec = dir.join("protocol-spec.json");
     let file = fs::File::create(&spec)?;
@@ -348,18 +363,20 @@ fn main() -> Result<()> {
     let action = Cli::parse().action;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     std::env::set_current_dir(root)?;
-    let modes = target_dir().join("seal-modes");
     match action {
         Action::Check => check(),
         Action::Bench { args } => bench(&args),
         Action::BuildGuests { output } => {
-            let output = output.unwrap_or_else(|| target_dir().join("guest-elfs"));
+            let output = match output {
+                Some(path) => path,
+                None => target_dir()?.join("guest-elfs"),
+            };
             e2e(&["build-guests", output.to_str().context("non-UTF-8 guest output path")?], false)
         }
         Action::TestUnit => test_unit(),
         Action::ProveSuite { tier } => e2e(&["hart", tier.name()], false),
-        Action::SealModes => seal_modes(&modes),
-        Action::VerifyWasm => verify_wasm(&modes),
+        Action::SealModes => seal_modes(&target_dir()?.join("seal-modes")),
+        Action::VerifyWasm => verify_wasm(&target_dir()?.join("seal-modes")),
         Action::Soundness { model_dir } => soundness(&model_dir),
         Action::BakeCatalog => {
             cargo(&["run", "--release", "--locked", "-p", "seal-bake", "--", CATALOG])

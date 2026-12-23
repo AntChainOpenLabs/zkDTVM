@@ -1,7 +1,14 @@
 //! Guest entry points, framed I/O, and precompile bindings for zkDTVM programs.
 //! Guest randomness is deterministic and follows a public seed.
+//!
+//! With `memory-precompiles`, memcpy and memmove use the copy precompile
+//! for at least 32 bytes when the addresses differ modulo four. Only zero
+//! fills of at least 64 bytes use the memset precompile.
 
 #![allow(clippy::print_stderr)]
+
+#[cfg(all(target_os = "zkvm", not(target_arch = "riscv64")))]
+compile_error!("zkDTVM requires an RV64 guest target");
 
 extern crate alloc;
 
@@ -25,7 +32,7 @@ pub use syscalls::*;
 #[cfg(all(target_os = "zkvm", feature = "libm"))]
 mod libm;
 
-/// The number of 32 bit words that the public values digest is composed of.
+/// Number of 32-bit words in the public values digest.
 pub const PV_DIGEST_NUM_WORDS: usize = 8;
 /// Size of the reserved region for input values with the embedded allocator.
 #[cfg(all(target_os = "zkvm", feature = "embedded"))]
@@ -46,9 +53,9 @@ fn read_fresh_frame_raw() -> Option<(*mut u8, usize, usize)> {
     if len == usize::MAX {
         return None;
     }
-    let capacity = len.checked_next_multiple_of(4).expect("vec is too large");
+    let capacity = len.checked_next_multiple_of(8).expect("vec is too large");
     let ptr = if len == 0 {
-        core::ptr::NonNull::<u32>::dangling().as_ptr().cast()
+        core::ptr::NonNull::<u64>::dangling().as_ptr().cast()
     } else {
         #[cfg(feature = "embedded")]
         {
@@ -70,15 +77,17 @@ fn read_fresh_frame_raw() -> Option<(*mut u8, usize, usize)> {
             ptr
         }
     };
-    // SAFETY: Fresh word-aligned storage; capacity includes the final partial word.
+    // SAFETY: The bump allocator and the embedded input region both provide
+    // fresh, eight-byte-aligned storage. The rounded capacity covers the last
+    // partial cell. An empty frame consumes no storage and uses an aligned sentinel.
     unsafe { syscall_hint_read(ptr, len) };
     Some((ptr, len, capacity))
 }
 
-/// Consume a frame and transfer its owned buffer. EOF returns a null pointer; a valid empty
-/// frame returns a non-null aligned sentinel. A nonempty frame transfers an allocation from the
-/// global allocator with layout `(capacity, 1)` and `len` initialized bytes. Capacity is rounded
-/// up to four bytes with the bump allocator and equals `len` with the embedded allocator.
+/// Consume one input frame. EOF returns a null pointer and an empty frame returns
+/// a non-null, aligned sentinel. The bump allocator transfers the padded buffer.
+/// With `embedded`, the caller receives a heap copy of exactly `len` bytes.
+/// See [`ReadVecResult`] for the ownership contract.
 #[no_mangle]
 pub extern "C" fn read_vec_raw() -> ReadVecResult {
     #[cfg(not(target_os = "zkvm"))]
@@ -140,7 +149,7 @@ mod zkvm {
         syscall_halt(0);
     }
 
-    static STACK_TOP: u32 = abi::consts::GUEST_STACK_TOP;
+    static STACK_TOP: u64 = abi::consts::GUEST_STACK_TOP as u64; // Loaded by _start with ld.
 
     core::arch::global_asm!(include_str!("memset.s"));
     core::arch::global_asm!(include_str!("memcpy.s"));
@@ -182,9 +191,10 @@ mod zkvm {
                 if backward {
                     offset = len - chunk;
                 }
+                let selector = MEMCPY_STREAM_IMM | (((chunk - 1) as u32) << 16);
                 asm!(
                     "ecall",
-                    inlateout("t0") MEMCPY_STREAM_IMM | (((chunk - 1) as u32) << 16) => _,
+                    inlateout("t0") selector as usize => _,
                     in("a0") dst.cast::<u8>().add(offset),
                     in("a1") src.cast::<u8>().add(offset),
                     options(nostack),
@@ -241,7 +251,7 @@ mod zkvm {
                 let chunk = (len - offset).min(CHUNK);
                 asm!(
                     "ecall",
-                    inlateout("t0") MEMSET_ZERO => _,
+                    inlateout("t0") MEMSET_ZERO as usize => _,
                     in("a0") dst.cast::<u8>().add(offset),
                     in("a1") chunk,
                     options(nostack),
@@ -265,7 +275,7 @@ mod zkvm {
         la gp, __global_pointer$;
         .option pop;
         la sp, {0}
-        lw sp, 0(sp)
+        ld sp, 0(sp)
         call __start;
     "#,
         sym STACK_TOP
@@ -290,15 +300,8 @@ macro_rules! entrypoint {
         mod zkvm_generated_main {
 
             #[no_mangle]
-            fn main() {
-                // Link to the actual entrypoint only when compiling for zkVM, otherwise run a
-                // simple noop. Doing this avoids compilation errors when building for the host
-                // target.
-                //
-                // Note that, however, it's generally considered wasted effort compiling zkVM
-                // programs against the host target. This just makes it such that doing so wouldn't
-                // result in an error, which can happen when building a Cargo workspace containing
-                // zkVM program crates.
+            extern "C" fn main() {
+                // Host builds print a diagnostic and return without running the guest.
                 if cfg!(target_os = "zkvm") {
                     super::ZKVM_ENTRY()
                 } else {

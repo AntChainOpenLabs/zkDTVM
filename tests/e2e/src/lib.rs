@@ -2,17 +2,31 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use anyhow::{anyhow, Context, Result};
 use zkdtvm_build::{execute_build_program, resolve_prebuilt_elf, BuildArgs};
 
+/// RFC 7693 Appendix A, the 64-byte BLAKE2b digest of `abc`.
+pub const EXPECTED_BLAKE2B_ABC: [u8; 64] = [
+    0xba, 0x80, 0xa5, 0x3f, 0x98, 0x1c, 0x4d, 0x0d, 0x6a, 0x27, 0x97, 0xb6, 0x9f, 0x12, 0xf6, 0xe9,
+    0x4c, 0x21, 0x2f, 0x14, 0x68, 0x5a, 0xc4, 0xb7, 0x4b, 0x12, 0xbb, 0x6f, 0xdb, 0xff, 0xa2, 0xd1,
+    0x7d, 0x87, 0xc5, 0x39, 0x2a, 0xab, 0x79, 0x2d, 0xc2, 0x52, 0xd5, 0xde, 0x45, 0x33, 0xcc, 0x95,
+    0x18, 0xd3, 0x8a, 0xa8, 0xdb, 0xf1, 0x92, 0x5a, 0xb9, 0x23, 0x86, 0xed, 0xd4, 0x00, 0x99, 0x23,
+];
+
+/// Decode a guest ELF into its instructions and initial memory cells.
+pub fn guest_image(elf: &[u8]) -> Result<prover::application::GuestImage> {
+    let (image, cells) = rv64_vm::Image::from_rv64_elf_bytes(elf, None)?;
+    Ok((Arc::new(image), cells.into()))
+}
+
 #[derive(Clone, Copy)]
 pub enum Guest {
     Minimal,
     MinimalBlake3,
-    Rv32imIsa,
+    Rv64imIsa,
     IoAndWindows,
     Hash,
     Bigint,
@@ -26,7 +40,7 @@ impl Guest {
     pub const ALL: [Self; 10] = [
         Self::Minimal,
         Self::MinimalBlake3,
-        Self::Rv32imIsa,
+        Self::Rv64imIsa,
         Self::IoAndWindows,
         Self::Hash,
         Self::Bigint,
@@ -40,7 +54,7 @@ impl Guest {
         match self {
             Self::Minimal => "minimal",
             Self::MinimalBlake3 => "minimal-blake3",
-            Self::Rv32imIsa => "rv32im-isa",
+            Self::Rv64imIsa => "rv64im-isa",
             Self::IoAndWindows => "io-and-windows",
             Self::Hash => "hash",
             Self::Bigint => "bigint",
@@ -65,10 +79,12 @@ impl Guest {
             Self::Tendermint => ("tendermint-program", Vec::new()),
             guest => (guest.artifact(), Vec::new()),
         };
+        // Share standard library artifacts only within workspaces with the same source remaps.
+        let target_dir = workspace.join("target").join(example.unwrap_or("guests"));
         let args = BuildArgs {
             packages: vec![package.into()],
             features,
-            workspace_target_directory: Some(workspace.join("target")),
+            workspace_target_directory: Some(target_dir),
             output_directory: output.map(|dir| dir.display().to_string()),
             elf_name: output.map(|_| self.artifact().into()),
             ..BuildArgs::default()

@@ -38,17 +38,11 @@ impl AffinePoint<N> for Bn254Point {
     }
 
     fn limbs_ref(&self) -> &[u32; N] {
-        match &self.0 {
-            WeierstrassPoint::Infinity => panic!("Infinity point has no limbs"),
-            WeierstrassPoint::Affine(limbs) => limbs,
-        }
+        self.0.limbs_ref()
     }
 
     fn limbs_mut(&mut self) -> &mut [u32; N] {
-        match &mut self.0 {
-            WeierstrassPoint::Infinity => panic!("Infinity point has no limbs"),
-            WeierstrassPoint::Affine(limbs) => limbs,
-        }
+        self.0.limbs_mut()
     }
 
     fn add_assign(&mut self, other: &Self) {

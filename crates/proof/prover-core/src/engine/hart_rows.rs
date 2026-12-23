@@ -2,7 +2,7 @@
 
 use crate::{
     engine::{
-        auxiliary::{self, NativeSource, RowMix},
+        auxiliary::{self, NativeSource, RowMix, COEFFICIENTS},
         backend::{Backend, Batch, LocalRows},
         counts::{self, CountProof},
         global_rows::{self, Adjacency, LinearClaim, Site},
@@ -32,9 +32,35 @@ use pcs::whir::{
 use serde::{Deserialize, Serialize};
 
 pub const HART_UNIT_DOMAIN: u16 = 0x900;
+const WIDE_HIGH_INVERSES: usize = 6;
+const WIDE_HIGH_STRIDE_BITS: usize = 2;
 const STRIDE_LANES: usize = CompactGeometry::CORE.lanes();
 
-pub fn stride_bits(logical_width: usize, geometry: CompactGeometry) -> usize {
+/// Row packing for native Main and auxiliary matrices.
+#[derive(Clone, Copy, Debug)]
+pub struct NativePacking {
+    pub geometry: CompactGeometry,
+    /// A WideHigh reader leading a Core group can pack six inverse columns across four rows.
+    high: bool,
+}
+
+impl NativePacking {
+    pub fn auxiliary(geometry: CompactGeometry, profile: Profile) -> Self {
+        Self { geometry, high: geometry == CompactGeometry::CORE && profile == Profile::WideHigh }
+    }
+}
+
+impl From<CompactGeometry> for NativePacking {
+    fn from(geometry: CompactGeometry) -> Self {
+        Self { geometry, high: false }
+    }
+}
+
+pub fn stride_bits(logical_width: usize, packing: impl Into<NativePacking>) -> usize {
+    let NativePacking { geometry, high: pack_wide_high } = packing.into();
+    if pack_wide_high && logical_width == WIDE_HIGH_INVERSES {
+        return WIDE_HIGH_STRIDE_BITS;
+    }
     // Core owns a single logical source. TailBundle shares a row pool among
     // different sources and retains its single-column packing rule.
     if logical_width == 0
@@ -68,9 +94,11 @@ pub fn bundle_fits(main: &[Dimensions], auxiliary: &[Dimensions]) -> bool {
 pub fn stride_dimensions(
     dims: Dimensions,
     coefficients: usize,
-    geometry: CompactGeometry,
+    packing: impl Into<NativePacking>,
 ) -> Dimensions {
-    let lanes = 1 << stride_bits(dims.width / coefficients, geometry);
+    let mut packing = packing.into();
+    packing.high &= coefficients == COEFFICIENTS;
+    let lanes = 1 << stride_bits(dims.width / coefficients, packing);
     if dims.height >= lanes {
         Dimensions { width: dims.width * lanes, height: dims.height / lanes }
     } else {
@@ -81,10 +109,10 @@ pub fn stride_dimensions(
 pub fn stride_matrix(
     raw: &crate::engine::backend::Raw,
     coefficients: usize,
-    geometry: CompactGeometry,
+    packing: impl Into<NativePacking>,
 ) -> crate::engine::backend::Raw {
     use p3_matrix::{compressed::PaddingRow, dense::RowMajorMatrix, Matrix};
-    let dims = stride_dimensions(raw.dimensions(), coefficients, geometry);
+    let dims = stride_dimensions(raw.dimensions(), coefficients, packing);
     if dims.width == raw.width() {
         return std::sync::Arc::clone(raw);
     }
@@ -187,8 +215,9 @@ pub fn opening_columns(
     strides: &[Vec<E>],
     coefficients: usize,
     point: &[E],
-    geometry: CompactGeometry,
+    packing: impl Into<NativePacking>,
 ) -> Result<Vec<Vec<E>>, &'static str> {
+    let packing = packing.into();
     if values.len() != dimensions.len() {
         return Err("native opening column inventory");
     }
@@ -198,7 +227,7 @@ pub fn opening_columns(
         .zip(dimensions)
         .map(|(values, &dims)| {
             let width = dims.width / coefficients;
-            let strided = stride_dimensions(dims, coefficients, geometry);
+            let strided = stride_dimensions(dims, coefficients, packing);
             if strided.width == dims.width {
                 return Ok(values.clone());
             }
@@ -206,7 +235,7 @@ pub fn opening_columns(
             if values.len() != width || strides.len() != strided.width / coefficients {
                 return Err("native stride width");
             }
-            let bits = stride_bits(width, geometry);
+            let bits = stride_bits(width, packing);
             let height = dims.height.ilog2() as usize;
             let tail = &point[height - bits..height];
             for (column, &expected) in values.iter().enumerate() {
@@ -249,6 +278,7 @@ pub struct Scope<'a> {
     population: Option<F>,
     fingerprints: [(E, E); 3],
     geometry: CompactGeometry,
+    pub packing: NativePacking,
 }
 
 impl<'a> Scope<'a> {
@@ -395,6 +425,7 @@ impl<'a> Scope<'a> {
             population,
             fingerprints,
             geometry,
+            packing: NativePacking::auxiliary(geometry, members[0].profile),
         })
     }
 
@@ -467,7 +498,7 @@ impl<'a> Scope<'a> {
             .sources
             .iter()
             .map(auxiliary::SourceLayout::dimensions)
-            .map(|d| stride_dimensions(d, 5, self.geometry))
+            .map(|d| stride_dimensions(d, COEFFICIENTS, self.packing))
             .collect::<Vec<_>>();
         let options = |kind| MlCommitOptions::paired_with_geometry(kind, self.geometry);
         let batches = prep
@@ -482,9 +513,8 @@ impl<'a> Scope<'a> {
         let aux_raw =
             aux.iter().map(|d| d.height * d.width * std::mem::size_of::<F>()).sum::<usize>();
         let scratch = if bounded_host {
-            // On GPU backends, auxiliary folds and row sumchecks execute in VRAM;
-            // host credit only covers auxiliary coefficient spill, digest heap,
-            // and streaming source/lookup upload staging.
+            // Folds and row sumchecks run on the GPU. Reserve host memory for
+            // auxiliary coefficients, the digest heap, and upload buffers.
             let aux_heap = if aux.is_empty() {
                 0
             } else {
@@ -506,6 +536,8 @@ impl<'a> Scope<'a> {
                 crate::engine::working_set::SourceWork::new::<F, E>(program)
                     .add::<F, E>(&mut gates, 1 << height);
             }
+            let packed =
+                std::mem::size_of::<<E as p3_field::ExtensionField<F>>::ExtensionPacking>();
             let tracks = self
                 .sources
                 .iter()
@@ -513,6 +545,10 @@ impl<'a> Scope<'a> {
                     (source.forms.len() + source.layout.width())
                         * (1usize << source.layout.log_height)
                         * std::mem::size_of::<E>()
+                        + packed
+                            * (source.layout.width()
+                                + source.sites.len()
+                                + auxiliary::NATIVE_FINGERPRINTS)
                 })
                 .sum::<usize>();
             let adjacent_tracks = self
@@ -714,7 +750,7 @@ impl<'a> Scope<'a> {
                 backend.commit_auxiliary(
                     suite,
                     &witness.columns.iter().map(|c| &c.witness).collect::<Vec<_>>(),
-                    Some(self.geometry),
+                    Some(self.packing),
                 )
             })
             .transpose()?;
@@ -732,7 +768,7 @@ impl<'a> Scope<'a> {
                 self.programs[0].main_width, self.heights[0]
             );
         }
-        let mut endpoint = self.finish_rows(backend, row_sources, root, witness, outcome)?;
+        let mut endpoint = Self::finish_rows(root, witness, outcome);
         let main_dimensions = self
             .programs
             .iter()
@@ -744,7 +780,7 @@ impl<'a> Scope<'a> {
             &main_dimensions,
             1,
             &endpoint.point,
-            self.geometry,
+            self.geometry.into(),
         )?;
         if let Some((_, batch)) = &committed {
             let dimensions = self
@@ -756,9 +792,9 @@ impl<'a> Scope<'a> {
             endpoint.proof.auxiliary_strides = backend.native_stride_claims(
                 batch,
                 &dimensions,
-                5,
+                COEFFICIENTS,
                 &endpoint.point,
-                self.geometry,
+                self.packing,
             )?;
         }
         Ok((endpoint, committed.map(|(_, batch)| batch)))
@@ -857,46 +893,11 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn finish_rows<B: Backend<S>>(
-        &self,
-        backend: &B,
-        row_sources: &[RowSources<'_, F, B::Resident>],
+    fn finish_rows<A>(
         root: Option<ByteDigest>,
-        witness: RowWitness<'_, B::Aux>,
+        witness: RowWitness<'_, A>,
         outcome: LocalRows,
-    ) -> Result<Endpoint, &'static str> {
-        let main = match outcome.main {
-            Some(main) => main,
-            None => {
-                let mut main = Vec::with_capacity(self.programs.len());
-                for ((p, &height), &rows) in self.programs.iter().zip(self.heights).zip(row_sources)
-                {
-                    main.push(backend.evaluate_rows(
-                        rows,
-                        p.main_width,
-                        false,
-                        &outcome.point[..height],
-                    )?);
-                }
-                main
-            }
-        };
-        let prep = match outcome.prep {
-            Some(prep) => prep,
-            None => {
-                let mut prep = Vec::with_capacity(self.programs.len());
-                for ((p, &height), &rows) in self.programs.iter().zip(self.heights).zip(row_sources)
-                {
-                    prep.push(backend.evaluate_rows(
-                        rows,
-                        p.prep_width,
-                        true,
-                        &outcome.point[..height],
-                    )?);
-                }
-                prep
-            }
-        };
+    ) -> Endpoint {
         let proof = Proof {
             auxiliary: root.map(|root| auxiliary::Claims { root, values: outcome.inverses }),
             main_strides: Vec::new(),
@@ -905,7 +906,7 @@ impl<'a> Scope<'a> {
             counts: witness.counts,
             joint: outcome.proof,
         };
-        Ok(Endpoint { proof, point: outcome.point, main, prep })
+        Endpoint { proof, point: outcome.point, main: outcome.main, prep: outcome.prep }
     }
 
     pub fn reduce_group<B: Backend<S>>(
@@ -944,15 +945,11 @@ impl<'a> Scope<'a> {
             .collect::<Vec<_>>();
         let outcomes = backend.prove_local_auxiliary(&mut inputs, tape)?;
         drop(inputs);
-        scopes
-            .iter()
-            .zip(rows)
-            .zip(witnesses)
+        Ok(witnesses
+            .into_iter()
             .zip(outcomes)
-            .map(|(((scope, rows), witness), outcome)| {
-                scope.finish_rows(backend, rows, Some(root), witness, outcome)
-            })
-            .collect()
+            .map(|(witness, outcome)| Self::finish_rows(Some(root), witness, outcome))
+            .collect())
     }
 
     pub fn verify(
@@ -1010,6 +1007,7 @@ impl Originals {
         mains: Vec<(ByteDigest, Vec<Dimensions>)>,
         root: ByteDigest,
         sources: &[auxiliary::SourceLayout],
+        packing: NativePacking,
     ) -> Result<Self, &'static str> {
         let geometry = CompactGeometry::CORE;
         let mains = mains.into_iter().map(|(root, dims)| {
@@ -1017,11 +1015,14 @@ impl Originals {
         });
         let mut directory =
             OriginalDirectory::with_mains(ConfigClass::Hart, geometry, Vec::new(), mains)?;
-        auxiliary::append_compact::<S>(&mut directory.context, sources, true)?;
+        auxiliary::append_compact::<S>(&mut directory.context, sources, Some(packing))?;
         directory.roots.push(root);
-        directory
-            .dimensions
-            .push(sources.iter().map(|s| stride_dimensions(s.dimensions(), 5, geometry)).collect());
+        directory.dimensions.push(
+            sources
+                .iter()
+                .map(|s| stride_dimensions(s.dimensions(), COEFFICIENTS, packing))
+                .collect(),
+        );
         Ok(Self { directory })
     }
 
@@ -1031,8 +1032,9 @@ impl Originals {
         main: Vec<Dimensions>,
         aux: Option<ByteDigest>,
         layout: &[auxiliary::SourceLayout],
-        geometry: CompactGeometry,
+        packing: NativePacking,
     ) -> Result<Self, &'static str> {
+        let geometry = packing.geometry;
         if aux.is_some() == layout.is_empty() {
             return Err("native original Aux root");
         }
@@ -1057,7 +1059,7 @@ impl Originals {
         let auxiliary = layout
             .iter()
             .map(auxiliary::SourceLayout::dimensions)
-            .map(|d| stride_dimensions(d, 5, geometry))
+            .map(|d| stride_dimensions(d, COEFFICIENTS, packing))
             .collect::<Vec<_>>();
         if geometry == CompactGeometry::BUNDLE
             && (!prep.is_empty() || !bundle_fits(&main, &auxiliary))
@@ -1066,7 +1068,7 @@ impl Originals {
         }
         let mut directory =
             OriginalDirectory::new(ConfigClass::Hart, geometry, prep, main_root, main)?;
-        auxiliary::append_compact::<S>(&mut directory.context, layout, true)?;
+        auxiliary::append_compact::<S>(&mut directory.context, layout, Some(packing))?;
         if let Some(root) = aux {
             directory.roots.push(root);
             directory.dimensions.push(auxiliary);

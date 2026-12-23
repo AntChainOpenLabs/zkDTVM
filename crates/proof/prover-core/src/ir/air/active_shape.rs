@@ -46,30 +46,37 @@ pub fn stable_air_id(name: &str) -> u32 {
 pub fn derive_active_shape(
     entries: impl IntoIterator<Item = (String, usize, usize)>,
 ) -> Result<Vec<ActiveShapeEntry>, ActiveShapeError> {
+    derive_active_shape_from(entries)
+}
+
+pub(crate) fn derive_active_shape_from<N: AsRef<str>>(
+    entries: impl IntoIterator<Item = (N, usize, usize)>,
+) -> Result<Vec<ActiveShapeEntry>, ActiveShapeError> {
     let raw = entries.into_iter().collect::<Vec<_>>();
     if raw.len() > MAX_ACTIVE_AIRS {
         return Err(ActiveShapeError::TooManyEntries(raw.len()));
     }
     let mut names = std::collections::BTreeSet::new();
     let mut ids = std::collections::BTreeSet::new();
-    let mut previous: Option<(Reverse<usize>, Vec<u8>)> = None;
+    let mut previous = None;
     let mut result = Vec::with_capacity(raw.len());
-    for (index, (name, main_width, log_height)) in raw.into_iter().enumerate() {
+    for (index, &(ref name, main_width, log_height)) in raw.iter().enumerate() {
+        let name = name.as_ref();
         if name.is_empty() {
             return Err(ActiveShapeError::EmptyName);
         }
         if main_width == 0 {
-            return Err(ActiveShapeError::ZeroMainWidth(name));
+            return Err(ActiveShapeError::ZeroMainWidth(name.to_owned()));
         }
-        if !names.insert(name.clone()) {
-            return Err(ActiveShapeError::DuplicateName(name));
+        if !names.insert(name) {
+            return Err(ActiveShapeError::DuplicateName(name.to_owned()));
         }
-        let stable_id = stable_air_id(&name);
+        let stable_id = stable_air_id(name);
         if !ids.insert(stable_id) {
             return Err(ActiveShapeError::DuplicateStableId(stable_id));
         }
-        let key = (Reverse(log_height), name.as_bytes().to_vec());
-        if previous.as_ref().is_some_and(|prior| prior > &key) {
+        let key = (Reverse(log_height), name.as_bytes());
+        if previous.is_some_and(|prior| prior > key) {
             return Err(ActiveShapeError::NonCanonicalOrder);
         }
         previous = Some(key);
@@ -133,6 +140,30 @@ mod tests {
 
     #[test]
     fn shape_derivation_rejects_noncanonical_order_and_duplicate_names() {
+        let tied = [("Cpu", 80, 10), ("CpuFull", 80, 10)];
+        let shape = derive_active_shape_from(tied).unwrap();
+        assert_eq!(
+            active_shape_transcript_words(&shape),
+            [
+                ACTIVE_SHAPE_TAG,
+                ACTIVE_SHAPE_VERSION,
+                2,
+                42245,
+                59096,
+                10,
+                80,
+                0,
+                45724,
+                59252,
+                10,
+                80,
+                1
+            ]
+        );
+        assert_eq!(
+            derive_active_shape_from(tied.into_iter().rev()),
+            Err(ActiveShapeError::NonCanonicalOrder)
+        );
         assert_eq!(
             derive_active_shape([("Cpu".to_string(), 80, 8), ("CpuFull".to_string(), 80, 10)]),
             Err(ActiveShapeError::NonCanonicalOrder)

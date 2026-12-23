@@ -1,9 +1,9 @@
 //! Fixed negative generator comb for the secp256k1 recovery member.
 //!
-//! Each of the 256 entries is the negative sum of d_b * [2^(32*b)]G over
-//! b = 0..7, where d_b is bit b of its index. The image stores canonical
-//! little-endian x || y, with index zero encoding infinity.
-//! The rv32-air integration test in k1_recovery_rows.rs checks the full table.
+//! Entry `i` is the negative sum of `[2^(32*b)]G` over the set bits `b` of `i`.
+//! Each entry stores canonical little-endian coordinates in `x || y` order.
+//! Index zero encodes infinity. The `rv64-air` integration test in
+//! `k1_recovery_rows.rs` checks all 256 entries.
 
 pub const LOG_HEIGHT: usize = 8;
 pub const ROWS: usize = 1 << LOG_HEIGHT;

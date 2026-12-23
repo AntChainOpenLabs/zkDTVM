@@ -1,6 +1,6 @@
 use crate::window::ExecutorWindow;
 
-/// Corresponds to `ExecutorExitCode` in `native/include/rv2x86/executor_entry.h`.
+/// Corresponds to `ExecutorExitCode` in `native/include/rv64tox86/executor_entry.h`.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutorExitCode {
@@ -14,5 +14,5 @@ pub enum ExecutorExitCode {
 }
 
 // The symbol identifies the window context layout expected by the generated code.
-pub const EXECUTOR_ENTRY_LABEL: &str = "executor_window_entry";
+pub const EXECUTOR_ENTRY_LABEL: &str = "executor_rv64_window_entry";
 pub type ExecutorEntryFn = unsafe extern "C" fn(*mut ExecutorWindow) -> ExecutorExitCode;

@@ -279,7 +279,7 @@ impl<'a, F: Field> PlacedRows<'a, F> {
         let padding = self.padding.iter().copied().map(E::from_base).collect::<Vec<_>>();
         let columns = (0..padding.len()).collect::<Vec<_>>();
         self.placement.endpoint(point, &padding, |piece| {
-            let weights = crate::engine::multilinear::eq_table(&point[..piece.log_height]);
+            let weights = crate::engine::multilinear::numeric_eq_table(&point[..piece.log_height]);
             crate::engine::openings::evaluate_columns(
                 self.sources[piece.slot].unwrap(),
                 &weights,

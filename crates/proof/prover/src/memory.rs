@@ -1,4 +1,4 @@
-//! Unified address-ordered RAM and provenance shard owner (`Profile::SortedRam`).
+//! Address-ordered RAM shards for `Profile::RamOrigin` and `Profile::SortedRam`.
 use super::{
     dictionary::image_rows,
     packet::{CommitPass, NativeSink, Registry, Sealed},
@@ -17,13 +17,13 @@ use prover_core::{
     AirSet, Chip,
 };
 use rayon::prelude::*;
-use rv32::{
-    native_record::{HintImportRecord, RamEffectRecord, RAM_BUCKETS},
-    witness::{RamCut, Rv32DeviceWitness},
+use rv64::{
+    native_record::{WriteKind, RAM_BUCKETS},
+    witness::{DeviceWitness, RamCut, RamRecord},
 };
-use rv32_air::{
+use rv64_air::{
     ram::{
-        self, AccessFact, CutState, Effect, ImageEntry, OriginFact, RowFact, LOG_CAPACITY,
+        self, AccessFact, CellEffect, CutState, ImageEntry, OriginFact, RowFact, LOG_CAPACITY,
         PUBLIC_WIDTH,
     },
     SourceProfile,
@@ -58,7 +58,7 @@ impl SortedRamKeys {
         packet: &SortedRamPacket<B::Witness>,
         backend: &B,
         pass: CommitPass,
-        device_bytes: Option<&<B::Witness as Rv32DeviceWitness>::ByteCounts>,
+        device_bytes: Option<&<B::Witness as DeviceWitness>::ByteCounts>,
     ) -> Result<Pending<B>, &'static str> {
         self.main_rows(packet, backend, device_bytes)?.commit(self.machine.config(), backend, pass)
     }
@@ -67,7 +67,7 @@ impl SortedRamKeys {
         &self,
         packet: &SortedRamPacket<B::Witness>,
         backend: &B,
-        device_bytes: Option<&<B::Witness as Rv32DeviceWitness>::ByteCounts>,
+        device_bytes: Option<&<B::Witness as DeviceWitness>::ByteCounts>,
     ) -> Result<super::unit::MainRows<B>, &'static str> {
         let origin = self.machine.chips[0].air.origin;
         let shapes = [self.packet_shape(packet)];
@@ -122,7 +122,7 @@ impl SortedRamKeys {
         )
     }
 
-    pub(super) fn packet_shape<W: Rv32DeviceWitness>(
+    pub(super) fn packet_shape<W: DeviceWitness>(
         &self,
         packet: &SortedRamPacket<W>,
     ) -> (String, usize) {
@@ -162,7 +162,7 @@ impl<P> SortedRamKeys<P> {
     }
 }
 
-pub struct SortedRamPacket<W: Rv32DeviceWitness> {
+pub struct SortedRamPacket<W: DeviceWitness> {
     pub ordinal: u64,
     pub start: CutState,
     rows: RamRows<W>,
@@ -170,13 +170,13 @@ pub struct SortedRamPacket<W: Rv32DeviceWitness> {
     payload: Mutex<Payload>,
 }
 
-enum RamRows<W: Rv32DeviceWitness> {
+enum RamRows<W: DeviceWitness> {
     Access(Vec<AccessFact>),
     Origin(Vec<OriginFact>),
     Device { source: W::RamSource, first: usize, count: usize, start: Option<RamCut>, end: RamCut },
 }
 
-impl<W: Rv32DeviceWitness> RamRows<W> {
+impl<W: DeviceWitness> RamRows<W> {
     fn events(&self) -> usize {
         match self {
             Self::Access(facts) => facts.len(),
@@ -186,7 +186,7 @@ impl<W: Rv32DeviceWitness> RamRows<W> {
     }
 }
 
-impl<W: Rv32DeviceWitness> SortedRamPacket<W> {
+impl<W: DeviceWitness> SortedRamPacket<W> {
     pub(super) fn access_cut(&self) -> Option<(&W::RamSource, RamCut)> {
         match &self.rows {
             RamRows::Device { source, start: Some(start), .. } if !self.origin => {
@@ -236,7 +236,7 @@ impl<W: Rv32DeviceWitness> SortedRamPacket<W> {
     }
 }
 
-struct RamBuffer<T, W: Rv32DeviceWitness> {
+struct RamBuffer<T, W: DeviceWitness> {
     start: CutState,
     current: CutState,
     ordinal: u64,
@@ -249,7 +249,7 @@ struct RamBuffer<T, W: Rv32DeviceWitness> {
     origin: bool,
 }
 
-impl<T: Copy, W: Rv32DeviceWitness> RamBuffer<T, W> {
+impl<T: Copy, W: DeviceWitness> RamBuffer<T, W> {
     fn new(
         capacity: usize,
         budget: Option<Arc<WorkingSet>>,
@@ -314,19 +314,18 @@ impl<T: Copy, W: Rv32DeviceWitness> RamBuffer<T, W> {
     }
 }
 
-/// Whole-request collector for all RAM accesses (`Cpu` + precompiles) and `HINT_READ` imports.
-pub struct SortedRamBuilder<W: Rv32DeviceWitness> {
+/// Collect CPU accesses, precompile accesses, and `HINT_READ` imports in the
+/// same RAM buckets across all replay windows.
+pub struct SortedRamBuilder<W: DeviceWitness> {
     // Append in execution order, with precompile sites emitted by site index.
     // Fixed windows fill disjoint spans laid out in the same order.
     effects: Vec<RamEffects>,
     staged: Option<W::RamBatches>,
     effect_capacity: usize,
-    imports: Vec<HintImportRecord>,
-    imports_payload: Payload,
     budget: Option<Arc<WorkingSet>>,
 }
 
-impl<W: Rv32DeviceWitness> SortedRamBuilder<W> {
+impl<W: DeviceWitness> SortedRamBuilder<W> {
     pub fn with_budget(budget: Option<Arc<WorkingSet>>) -> Self {
         Self {
             effects: vec![RamEffects {
@@ -335,8 +334,6 @@ impl<W: Rv32DeviceWitness> SortedRamBuilder<W> {
             }],
             effect_capacity: 0,
             staged: None,
-            imports: Vec::new(),
-            imports_payload: Payload::new(budget.clone()),
             budget,
         }
     }
@@ -356,17 +353,6 @@ impl<W: Rv32DeviceWitness> SortedRamBuilder<W> {
         }
     }
 
-    pub fn push_import(&mut self, import: HintImportRecord) -> Result<(), String> {
-        let required = self.imports.len() + 1;
-        if required > self.imports.capacity() {
-            let cap = required.max(1024).next_power_of_two();
-            self.imports_payload.ensure(cap * size_of::<HintImportRecord>())?;
-            self.imports.reserve_exact(cap - self.imports.len());
-        }
-        self.imports.push(import);
-        Ok(())
-    }
-
     pub fn finish<S: NativeSink<Witness = W>, R>(
         mut self,
         registry: &Registry,
@@ -380,14 +366,8 @@ impl<W: Rv32DeviceWitness> SortedRamBuilder<W> {
             sink.finish_tails()?;
             Ok(result)
         };
-        if self.effect_capacity == 0 && self.imports.is_empty() {
+        if self.effect_capacity == 0 {
             return Ok((publish_tails(emit)?, Vec::new()));
-        }
-        self.imports.par_sort_unstable_by_key(|i| i.addr_word);
-        for pair in self.imports.windows(2) {
-            if pair[0].addr_word == pair[1].addr_word {
-                return Err("duplicate HINT_READ import to the same RAM address".into());
-            }
         }
 
         let origin_capacity = 1usize << registry.sorted_ram.log_capacity;
@@ -397,8 +377,7 @@ impl<W: Rv32DeviceWitness> SortedRamBuilder<W> {
                 || RamInput::<W>::Host(std::mem::take(&mut self.effects)),
                 |batches| RamInput::<W>::Device { batches, events: self.effect_capacity },
             );
-            let (plan, result) =
-                emit.prepare_ram_while(image, effects, &self.imports, capacity, publish_tails)?;
+            let (plan, result) = emit.prepare_ram_while(image, effects, capacity, publish_tails)?;
             drop(self);
             demand.device_image = Some(plan.image_used);
             if prover_core::diag_enabled() {
@@ -446,7 +425,7 @@ impl<W: Rv32DeviceWitness> SortedRamBuilder<W> {
             let sizes: [usize; RAM_BUCKETS] =
                 std::array::from_fn(|i| self.effects.iter().map(|e| e.buckets[i].len()).sum());
             let mut payload = Payload::new(self.budget.clone());
-            payload.ensure(sizes.iter().sum::<usize>() * size_of::<RamEffectRecord>())?;
+            payload.ensure(sizes.iter().sum::<usize>() * size_of::<RamRecord>())?;
             let mut buckets = sizes.map(Vec::with_capacity);
             buckets.par_iter_mut().enumerate().for_each(|(i, rows)| {
                 for group in &self.effects {
@@ -456,22 +435,29 @@ impl<W: Rv32DeviceWitness> SortedRamBuilder<W> {
             self.effects.clear();
             RamEffects { buckets, payload: WitnessPayload::new(payload) }
         };
-        effects
-            .buckets
-            .par_iter_mut()
-            .for_each(|bucket| bucket.par_sort_unstable_by_key(|row| row.key));
+        effects.buckets.par_iter_mut().for_each(|bucket| {
+            bucket.par_sort_unstable_by_key(|record| (record.address(), record.step, record.site))
+        });
         let mut images = image_rows(&registry.facts.program.ordered_memory).enumerate().peekable();
         let mut prev_image_idx: Option<usize> = None;
 
-        let mut effects = effects
-            .buckets
-            .iter()
-            .enumerate()
-            .flat_map(|(bucket, records)| {
-                records.iter().map(move |&record| Effect::from_record(bucket, record))
+        let mut records = effects.buckets.iter().flatten().copied().peekable();
+        let access = |record: RamRecord, previous: u64| -> Result<CellEffect, &'static str> {
+            let write_kind = match record.kind() {
+                0 => WriteKind::Read,
+                1 => WriteKind::SubWrite,
+                2 => WriteKind::FullOverwrite,
+                _ => return Err("unexpected RAM write kind or non-initial hint"),
+            };
+            Ok(CellEffect {
+                address: record.address(),
+                step: record.step,
+                site: record.site,
+                write_kind,
+                before: record.before(previous),
+                after: record.after(),
             })
-            .peekable();
-        let mut imports = self.imports.iter().copied().peekable();
+        };
 
         let mut origins = RamBuffer::new(
             origin_capacity,
@@ -488,14 +474,11 @@ impl<W: Rv32DeviceWitness> SortedRamBuilder<W> {
             RamRows::Access,
         );
 
-        loop {
-            let addr = match (effects.peek(), imports.peek()) {
-                (Some(e), Some(imp)) => e.address.min(imp.address()),
-                (Some(e), None) => e.address,
-                (None, Some(imp)) => imp.address(),
-                (None, None) => break,
-            };
-
+        // MemoryEffect::hint marks imports with a distinct kind and site.
+        // Only the first record of a fresh cell can be an import.
+        use rv64::witness::{HINT_KIND, HINT_SITE};
+        while let Some(first) = records.next() {
+            let addr = first.address();
             // Advance Image cursor to the entry covering `addr`.
             let (idx, img) = loop {
                 let Some(&(idx, row)) = images.peek() else {
@@ -528,22 +511,24 @@ impl<W: Rv32DeviceWitness> SortedRamBuilder<W> {
                 value: img.value,
             };
             let init = RowFact::Init { address: addr, entry, image_reuse };
-            let effect = if let Some(hint) = imports.next_if(|i| i.address() == addr) {
-                if !img.gap
-                    || effects.peek().is_some_and(|effect| {
-                        effect.address == addr && effect.step <= hint.import_step
-                    })
-                {
-                    return Err("RAM hint origin overlaps initialized memory".into());
+            let effect = if first.kind() == HINT_KIND {
+                if !img.gap || first.site != HINT_SITE {
+                    return Err("RAM hint origin requires fresh memory".into());
                 }
-                RowFact::Import { address: addr, step: hint.import_step, value: hint.value }
+                RowFact::Import { address: addr, step: first.step, value: first.after() }
             } else {
-                RowFact::Access(effects.next().expect("address has a first effect"))
+                RowFact::Access(access(first, img.value)?)
             };
             origins.push(OriginFact::First { init, effect }, registry, emit)?;
             accesses.push(AccessFact::First(origins.current), registry, emit)?;
-            while let Some(effect) = effects.next_if(|effect| effect.address == addr) {
-                accesses.push(AccessFact::Later(effect), registry, emit)?;
+            let mut previous_value = first.after();
+            while let Some(record) = records.next_if(|record| record.address() == addr) {
+                accesses.push(
+                    AccessFact::Later(access(record, previous_value)?),
+                    registry,
+                    emit,
+                )?;
+                previous_value = record.after();
             }
         }
 

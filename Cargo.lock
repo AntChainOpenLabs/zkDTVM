@@ -103,8 +103,8 @@ dependencies = [
  "libc",
  "libloading",
  "memfd",
- "rv32",
- "rv32-vm",
+ "rv64",
+ "rv64-vm",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
@@ -644,7 +644,8 @@ dependencies = [
  "rand_core",
  "rand_xoshiro",
  "rayon",
- "rv32",
+ "rv64",
+ "rv64-air",
  "tracing",
  "whir-pcs",
 ]
@@ -664,7 +665,8 @@ dependencies = [
  "dt-p3-util",
  "prover-core",
  "rand",
- "rv32",
+ "rv64",
+ "rv64-air",
  "tempfile",
  "tracing",
 ]
@@ -718,7 +720,7 @@ name = "derive"
 version = "1.0.0-alpha"
 dependencies = [
  "quote",
- "syn 1.0.109",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -1018,8 +1020,8 @@ version = "1.0.0-alpha"
 dependencies = [
  "aot",
  "clap",
- "rv32",
- "rv32-vm",
+ "rv64",
+ "rv64-vm",
  "zkdtvm",
 ]
 
@@ -1571,28 +1573,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pq-signature"
-version = "1.0.0-alpha"
-dependencies = [
- "bincode",
- "blake3",
- "blake3-air",
- "cuda-backend",
- "derive",
- "dt-p3-air",
- "dt-p3-field",
- "dt-p3-matrix",
- "dt-p3-maybe-rayon",
- "protocol",
- "prover-core",
- "rayon",
- "recursion",
- "whir-pcs",
- "whir-verify",
- "zkdtvm-verifier",
-]
-
-[[package]]
 name = "prettyplease"
 version = "0.2.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1646,17 +1626,19 @@ dependencies = [
 name = "prover"
 version = "1.0.0-alpha"
 dependencies = [
+ "abi",
  "aot",
  "bincode",
+ "curves",
  "dt-p3-field",
  "dt-p3-matrix",
  "protocol",
  "prover-core",
  "rayon",
  "recursion",
- "rv32",
- "rv32-air",
- "rv32-vm",
+ "rv64",
+ "rv64-air",
+ "rv64-vm",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1775,8 +1757,8 @@ dependencies = [
  "miniz_oxide",
  "protocol",
  "prover-core",
- "rv32",
- "rv32-air",
+ "rv64",
+ "rv64-air",
  "serde",
  "tracing",
  "whir-pcs",
@@ -1888,7 +1870,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
 
 [[package]]
-name = "rv32"
+name = "rv64"
 version = "1.0.0-alpha"
 dependencies = [
  "abi",
@@ -1898,11 +1880,10 @@ dependencies = [
  "serde",
  "strum",
  "thiserror",
- "tracing",
 ]
 
 [[package]]
-name = "rv32-air"
+name = "rv64-air"
 version = "1.0.0-alpha"
 dependencies = [
  "abi",
@@ -1916,13 +1897,14 @@ dependencies = [
  "protocol",
  "prover-core",
  "ruint",
- "rv32",
+ "rv64",
  "serde",
+ "tiny-keccak",
  "tracing",
 ]
 
 [[package]]
-name = "rv32-vm"
+name = "rv64-vm"
 version = "1.0.0-alpha"
 dependencies = [
  "abi",
@@ -1934,7 +1916,7 @@ dependencies = [
  "num",
  "protocol",
  "ruint",
- "rv32",
+ "rv64",
  "tiny-keccak",
  "tracing",
 ]
@@ -2774,8 +2756,8 @@ dependencies = [
  "cuda-backend",
  "prover",
  "prover-core",
- "rv32",
- "rv32-vm",
+ "rv64",
+ "rv64-vm",
  "serde",
  "thiserror",
  "tracing",
@@ -2786,12 +2768,14 @@ dependencies = [
 name = "zkdtvm-build"
 version = "1.0.0-alpha"
 dependencies = [
+ "abi",
  "anyhow",
  "cargo_metadata",
  "clap",
  "dirs",
  "libc",
  "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

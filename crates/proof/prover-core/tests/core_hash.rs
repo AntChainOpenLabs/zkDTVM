@@ -16,23 +16,18 @@ use prover_core::{
     ProofProtocol,
 };
 
-fn hash(domain: MerkleDomain, bytes: &[u8]) -> [u8; 32] {
-    let mut state = domain.purpose().hasher();
-    state.update(bytes);
-    *state.finalize().as_bytes()
-}
 fn vectors() {
     let lengths = [
         0, 1, 55, 56, 57, 63, 64, 65, 127, 128, 129, 135, 136, 137, 255, 256, 257, 1015, 1016,
         1017, 1023, 1024, 1025, 2040, 2048, 4097,
     ];
-    for domain in [MerkleDomain::Leaf, MerkleDomain::Node] {
+    for domain in [BlakePurpose::Leaf, BlakePurpose::Node] {
         for len in lengths {
             let payload: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
-            let expected = blake3::derive_key(domain.purpose().context(), &payload);
-            assert_eq!(hash(domain, &payload), expected);
+            let expected = blake3::derive_key(domain.context(), &payload);
+            assert_eq!(domain.hash(&payload), expected);
             for chunk in [1, 7, 64, 127, 1024] {
-                let mut state = domain.purpose().hasher();
+                let mut state = domain.hasher();
                 state.update(&[]);
                 for part in payload.chunks(chunk) {
                     state.update(part);
@@ -40,7 +35,7 @@ fn vectors() {
                 state.update(&[]);
                 assert_eq!(*state.finalize().as_bytes(), expected);
             }
-            assert_ne!(hash(MerkleDomain::Leaf, &payload), hash(MerkleDomain::Node, &payload));
+            assert_ne!(BlakePurpose::Leaf.hash(&payload), BlakePurpose::Node.hash(&payload));
         }
     }
     for count in [0usize, 1, 15, 16, 17, 63, 64, 65, 255, 256, 257, 1025] {
@@ -52,7 +47,7 @@ fn vectors() {
                 &FieldLeafHasher::default(),
                 fields
             ),
-            hash(MerkleDomain::Leaf, &bytes)
+            BlakePurpose::Leaf.hash(&bytes)
         );
     }
     let vals = [Val::zero(), Val::one(), Val::from_canonical_u32(2130706432)];
@@ -62,7 +57,7 @@ fn vectors() {
             &FieldLeafHasher::default(),
             vals
         ),
-        hash(MerkleDomain::Leaf, &bytes)
+        BlakePurpose::Leaf.hash(&bytes)
     );
     let digest = ByteDigest::from(std::array::from_fn(|i| (i * 7) as u8));
     let fields = commitment_fields(&digest);
@@ -92,10 +87,10 @@ fn mmcs() {
     ];
     let (root, data) = mmcs.commit(input);
     let leaf = |words: &[u32]| {
-        hash(MerkleDomain::Leaf, &words.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        BlakePurpose::Leaf.hash(&words.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
     };
     let node =
-        |a: [u8; 32], b: [u8; 32]| hash(MerkleDomain::Node, &[a.as_slice(), b.as_slice()].concat());
+        |a: [u8; 32], b: [u8; 32]| BlakePurpose::Node.hash(&[a.as_slice(), b.as_slice()].concat());
     let leaves: Vec<_> = (0..4).map(|i| leaf(&[1 + 2 * i, 2 + 2 * i, 11 + i])).collect();
     let left = node(node(leaves[0], leaves[1]), leaf(&[90]));
     let right = node(node(leaves[2], leaves[3]), leaf(&[91]));

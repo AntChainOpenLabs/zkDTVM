@@ -1,11 +1,13 @@
 //! Stream original roots during execution, then replay sealed facts for proofs.
+const CPU_GROUP_WIDTH: usize = 5;
+
 use super::{super::unit::NativeCommitFacts, originals::Originals};
 use crate::{
     backend::CoreBackend,
     memory::SortedRamPacket,
     packet::{ClosedOutput, CommitPass, NativeSink, Registry, Sealed},
     static_keys::Demand,
-    unit::{MainRows, Pending},
+    unit::{GroupRole, MainRows, Pending},
 };
 use ::protocol::interaction::native_request::{NATIVE_RELATION_BUDGETS, RELATION_BUDGET_NAMES};
 use p3_matrix::Dimensions;
@@ -20,8 +22,9 @@ use prover_core::{
         manifest::{profile::Profile, tree::Digest, GlobalChallenges},
         range::{BYTE_DEMAND_CLASSES, MAX_BYTE_DEMAND, MAX_BYTE_SCOPES, MAX_NATIVE_POLES},
     },
+    witness_diagnostics,
 };
-use rv32::{byte::ByteCounts, witness::Rv32DeviceWitness};
+use rv64::{byte::ByteCounts, witness::DeviceWitness};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     panic::{catch_unwind, AssertUnwindSafe},
@@ -59,7 +62,7 @@ impl<B: CoreBackend> ReadyPacket<B> {
     }
 }
 
-struct ByteScope<W: Rv32DeviceWitness> {
+struct ByteScope<W: DeviceWitness> {
     send_slots: u64,
     counts: Option<ByteCounts>,
     devices: Vec<Option<W::ByteCounts>>,
@@ -79,6 +82,13 @@ impl NativeOutput {
     }
 }
 
+fn worker_report_times() -> Option<(Instant, Instant)> {
+    witness_diagnostics().then(|| {
+        let body_end = Instant::now();
+        (body_end, body_end)
+    })
+}
+
 enum Finished<B: CoreBackend> {
     Manifest {
         packet: ReadyPacket<B>,
@@ -87,6 +97,7 @@ enum Finished<B: CoreBackend> {
         committed_at: Instant,
         byte_counts: Vec<(u8, ByteCounts)>,
         fragment_work: Option<crate::bridge::FragmentWork>,
+        report_times: Option<(Instant, Instant)>,
     },
     Proof {
         index: usize,
@@ -98,6 +109,7 @@ enum Finished<B: CoreBackend> {
         packets: Box<[Pending<B>; 2]>,
         fragments: [crate::bridge::FragmentWork; 2],
         group_close: prover_core::engine::cost::WorkVector,
+        report_times: Option<(Instant, Instant)>,
     },
 }
 
@@ -114,7 +126,6 @@ pub struct EarlyLane<'scope, 'env, B: CoreBackend> {
     pub originals: Originals,
     pending: usize,
     pending_cpu: usize,
-    cpu_group_width: usize,
     placement: BTreeMap<(Profile, u64), usize>,
     active_workers: [usize; 2],
     inflight_manifest: [f64; 2],
@@ -161,9 +172,8 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
             .as_ref()
             .filter(|_| !backend.uses_packed_originals())
             .map(|b| ((b.packet_limit() / 3).min(32 << 30), Arc::new(AtomicUsize::new(0))));
-        let cpu_group_width = scheduling.cpu_group_width;
         for rank in 0..backend.worker_count() {
-            backend.worker(rank).set_native_cpu_group_width(cpu_group_width);
+            backend.worker(rank).set_native_cpu_group_width(CPU_GROUP_WIDTH);
         }
         let mut lane = Self {
             scope,
@@ -173,7 +183,6 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
             originals: Originals::default(),
             pending: 0,
             pending_cpu: 0,
-            cpu_group_width,
             finished,
             report,
             cpu_retained,
@@ -206,7 +215,7 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
 
     fn shared_width(&self, profile: Profile) -> usize {
         if profile == Profile::Cpu {
-            self.cpu_group_width
+            CPU_GROUP_WIDTH
         } else {
             crate::unit::max_shared_members(profile)
         }
@@ -304,7 +313,7 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
         &mut self,
         scope: u8,
         lane: usize,
-    ) -> Result<Option<<B::Witness as Rv32DeviceWitness>::ByteCounts>, &'static str> {
+    ) -> Result<Option<<B::Witness as DeviceWitness>::ByteCounts>, &'static str> {
         let counts = &mut self.byte_scopes[usize::from(scope)].devices[lane];
         if counts.is_none() {
             *counts = self.backend.worker(lane).allocate_byte_counts()?;
@@ -321,14 +330,30 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
         }
     }
 
-    fn spawn(&mut self, work: impl FnOnce() -> Result<Finished<B>, String> + Send + 'scope) {
-        self.pending += 1;
+    fn spawn(
+        &mut self,
+        lane: usize,
+        work: impl FnOnce() -> Result<Finished<B>, String> + Send + 'scope,
+    ) -> Result<(), String> {
         let report = self.report.clone();
-        self.scope.spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(work))
-                .unwrap_or_else(|_| Err("native worker panicked".into()));
-            let _ = report.send(Event::Finished(result));
-        });
+        std::thread::Builder::new()
+            .spawn_scoped(self.scope, move || {
+                let mut result = catch_unwind(AssertUnwindSafe(work))
+                    .unwrap_or_else(|_| Err("native worker panicked".into()));
+                match &mut result {
+                    Ok(Finished::Manifest { report_times: Some((_, send)), .. })
+                    | Ok(Finished::RamPair { report_times: Some((_, send)), .. }) => {
+                        *send = Instant::now();
+                    }
+                    _ => {}
+                }
+                let _ = report.send(Event::Finished(result));
+            })
+            .map_err(|error| format!("start native worker: {error}"))?;
+        // Only a successfully started worker owes the lane a completion.
+        self.pending += 1;
+        self.active_workers[lane] += 1;
+        Ok(())
     }
 
     pub(super) fn wake_on_cancel(&self) -> impl Fn() + use<B> {
@@ -349,7 +374,9 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
                 committed_at,
                 byte_counts,
                 fragment_work,
+                report_times,
             } => {
+                let received = report_times.map(|_| Instant::now());
                 let (profile, ordinal) = packet.identity();
                 let lane = self.placement[&(profile, ordinal)];
                 self.active_workers[lane] -= 1;
@@ -370,9 +397,12 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
                 if matches!(profile, Profile::Byte | Profile::Program | Profile::Image) {
                     self.account_member(profile, &facts.names, &facts.heights)?;
                 }
+                let host_bins = byte_counts.len();
+                let merging = report_times.map(|_| Instant::now());
                 for (scope, counts) in byte_counts {
                     self.merge_byte_counts(scope, counts);
                 }
+                let merged = report_times.map(|_| Instant::now());
                 self.originals.publish(
                     self.registry,
                     profile,
@@ -383,12 +413,21 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
                 )?;
                 self.last_main = self.last_main.max(Some(committed_at));
                 self.sealed.push(packet);
+                if let (Some((body, send)), Some(rx), Some(begin), Some(end)) =
+                    (report_times, received, merging, merged)
+                {
+                    let ns = |t: Instant| t.duration_since(self.started).as_nanos();
+                    tracing::debug!(target: "zkdtvm::diagnostics",
+                        "BYTE_RETIRE profile={profile:?} ordinal={ordinal} root_ns={} body_end_ns={} send_ns={} received_ns={} host_bins={host_bins} merge_begin_ns={} merge_end_ns={} published_ns={}",
+                        ns(committed_at), ns(body), ns(send), ns(rx), ns(begin), ns(end),
+                        self.started.elapsed().as_nanos());
+                }
             }
             Finished::Proof { index, dispatched_lane, output } => {
                 self.active_workers[dispatched_lane] -= 1;
                 self.proved.insert(index, output);
             }
-            Finished::RamPair { owner_rank, packets, fragments, group_close } => {
+            Finished::RamPair { owner_rank, packets, fragments, group_close, report_times } => {
                 self.active_workers[owner_rank] -= 1;
                 self.pinned_close[owner_rank] +=
                     self.backend.device_rates().price(&group_close).lane_exec;
@@ -397,9 +436,12 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
                         self.manifest_jobs.remove(&(packet.profile, packet.ordinal)).unwrap();
                     self.inflight_manifest[owner_rank] -= manifest;
                     self.pinned_close[owner_rank] -= pinned;
+                    let merging = report_times.map(|_| Instant::now());
+                    let host_bins = packet.byte_counts.len();
                     for (scope, counts) in packet.byte_counts.drain(..) {
                         self.merge_byte_counts(scope, counts);
                     }
+                    let merged = report_times.map(|_| Instant::now());
                     self.originals.publish(
                         self.registry,
                         packet.profile,
@@ -409,6 +451,15 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
                         Some(fragment),
                     )?;
                     self.last_main = self.last_main.max(Some(packet.committed_at));
+                    if let (Some((body, send)), Some(begin), Some(end)) =
+                        (report_times, merging, merged)
+                    {
+                        let ns = |t: Instant| t.duration_since(self.started).as_nanos();
+                        tracing::debug!(target: "zkdtvm::diagnostics",
+                            "BYTE_PAIR ordinal={} root_ns={} body_end_ns={} send_ns={} host_bins={host_bins} merge_begin_ns={} merge_end_ns={} published_ns={}",
+                            packet.ordinal, ns(packet.committed_at), ns(body), ns(send), ns(begin),
+                            ns(end), self.started.elapsed().as_nanos());
+                    }
                     self.sealed.push(ReadyPacket::Retained(Box::new(packet)));
                 }
             }
@@ -424,30 +475,58 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
     }
 
     pub fn join(&mut self) -> Result<(), String> {
+        self.drain(false)
+    }
+
+    fn drain(&mut self, trace_byte: bool) -> Result<(), String> {
         let mut first_error = None;
         while self.pending != 0 {
+            let waiting = trace_byte.then(|| self.started.elapsed());
             let event = self.finished.recv().expect("native completion channel");
+            let received = trace_byte.then(|| self.started.elapsed());
             if let Err(error) = self.retire(event) {
                 first_error.get_or_insert(error);
+            }
+            if let (Some(begin), Some(rx)) = (waiting, received) {
+                tracing::debug!(target: "zkdtvm::diagnostics",
+                    "BYTE_DRAIN wait_begin_ns={} received_ns={} retired_ns={} remaining={}",
+                    begin.as_nanos(), rx.as_nanos(), self.started.elapsed().as_nanos(), self.pending);
             }
         }
         first_error.map_or(Ok(()), Err)
     }
 
     pub fn commit_facts(&mut self) -> Result<Duration, String> {
-        self.join()?;
+        let trace_byte = witness_diagnostics();
+        let entering = trace_byte.then(|| self.started.elapsed());
+        let pending = self.pending;
+        self.drain(trace_byte)?;
+        if let Some(begin) = entering {
+            tracing::debug!(target: "zkdtvm::diagnostics",
+                "BYTE_JOIN pending={pending} enter_ns={} joined_ns={}",
+                begin.as_nanos(), self.started.elapsed().as_nanos());
+        }
         let mut scopes = std::mem::take(&mut self.byte_scopes);
         for (scope, accumulator) in scopes.iter_mut().enumerate() {
             let mut counts = accumulator.counts.take().unwrap_or_default();
             for (rank, device) in accumulator.devices.iter_mut().enumerate() {
                 if let Some(device) = device.take() {
-                    counts.merge_native_bins(&self.backend.worker(rank).read_byte_counts(&device)?);
+                    let begin = trace_byte.then(|| self.started.elapsed());
+                    let bins = self.backend.worker(rank).read_byte_counts(&device)?;
+                    let read = trace_byte.then(|| self.started.elapsed());
+                    counts.merge_native_bins(&bins);
+                    let merged = trace_byte.then(|| self.started.elapsed());
+                    drop(bins);
+                    drop(device);
+                    if let (Some(begin), Some(read), Some(merged)) = (begin, read, merged) {
+                        tracing::debug!(target: "zkdtvm::diagnostics",
+                            "BYTE_DEVICE scope={scope} rank={rank} read_begin_ns={} read_end_ns={} merge_end_ns={} released_ns={}",
+                            begin.as_nanos(), read.as_nanos(), merged.as_nanos(),
+                            self.started.elapsed().as_nanos());
+                    }
                 }
             }
-            self.submit(
-                self.registry,
-                Sealed::Byte { scope: scope as u8, record: rv32_air::bytes::Record(counts) },
-            )?;
+            self.submit(self.registry, Sealed::Byte { scope: scope as u8, counts })?;
         }
         self.join()?;
         self.ingress.finish();
@@ -566,7 +645,11 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
                             (name, height.ilog2() as usize)
                         })
                         .collect::<Vec<_>>();
-                    let work = regions.estimate_group(self.registry, entry.profile, &shapes)?;
+                    let work = regions.estimate_group(
+                        self.registry,
+                        GroupRole::Uniform(entry.profile),
+                        &shapes,
+                    )?;
                     choices[at].candidates[0] = Some(crate::bridge::GroupCandidate {
                         work,
                         lanes: lanes[at] & lanes[at + 1],
@@ -590,17 +673,31 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
             if max_members < 2 {
                 continue;
             }
+            // A trailing WideHigh shard can pair with a single ByteMem shard.
+            // Keep both singleton choices for region, placement and workspace limits.
+            let allow_high_byte_pair = entry.profile == Profile::WideHigh
+                && entry.ordinal % 2 == 0
+                && self
+                    .originals
+                    .entries
+                    .get(at + 2)
+                    .is_none_or(|next| next.profile != Profile::ByteMem);
             let candidates = self.originals.entries[at..]
                 .iter()
                 .take(max_members)
-                .take_while(|next| next.profile == entry.profile)
+                .take_while(|next| {
+                    next.profile == entry.profile
+                        || (allow_high_byte_pair
+                            && next.profile == Profile::ByteMem
+                            && next.ordinal == 0)
+                })
                 .map_while(|next| by_id.get(&(next.profile, next.ordinal)).copied())
                 .collect::<Vec<_>>();
             for count in 2..=candidates.len() {
                 let group = &candidates[..count];
-                if !Pending::shared_inventory(group) {
+                let Some(role) = Pending::shared_role(group) else {
                     continue;
-                }
+                };
                 let possible =
                     lanes[at..at + count].iter().fold(0b11, |common, &mask| common & mask);
                 if possible == 0 {
@@ -613,7 +710,7 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
                     if possible & (1 << rank) == 0 {
                         continue;
                     }
-                    let key = (rank, entry.profile, shapes.clone());
+                    let key = (rank, role, shapes.clone());
                     let required = match estimates.entry(key) {
                         std::collections::btree_map::Entry::Occupied(known) => *known.get(),
                         std::collections::btree_map::Entry::Vacant(slot) => {
@@ -626,6 +723,10 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
                             )?)
                         }
                     };
+                    if count >= 4 && prover_core::diag_enabled() {
+                        tracing::debug!(target: "zkdtvm::diagnostics",
+                            "ZKDTVM_GROUP_FIT at={at} members={count} rank={rank} required={required:?} capacity={capacity} profile={:?}", entry.profile);
+                    }
                     if let Some(headroom) = required.and_then(|bytes| capacity.checked_sub(bytes)) {
                         fit |= 1 << rank;
                         prefetch_headroom[rank] =
@@ -638,7 +739,7 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
                         .map(|&(name, height, ..)| (name, height.ilog2() as usize))
                         .collect::<Vec<_>>();
                     choices[at].candidates[count - 2] = Some(crate::bridge::GroupCandidate {
-                        work: regions.estimate_group(self.registry, entry.profile, &shapes)?,
+                        work: regions.estimate_group(self.registry, role, &shapes)?,
                         lanes: fit,
                         prefetch_headroom,
                     });
@@ -648,9 +749,47 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
         Ok((choices, capacities.into_iter().min().unwrap_or(usize::MAX)))
     }
 
+    pub(super) fn close_hart(
+        &mut self,
+        header: prover_core::schema::manifest::physical::Header,
+        final_cv: Digest,
+        context: &Digest<Challenge>,
+        gamma: &GlobalChallenges<Challenge>,
+    ) -> Result<super::HartProofBundle, String> {
+        let count = self.originals.entries.len();
+        if header.total()? != count as u64 {
+            return Err("native physical header inventory".into());
+        }
+        self.start_proofs((0..count).map(|at| (at, 1, None)), &[])?;
+        let mut slots = Vec::with_capacity(count);
+        slots.resize_with(count, || None);
+        let stop = AtomicBool::new(false);
+        for _ in 0..count {
+            let (at, closed) =
+                self.ready_leaf(&stop, context, gamma)?.ok_or("missing native proof")?;
+            let NativeOutput::Single(closed) = closed else {
+                return Err("shared native proof in the Hart receipt path".into());
+            };
+            let slot = slots.get_mut(at).ok_or("unassigned native fragment")?;
+            if slot.is_some() {
+                return Err("duplicate native fragment".into());
+            }
+            *slot = Some(closed);
+        }
+        self.join()?;
+        let mut proof = super::HartProofBundle::new(header, final_cv);
+        proof.regions.reserve(count);
+        for slot in slots {
+            let closed = slot.ok_or("missing native proof")?;
+            proof.regions.push(closed.region);
+            proof.storage.extend(closed.storage);
+        }
+        Ok(proof)
+    }
+
     pub fn start_proofs(
         &mut self,
-        order: Vec<(usize, usize, Option<usize>)>,
+        order: impl IntoIterator<Item = (usize, usize, Option<usize>)>,
         choices: &[crate::bridge::GroupChoices],
     ) -> Result<(), String> {
         let mut by_id = self
@@ -707,7 +846,6 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
             };
             let ProofJob { packets: group, prefetch_headroom, .. } =
                 self.replay.remove(slot).unwrap();
-            self.active_workers[lane] += 1;
             let index = group[0].0;
             let entries = group
                 .iter()
@@ -721,12 +859,18 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
             let started = self.started;
             let context = *context;
             let gamma = gamma.clone();
-            self.spawn(move || {
+            self.spawn(lane, move || {
                 let begin = started.elapsed().as_secs_f64();
                 let mut packets = group.into_iter().zip(&entries).map(|((_, packet), (profile, _, descriptor))| {
                     let committed = match packet {
                         ReadyPacket::Retained(pending) => *pending,
-                        ReadyPacket::Replay(packet, scopes) => packet.commit_unit(registry, backend, CommitPass::Proof, &scopes, &[])?,
+                        ReadyPacket::Replay(packet, scopes) => {
+                            let (profile, ordinal) = packet.identity();
+                            let before = Instant::now();
+                            let rebuilt = packet.commit_unit(registry, backend, CommitPass::Proof, &scopes, &[])?;
+                            tracing::debug!(target:"zkdtvm::diagnostics", "MAIN_REBUILD profile={profile:?} ordinal={ordinal} elapsed_ns={}", before.elapsed().as_nanos());
+                            rebuilt
+                        },
                     };
                     if *descriptor != registry.descriptor_for(*profile, &committed.facts, &committed.members)? {
                         return Err("replayed native unit changed its original commitment".into());
@@ -744,13 +888,19 @@ impl<'scope, 'env, B: CoreBackend> EarlyLane<'scope, 'env, B> {
                 };
                 if prover_core::diag_enabled() {
                     let (profile, ordinal, _) = entries[0];
+                    if matches!(&output, NativeOutput::Shared { group, .. }
+                        if group.role == GroupRole::HighByte)
+                    {
+                        tracing::debug!(target:"zkdtvm::diagnostics",
+                            "ZKDTVM_HIGH_BYTE_PAIR high={ordinal} byte={} lane={lane}", entries[1].1);
+                    }
                     tracing::debug!(target: "zkdtvm::diagnostics",
                         "ZKDTVM_HART_NATIVE_CLOSE profile={profile:?} ordinal={ordinal} members={} lane={lane} begin={begin:.6} rows_begin={:.6} end={:.6} profile_ms={:?}",
                         entries.len(), closing.duration_since(started).as_secs_f64(),
                         started.elapsed().as_secs_f64(), pcs::whir::profile::take());
                 }
                 Ok(Finished::Proof { index, dispatched_lane: lane, output })
-            });
+            })?;
             let next = if dual {
                 self.replay.iter_mut().find(|group| group.lane == lane)
             } else {
@@ -824,25 +974,29 @@ impl<B: CoreBackend> NativeSink for EarlyLane<'_, '_, B> {
     fn allocate_program_counts(
         &self,
         size: usize,
-    ) -> Result<<B::Witness as Rv32DeviceWitness>::ProgramCounts, &'static str> {
+    ) -> Result<<B::Witness as DeviceWitness>::ProgramCounts, &'static str> {
         self.backend.allocate_program_counts(size)
     }
 
     fn program_witness(
         &mut self,
-        source: &<B::Witness as Rv32DeviceWitness>::ProgramCounts,
+        source: &<B::Witness as DeviceWitness>::ProgramCounts,
         capacity: usize,
     ) -> Result<Vec<Option<prover_core::engine::raw::BackendTrace<B::Resident>>>, String> {
+        let wait_start = Instant::now();
         while self.pending_cpu != 0 {
             let event = self.finished.recv().expect("native completion channel");
             self.retire(event)?;
+        }
+        if prover_core::diag_enabled() {
+            tracing::debug!(target:"zkdtvm::diagnostics", "PROGRAM_CPU_DRAIN wait_ns={}", wait_start.elapsed().as_nanos());
         }
         self.backend.program_witness(source, capacity).map_err(Into::into)
     }
 
     fn image_witness(
         &mut self,
-        source: &<B::Witness as Rv32DeviceWitness>::ImageCounts,
+        source: &<B::Witness as DeviceWitness>::ImageCounts,
         capacity: usize,
     ) -> Result<Vec<Option<prover_core::engine::raw::BackendTrace<B::Resident>>>, String> {
         self.backend.image_witness(source, capacity).map_err(Into::into)
@@ -850,15 +1004,14 @@ impl<B: CoreBackend> NativeSink for EarlyLane<'_, '_, B> {
 
     fn prepare_ram_while<R>(
         &mut self,
-        image: &<B::Witness as Rv32DeviceWitness>::RamImage,
+        image: &<B::Witness as DeviceWitness>::RamImage,
         effects: crate::backend::RamInput<B::Witness>,
-        imports: &[rv32::witness::HintImportRecord],
         capacity: usize,
         publish: impl FnOnce(&mut Self) -> Result<R, String>,
-    ) -> Result<(rv32::witness::RamPlan<B::Witness>, R), String> {
+    ) -> Result<(rv64::witness::RamPlan<B::Witness>, R), String> {
         let backend = self.backend;
         std::thread::scope(|scope| {
-            let sort = scope.spawn(move || backend.prepare_ram(image, effects, imports, capacity));
+            let sort = scope.spawn(move || backend.prepare_ram(image, effects, capacity));
             let published = publish(self)?;
             let sorted = sort.join().map_err(|_| "native RAM sort worker panicked")??;
             Ok((sorted, published))
@@ -989,6 +1142,36 @@ impl<B: CoreBackend> NativeSink for EarlyLane<'_, '_, B> {
         })
     }
 
+    // CPU row writers can start before the packets are assigned a lane.
+    fn prepare_computations(&self, packets: &mut [crate::packing::Packet]) -> Result<(), String> {
+        let Some(budget) = &self.registry.cpu.working_set else { return Ok(()) };
+        for packet in packets {
+            if !matches!(
+                packet.profile,
+                Profile::K1Recover
+                    | Profile::Jumpdest
+                    | Profile::Copy32
+                    | Profile::StoreU32Zext256
+                    | Profile::ShaCompress
+                    | Profile::ShaCompressRounds
+                    | Profile::ShaExtend
+                    | Profile::ShaExtendRounds
+            ) || packet.has_writer()
+            {
+                continue;
+            }
+            let geometry = self.registry.original_geometry(packet.profile, &packet.shapes)?;
+            let cells = geometry.iter().map(|shape| shape.width * shape.height).sum();
+            packet.prepare_cpu_rows(
+                self.scope,
+                budget,
+                cells,
+                self.backend.uses_packed_originals(),
+            );
+        }
+        Ok(())
+    }
+
     fn submit(
         &mut self,
         _: &Registry,
@@ -996,10 +1179,24 @@ impl<B: CoreBackend> NativeSink for EarlyLane<'_, '_, B> {
     ) -> Result<(), String> {
         let id = packet.identity();
         let profile = id.0;
+        if prover_core::diag_enabled() {
+            tracing::debug!(target:"zkdtvm::diagnostics", "MAIN_PACKET profile={profile:?} ordinal={} ready_ns={}", id.1, self.started.elapsed().as_nanos());
+        }
         if !self.byte_assignments.contains_key(&id) {
             if let Some(shape) = packet.main_shape(self.registry) {
                 self.assign_byte_scope(id, &shape)?;
             }
+        }
+        match &mut packet {
+            Sealed::Computation(packet) => {
+                self.prepare_computations(std::slice::from_mut(packet))?
+            }
+            Sealed::Input { packet, profile, .. } => {
+                if let Some(budget) = &self.registry.cpu.working_set {
+                    packet.prepare_input(self.scope, budget, *profile);
+                }
+            }
+            _ => {}
         }
         if let Some((previous, _)) = self.tails.remove(&profile) {
             self.enqueue(previous)?;
@@ -1055,7 +1252,6 @@ impl<B: CoreBackend> EarlyLane<'_, '_, B> {
         }
         self.inflight_manifest[owner_rank] += duration;
         self.pinned_close[owner_rank] += close;
-        self.active_workers[owner_rank] += 1;
         let backend = self.backend.worker(owner_rank);
         let regions = self.regions.expect("shared Main requires a recursive proof");
         let scopes = packets.each_ref().map(|packet| {
@@ -1066,7 +1262,7 @@ impl<B: CoreBackend> EarlyLane<'_, '_, B> {
             self.device_byte_counts(scopes[1], owner_rank)?,
         ];
         let started = self.started;
-        self.spawn(move || {
+        self.spawn(owner_rank, move || {
             let row = |index: usize| {
                 registry
                     .sorted_ram
@@ -1082,7 +1278,7 @@ impl<B: CoreBackend> EarlyLane<'_, '_, B> {
             let group_close = regions
                 .estimate_group(
                     registry,
-                    Profile::SortedRam,
+                    GroupRole::Uniform(Profile::SortedRam),
                     &[
                         (packets[0].facts.names[0].as_str(), packets[0].facts.heights[0]),
                         (packets[1].facts.names[0].as_str(), packets[1].facts.heights[0]),
@@ -1101,15 +1297,19 @@ impl<B: CoreBackend> EarlyLane<'_, '_, B> {
                 packets: Box::new(packets),
                 fragments: [a?, b?],
                 group_close,
+                report_times: worker_report_times(),
             })
-        });
-        Ok(())
+        })
     }
 
     fn enqueue(&mut self, mut packet: Sealed<B::Witness, B::Resident>) -> Result<(), String> {
+        let ready = self.started.elapsed();
+        let mut blocked = Duration::ZERO;
         self.retire_ready()?;
         while self.pending >= self.manifest_limit {
+            let wait = Instant::now();
             let event = self.finished.recv().expect("native completion channel");
+            blocked += wait.elapsed();
             self.retire(event)?;
         }
         match &mut packet {
@@ -1163,7 +1363,6 @@ impl<B: CoreBackend> EarlyLane<'_, '_, B> {
         self.inflight_manifest[lane] += duration;
         self.pinned_close[lane] += pinned;
         self.placement.insert(id, lane);
-        self.active_workers[lane] += 1;
         let backend = self.backend.worker(lane);
         let started = self.started;
         let byte_scopes = match &packet {
@@ -1179,13 +1378,16 @@ impl<B: CoreBackend> EarlyLane<'_, '_, B> {
             .collect::<Result<Vec<_>, _>>()?;
         let cpu_retained = self.cpu_retained.clone();
         let regions = self.regions;
-        if matches!(packet, Sealed::Cpu(_)) {
-            self.pending_cpu += 1;
-        }
-        self.spawn(move || {
+        self.spawn(lane, move || {
             let (profile, ordinal) = packet.identity();
+            let worker_at = started.elapsed();
             let (packet, facts, members, committed_at, byte_counts) = if retain {
-                let mut pending = packet.commit_unit(registry, backend, CommitPass::Retain, &byte_scopes, &device_bytes)?;
+                // A bounded CPU backend can still downgrade Retain to Replay.
+                let mut pending = if cpu_retained.is_none() {
+                    packet.commit_retained(registry, backend, &byte_scopes, &device_bytes)?
+                } else {
+                    packet.commit_unit(registry, backend, CommitPass::Retain, &byte_scopes, &device_bytes)?
+                };
                 let facts = pending.facts.clone();
                 let members = pending.members.clone();
                 let committed_at = pending.committed_at;
@@ -1209,6 +1411,9 @@ impl<B: CoreBackend> EarlyLane<'_, '_, B> {
                 packet.retire_ingress()?;
                 (ReadyPacket::Replay(packet, byte_scopes), facts, members, committed_at, byte_counts)
             };
+            if prover_core::diag_enabled() {
+                tracing::debug!(target:"zkdtvm::diagnostics","MAIN_WORK profile={profile:?} ordinal={ordinal} worker_ns={} retired_ns={}",worker_at.as_nanos(),started.elapsed().as_nanos());
+            }
             let was_retained = matches!(packet, ReadyPacket::Retained(_));
             let fragment_work = regions
                 .map(|regions| regions.estimate_fragment(registry, profile, &facts, &members, was_retained))
@@ -1219,8 +1424,18 @@ impl<B: CoreBackend> EarlyLane<'_, '_, B> {
                     "ZKDTVM_HART_MANIFEST_ROOT profile={profile:?} ordinal={ordinal} lane={lane} retained={was_retained} seconds={:.6} main={main:?}",
                     committed_at.duration_since(started).as_secs_f64());
             }
-            Ok(Finished::Manifest { packet, facts, members, committed_at, byte_counts, fragment_work })
-        });
+            Ok(Finished::Manifest {
+                packet, facts, members, committed_at, byte_counts, fragment_work,
+                report_times: worker_report_times(),
+            })
+        })?;
+        if id.0 == Profile::Cpu {
+            self.pending_cpu += 1;
+        }
+        if prover_core::diag_enabled() {
+            tracing::debug!(target:"zkdtvm::diagnostics","MAIN_ENQUEUE profile={:?} ordinal={} start_ns={} delivered_ns={} blocked_ns={}",
+                id.0,id.1,ready.as_nanos(),self.started.elapsed().as_nanos(),blocked.as_nanos());
+        }
         Ok(())
     }
 }

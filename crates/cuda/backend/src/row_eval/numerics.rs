@@ -59,6 +59,10 @@ use std::{
 };
 
 const BLOCK: usize = 256;
+const BASIS_FACTOR: u32 = 1 << 31;
+const XOR_ENTRIES: usize = 256 * 256 * 3;
+const XOR_PROVIDER_WIDTH: usize = 24;
+const XOR_SITES: usize = 928;
 
 pub(crate) type PreparedPreprocessing =
     BTreeMap<prover_core::engine::raw::MatrixId, Arc<DenseRawF>>;
@@ -154,9 +158,9 @@ impl Terminal<'_> {
 
     pub(crate) fn upload<T: Copy>(
         &self,
-        values: Vec<T>,
+        values: impl AsRef<[T]>,
     ) -> Result<DeviceAllocation<T>, &'static str> {
-        DeviceAllocation::from_host_staged(&values, self.stream, self.pool)
+        DeviceAllocation::from_host_staged(values.as_ref(), self.stream, self.pool)
             .map_err(|_| "CUDA terminal upload")
     }
 
@@ -181,7 +185,7 @@ impl Terminal<'_> {
 
     pub(crate) fn eq(&self, point: &[E]) -> Result<DeviceAllocation<E>, &'static str> {
         let height = 1 << point.len();
-        let p = self.upload(point.to_vec())?;
+        let p = self.upload(point)?;
         let out = self.alloc::<E>(height)?;
         unsafe {
             get_evals_serial_ext_cuda(
@@ -250,7 +254,7 @@ impl Terminal<'_> {
             if cols.is_empty() || original.stored == 0 {
                 return Ok(result);
             }
-            let indices = self.upload(cols.iter().map(|&c| c as u32).collect())?;
+            let indices = self.upload(cols.iter().map(|&c| c as u32).collect::<Vec<_>>())?;
             let available = self
                 .pool
                 .fast_available_bytes()
@@ -394,8 +398,8 @@ fn finish_local_rows(rounds: JointRounds<E>, values: LocalValues) -> LocalRows {
         point,
         endpoint,
         inverses: values.inverses,
-        main: Some(values.main),
-        prep: Some(values.prep),
+        main: values.main,
+        prep: values.prep,
     }
 }
 
@@ -422,6 +426,7 @@ impl Terminal<'_> {
         &self,
         inputs: &mut [LocalInput<'_>],
         tape: &mut impl SumcheckTranscript<E>,
+        pending_main: Option<&crate::device::PendingMain>,
     ) -> Result<Vec<LocalRows>, &'static str> {
         let heights = inputs.iter().map(|input| input.layout.height).collect::<Vec<_>>();
         let mut rounds = inputs
@@ -429,9 +434,14 @@ impl Terminal<'_> {
             .map(|input| JointRounds::new(input.count_claim, input.layout.height, true))
             .collect::<Vec<_>>();
         let linear = inputs.iter_mut().map(|input| input.linear.take()).collect();
-        let values = self.local_auxiliary_values(inputs, linear, None, None, |bit, messages| {
-            accept_local_round(&heights, &mut rounds, bit, messages, tape)
-        })?;
+        let values = self.local_auxiliary_values(
+            inputs,
+            linear,
+            None,
+            None,
+            pending_main,
+            |bit, messages| accept_local_round(&heights, &mut rounds, bit, messages, tape),
+        )?;
         Ok(rounds
             .into_iter()
             .zip(values)
@@ -466,6 +476,7 @@ impl Terminal<'_> {
                         vec![None],
                         Some(assigned),
                         Some(replica),
+                        None,
                         |_, messages| {
                             messages_tx.send(messages).map_err(|_| "recursive leader stopped")?;
                             challenge_rx.recv().map_err(|_| "recursive leader challenge stopped")
@@ -477,6 +488,7 @@ impl Terminal<'_> {
                 inputs,
                 vec![None],
                 Some(&leader),
+                None,
                 None,
                 |bit, mut messages| {
                     let remote: Vec<Vec<E>> =
@@ -525,11 +537,13 @@ impl Terminal<'_> {
         linear: Vec<Option<global_rows::LinearRows<E>>>,
         owned: Option<&[bool]>,
         replica: Option<&'a LocalAuxiliaryReplica>,
+        pending_main: Option<&crate::device::PendingMain>,
         mut accept: impl FnMut(usize, Vec<Vec<E>>) -> Result<E, &'static str>,
     ) -> Result<Vec<LocalValues>, &'static str> {
         use crate::row_eval::basis::{
-            AuxRoundHandle, ChipRows, FastAuxiliaryRows, FastTrack, GateRoundHandle, GpuLinearRows,
-            JitGateRows, RoundCollector, RoundWorkspace, SourceBasis,
+            compact_eq_layers, AuxRoundHandle, ChipRows, FastAuxiliaryRows, FastTrack,
+            GateRoundHandle, GpuLinearRows, JitGateRows, RoundCollector, RoundWorkspace,
+            SourceBasis,
         };
         struct FastChip {
             log: usize,
@@ -586,9 +600,13 @@ impl Terminal<'_> {
             .iter()
             .zip(linear)
             .map(|(input, linear)| {
-                let eq = EqPyramid::new(self, &input.mix.point)?;
+                let height = input.layout.height;
+                let split = height
+                    .checked_sub(2)
+                    .filter(|&bit| compact_eq_layers(inputs.len(), height, bit));
+                let eq = EqPyramid::for_rows(self, &input.mix.point, split)?;
                 let linear_gpu = match input.linear_spec.as_ref() {
-                    Some(spec) => Some(GpuLinearRows::new(self, input.layout.height, spec)?),
+                    Some(spec) => Some(GpuLinearRows::new(self, height, spec, split)?),
                     None => None,
                 };
                 let chips = input
@@ -876,6 +894,11 @@ impl Terminal<'_> {
                 messages.push((em, range, linear_start..mixed.len()));
             }
 
+            // Overlap Main uploads with replay, once the first round has
+            // uploaded the input descriptors.
+            if let Some(queue) = pending_main.filter(|_| bit + 2 == height) {
+                queue.issue()?;
+            }
             let flat = round.finish(self, collector, mixed)?;
             let mut pending = Vec::with_capacity(messages.len());
             let mut round_messages = Vec::with_capacity(messages.len());
@@ -904,6 +927,16 @@ impl Terminal<'_> {
             }
 
             let challenge = accept(bit, round_messages)?;
+            // Retire every active member's two consumed layers before any
+            // quarter fold, in the same order as native_group_row_bytes.
+            for (input, member) in inputs.iter().zip(&mut members) {
+                if compact_eq_layers(inputs.len(), input.layout.height, bit) {
+                    member.eq.retain_lower_layers(bit);
+                    if let Some(linear) = &mut member.linear_gpu {
+                        linear.retain_lower_layers(bit);
+                    }
+                }
+            }
             for (i, gates, aux_handles, linear) in pending {
                 let input = &inputs[i];
                 let member = &mut members[i];
@@ -1543,8 +1576,6 @@ pub(crate) fn retain_native_projection(source: &NativeSource<E>) -> bool {
     source.layout.log_height >= 17 && terms >= 3 * source.forms.len()
 }
 
-const BASIS_FACTOR: u32 = 1 << 31;
-
 pub(crate) struct NativeProjectionSplit {
     order: Vec<usize>,
     columns: Vec<u32>,
@@ -1552,6 +1583,42 @@ pub(crate) struct NativeProjectionSplit {
 }
 
 impl NativeProjectionSplit {
+    // A single fingerprint lets sites share projections within one source
+    // and challenge. Each occurrence keeps its own multiplicity.
+    fn local(forms: &[Affine<E>]) -> Option<Self> {
+        let mut order = Vec::new();
+        let mut columns = vec![0; forms.len()];
+        let mut seen = HashMap::new();
+        let is_base = |x: &E| {
+            let limbs: &[F] = x.as_base_slice();
+            limbs[1..].iter().all(|limb| limb.is_zero())
+        };
+        for (i, form) in forms.iter().enumerate().step_by(2) {
+            if is_base(&form.constant) && form.terms.iter().all(|(_, weight)| is_base(weight)) {
+                columns[i] = *seen.entry(form).or_insert_with(|| {
+                    let slot = order.len() as u32;
+                    order.push(i);
+                    BASIS_FACTOR | slot
+                });
+            }
+        }
+        let base = order.len();
+        if base == 0 {
+            return None;
+        }
+        seen.clear();
+        for (i, form) in forms.iter().enumerate() {
+            if columns[i] & BASIS_FACTOR == 0 {
+                columns[i] = *seen.entry(form).or_insert_with(|| {
+                    let slot = (order.len() - base) as u32;
+                    order.push(i);
+                    slot
+                });
+            }
+        }
+        Some(Self { order, columns, base })
+    }
+
     pub(crate) fn new(source: &NativeSource<E>) -> Option<Self> {
         // Cheap signed occurrence multiplicities can be lifted from the Main
         // basis in the row rounds. The writer only needs their base values.
@@ -1584,10 +1651,17 @@ impl NativeProjectionSplit {
             return None;
         }
         let base = short.len();
+        // Two high-limb range checks use exactly the same wide-add multiplicity.
+        // Equal affine forms project and fold identically at every challenge.
+        // Keep site indices and the counted population of each occurrence intact.
+        let mut extension_columns = HashMap::new();
         for (form, column) in columns.iter_mut().enumerate() {
             if *column & BASIS_FACTOR == 0 {
-                *column = (short.len() - base) as u32;
-                short.push(form);
+                *column = *extension_columns.entry(&source.forms[form]).or_insert_with(|| {
+                    let index = (short.len() - base) as u32;
+                    short.push(form);
+                    index
+                });
             }
         }
         Some(Self { order: short, columns, base })
@@ -2005,14 +2079,36 @@ fn auxiliary_batches(layout: &SourceLayout, sites: &[AuxiliarySite]) -> Vec<Auxi
 fn auxiliary_round_bands(
     sites: &[AuxiliarySite],
     batches: &[AuxiliaryBatch],
-) -> Vec<(Range<u32>, bool)> {
-    let mut bands: Vec<(Range<u32>, bool)> = Vec::new();
+    minus_one_prefix: usize,
+    local_forms: Option<&[Affine<E>]>,
+) -> Vec<(Range<u32>, u8)> {
+    let mut bands: Vec<(Range<u32>, u8)> = Vec::new();
     for (index, batch) in batches.iter().enumerate() {
         let first = batch.first as usize;
-        let affine = batch.count == 4
+        let affine = if matches!(batch.count, 2 | 4)
             && batch.fingerprints == 1
             && batch.count_sites == 0
-            && sites[first..first + 4].iter().all(|site| site.kind == 0);
+            && sites[first..first + batch.count as usize].iter().all(|site| site.kind == 0)
+        {
+            // Constant affine forms stay constant through every fold. Bit 7
+            // requires an independently validated XOR prefix or four exact
+            // constant numerators, never just values seen on the raw rows.
+            if batch.count == 4
+                && (first + 4 <= minus_one_prefix
+                    || local_forms.is_some_and(|forms| {
+                        sites[first..first + 4].iter().all(|site| {
+                            let form = &forms[site.offset as usize];
+                            form.terms.is_empty() && form.constant == -E::one()
+                        })
+                    }))
+            {
+                0x84
+            } else {
+                batch.count as u8
+            }
+        } else {
+            0
+        };
         if let Some((range, _)) = bands.last_mut().filter(|(_, previous)| *previous == affine) {
             range.end += 1;
         } else {
@@ -2030,7 +2126,7 @@ pub struct AuxiliaryColumns {
     pub(crate) counts: Vec<u64>,
     pub(crate) host_backing: Option<Arc<Lease>>,
     descriptors: Option<(DeviceAllocation<AuxiliarySite>, DeviceAllocation<AuxiliaryBatch>)>,
-    pub(crate) round_bands: Vec<(Range<u32>, bool)>,
+    pub(crate) round_bands: Vec<(Range<u32>, u8)>,
     pub(crate) projected: Mutex<Option<ProjectedAuxiliary>>,
 }
 
@@ -2053,7 +2149,7 @@ impl AuxiliaryColumns {
             .map(|(layout, forms)| {
                 let sites = local_auxiliary_sites(layout, forms);
                 let batches = auxiliary_batches(layout, &sites);
-                round_bands = auxiliary_round_bands(&sites, &batches);
+                round_bands = auxiliary_round_bands(&sites, &batches, 0, None);
                 Ok::<_, &'static str>((d.upload(sites)?, d.upload(batches)?))
             })
             .transpose()?;
@@ -2076,10 +2172,6 @@ pub(crate) struct ProjectedAuxiliary {
     pub(crate) stored: usize,
     pub(crate) stride: usize,
 }
-
-const XOR_ENTRIES: usize = 256 * 256 * 3;
-const XOR_PROVIDER_WIDTH: usize = 24;
-const XOR_SITES: usize = 928;
 
 pub(crate) struct XorAuxiliary {
     provider_rank: usize,
@@ -2116,7 +2208,9 @@ struct XorRecipe {
 
 impl XorRecipe {
     fn get(program: &Program<E>, widths: &[u8], inputs: Vec<[usize; 3]>) -> Option<Arc<Self>> {
+        const AFFINE_BYTE: u32 = 1 << 30;
         static RECIPES: Mutex<Vec<Arc<XorRecipe>>> = Mutex::new(Vec::new());
+
         let mut cache = RECIPES.lock().unwrap();
         if let Some(recipe) = cache
             .iter()
@@ -2136,7 +2230,6 @@ impl XorRecipe {
                 (low <= 255 && limbs[1..].iter().all(|x| x.is_zero())).then_some(BASIS_FACTOR | low)
             }
             _ => {
-                const AFFINE_BYTE: u32 = 1 << 30;
                 if let Some(&code) = recipes.get(&id) {
                     return Some(code);
                 }
@@ -2282,8 +2375,8 @@ impl XorAuxiliary {
             };
             let compression = XorCompression {
                 main: Terminal::original(main),
-                addresses: device.upload(recipe.addresses.clone())?,
-                bytes: device.upload(recipe.bytes.clone())?,
+                addresses: device.upload(&recipe.addresses)?,
+                bytes: device.upload(&recipe.bytes)?,
             };
             (
                 forms[2 * XOR_SITES..].iter().collect(),
@@ -2318,6 +2411,7 @@ impl XorAuxiliary {
                 false,
                 None,
                 Some((witness, base)),
+                None,
             )
             .map(Some)
     }
@@ -2342,9 +2436,17 @@ impl Terminal<'_> {
         rows: RowSources<'_, F, crate::device::CudaResident>,
         resident_bytes: usize,
     ) -> Result<AuxiliaryColumns, &'static str> {
+        // Only the writer uses this map. Later rounds still consume the
+        // original affine forms and the folded basis, without retaining tiles.
+        let split =
+            if layout.fingerprints() == 1 { NativeProjectionSplit::local(forms) } else { None };
+        let count = split.as_ref().map_or(forms.len(), |p| p.order.len());
         let projection = Projection::compile(
             self,
-            forms.iter().map(|form| (form.constant, form.terms.as_slice())),
+            (0..count).map(|i| {
+                let form = &forms[split.as_ref().map_or(i, |p| p.order[i])];
+                (form.constant, form.terms.as_slice())
+            }),
             |v| rows.extent(v),
         )?;
         let sites = local_auxiliary_sites(layout, forms.len());
@@ -2356,8 +2458,9 @@ impl Terminal<'_> {
             |var| self.packed_column(rows, var),
             resident_bytes,
             false,
+            split,
             None,
-            None,
+            Some(forms),
         )
     }
 
@@ -2408,6 +2511,7 @@ impl Terminal<'_> {
             retain,
             split,
             None,
+            None,
         )
     }
 
@@ -2422,6 +2526,7 @@ impl Terminal<'_> {
         retain_projection: bool,
         split: Option<NativeProjectionSplit>,
         xor: Option<(XorAuxiliaryRows<'_>, usize)>,
+        local_forms: Option<&[Affine<E>]>,
     ) -> Result<AuxiliaryColumns, &'static str> {
         let height = 1 << layout.log_height;
         let width = layout.width();
@@ -2429,8 +2534,17 @@ impl Terminal<'_> {
             xor.as_ref().map_or_else(|| projection.bounds(height).1, |(xor, _)| xor.stored);
         let padding = height - stored;
         let batches = auxiliary_batches(layout, &plan);
-        let round_bands = auxiliary_round_bands(&plan, &batches);
+        // XorAuxiliary::write checks both the constant and empty term list
+        // before constructing a compression recipe. Provider rows are distinct.
+        let minus_one_prefix =
+            if xor.as_ref().is_some_and(|(x, _)| x.compression.is_some()) { XOR_SITES } else { 0 };
+        let round_bands = auxiliary_round_bands(&plan, &batches, minus_one_prefix, local_forms);
         let colors = batches.iter().map(|b| b.fingerprints as usize).max().unwrap();
+        let plain = colors == 1
+            && plan.iter().all(|site| site.kind == 0)
+            && batches.iter().all(|batch| {
+                batch.fingerprints == 1 && batch.count_sites == 0 && (1..=4).contains(&batch.count)
+            });
         let plan_len = plan.len();
         let count_words = if batches.iter().any(|b| b.count_sites != 0) { plan_len } else { 0 };
         let sites = self.upload(plan)?;
@@ -2630,6 +2744,7 @@ impl Terminal<'_> {
                         device_batches.as_ptr(),
                         width as u32,
                         colors as u32,
+                        u32::from(plain),
                         len as u32,
                         padding,
                         output.stride as u32,
@@ -3309,8 +3424,9 @@ impl Terminal<'_> {
                 continue;
             }
             let original = Self::original(rows);
-            let requests =
-                self.upload(cells.iter().map(|&(row, col)| [row as u32, col as u32]).collect())?;
+            let requests = self.upload(
+                cells.iter().map(|&(row, col)| [row as u32, col as u32]).collect::<Vec<_>>(),
+            )?;
             let out = self.alloc::<F>(cells.len())?;
             cuda_check(unsafe {
                 terminal_read_cells_cuda(

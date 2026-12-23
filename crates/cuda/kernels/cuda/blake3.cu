@@ -2,6 +2,8 @@
 #include "blake3.cuh"
 
 namespace {
+constexpr unsigned RESIDENT_ROWS = 1u << 24;
+
 template<unsigned MaxLevels>
 __device__ __forceinline__ void finish_tree_reg(
     uint32_t *cv, uint64_t left_chunks,
@@ -238,12 +240,66 @@ extern "C" cudaError_t blake3_absorb_rows(uint32_t *chaining, uint32_t *pending,
     return cudaGetLastError();
 }
 
+// Resident CpuFull and auxiliary rows occupy complete BLAKE3 blocks in a single chunk.
+// Only the chaining value crosses tile boundaries.
+template<bool Last, bool FoldBottom>
+__global__ void cpu_full_blocks(uint32_t *chaining, const field::Field *tile,
+    uint32_t *digests, unsigned first, unsigned width, unsigned stride,
+    blake3::Key key, blake3::Key node_key) {
+    const size_t row = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint32_t cv[8];
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i)
+        cv[i] = first ? chaining[size_t(i) * RESIDENT_ROWS + row] : key.words[i];
+
+    for (unsigned pos = 0; pos < width; pos += 16) {
+        uint32_t m[16];
+#pragma unroll
+        for (unsigned i = 0; i < 16; ++i)
+            m[i] = tile[size_t(pos + i) * RESIDENT_ROWS + row].to_u32();
+        unsigned flags = blake3::MATERIAL;
+        if (first + pos == 0) flags |= blake3::START;
+        if (Last && pos + 16 == width) flags |= blake3::END | blake3::ROOT;
+        blake3::compress(cv, m, 0, 64, flags);
+    }
+
+    if constexpr (Last) {
+        emit_digest<FoldBottom>(cv, digests, row, stride, node_key);
+    } else {
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) chaining[size_t(i) * RESIDENT_ROWS + row] = cv[i];
+    }
+}
+
+extern "C" cudaError_t blake3_cpu_full(uint32_t *chaining, const field::Field *tile,
+    uint32_t *digests, unsigned first, unsigned width, unsigned total, unsigned stride,
+    blake3::Key key, bool fold, blake3::Key node_key, cudaStream_t stream) {
+    constexpr unsigned threads = 256;
+    constexpr unsigned blocks = RESIDENT_ROWS / threads;
+
+    if (total > 256 || width == 0 || first >= total || width > total - first ||
+        ((first | width | total) & 15) != 0)
+        return cudaErrorInvalidValue;
+
+    if (first + width < total)
+        cpu_full_blocks<false, false><<<blocks, threads, 0, stream>>>(
+            chaining, tile, digests, first, width, stride, key, node_key);
+    else if (fold)
+        cpu_full_blocks<true, true><<<blocks, threads, 0, stream>>>(
+            chaining, tile, digests, first, width, stride, key, node_key);
+    else
+        cpu_full_blocks<true, false><<<blocks, threads, 0, stream>>>(
+            chaining, tile, digests, first, width, stride, key, node_key);
+    return cudaGetLastError();
+}
+
 __global__ void blake3_node_kernel(uint32_t *hashes, unsigned stride, unsigned log_next,
     unsigned levels, bool inject, blake3::Key key) {
+    constexpr unsigned flags = blake3::MATERIAL | blake3::START | blake3::END | blake3::ROOT;
+
     const size_t row = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t rows = size_t(1) << log_next;
     uint32_t cv[8] = {};
-    constexpr unsigned flags = blake3::MATERIAL | blake3::START | blake3::END | blake3::ROOT;
     if (row < rows) {
         uint32_t *output = hashes + rows + row;
         const uint32_t *left = inject ? output : hashes + 2 * (rows + row);

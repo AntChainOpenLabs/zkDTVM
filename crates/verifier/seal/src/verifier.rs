@@ -100,6 +100,18 @@ impl Verifier {
         self.catalog.verify_receipt(key, receipt.borrowed(), None)
     }
 
+    /// Require a receipt and authenticate its Seal and borrowed public output.
+    pub fn verify_receipt_bytes<'a>(
+        &self,
+        key: &SealKey,
+        bytes: &'a [u8],
+    ) -> Result<(VerifiedSeal, &'a [u8]), VerifyError> {
+        let (receipt, _) = crate::SealReceiptRef::checked(bytes)?;
+        let public = receipt.public;
+        let seal = self.catalog.verify_receipt(key, receipt, None)?;
+        Ok((seal, public))
+    }
+
     /// Authenticate either a bare Seal or a receipt, including any public output in the receipt.
     pub fn verify_statement(
         &self,

@@ -634,23 +634,15 @@ pub fn compile<F: Field + QuinticExtendable>(
         if d.row_degree > 1 || m.row_degree > 1 {
             return Err("terminal lookup inputs must be affine in original rows");
         }
-        let is_request_byte = symbolic.native_lookup_keys
-            && SymbolicAirBuilder::is_request_byte(&symbolic.precomputed_lc_output[i]);
-        let request_byte_mask = if is_request_byte {
-            if let Some(RetainedColumn::ByteLookup(mask)) = symbolic.retained_columns.get(i) {
-                if *mask == 0 || (*mask & !crate::schema::range::ALL_BYTE_DEMAND_MASK) != 0 {
-                    return Err("invalid explicit request byte opcode mask");
-                }
-                *mask
-            } else {
-                SymbolicAirBuilder::request_byte_mask(&symbolic.precomputed_lc_output[i])
-            }
-        } else {
-            if matches!(symbolic.retained_columns.get(i), Some(RetainedColumn::ByteLookup(_))) {
-                return Err("explicit byte lookup opcodes attached to non-request-byte lookup");
-            }
-            0
-        };
+        let request_byte_mask = SymbolicAirBuilder::request_byte_mask(
+            &symbolic.precomputed_lc_output[i],
+            symbolic.native_lookup_keys,
+            match symbolic.retained_columns.get(i) {
+                Some(RetainedColumn::ByteLookup(mask)) => Some(*mask),
+                _ => None,
+            },
+        )?;
+        let is_request_byte = request_byte_mask != 0;
         let (mask, selectors) = match symbolic.retained_columns.get(i) {
             Some(RetainedColumn::RequestLookup(0, _)) => {
                 return Err("request lookup relation must be constant or registered");

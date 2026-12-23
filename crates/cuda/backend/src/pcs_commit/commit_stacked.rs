@@ -412,7 +412,7 @@ mod bounded_tests {
                 let points = [0usize, 3, (1 << (stack_log + 4)) - 1, 3];
                 let rows = source.query_rows(&points, &stream, &pool).unwrap();
                 let paths = cuda_kernels::ops::iopp::get_merkle_paths(
-                    &[&tree],
+                    &tree,
                     (stack_log + 4) as u32,
                     &points.map(|q| q as u32),
                     &stream,
@@ -423,7 +423,7 @@ mod bounded_tests {
                 let mmcs =
                     prover_core::protocol::SealValMmcs::new(Default::default(), Default::default());
                 for (i, &point) in points.iter().enumerate() {
-                    let path = paths[i][0]
+                    let path = paths[i]
                         .iter()
                         .map(|&words| prover_core::protocol::blake3::bytes(words))
                         .collect::<Vec<_>>();

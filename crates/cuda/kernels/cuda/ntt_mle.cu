@@ -1,11 +1,16 @@
 #include "field.cuh"
 #include "memory.cuh"
 #include "open/compact.cuh"
+#include <type_traits>
 #include <utility>
+
 using field::Field;
 
 static constexpr unsigned OMEGA_LOG_ORDER = Field::get_two_adicity();
 static constexpr unsigned LOG_WARP = 5;
+static constexpr unsigned CPU_FULL_LOG_ROWS = 22;
+static constexpr unsigned CPU_FULL_LOG_BLOWUP = 2;
+static constexpr unsigned CPU_FULL_ENCODED_LOG_ROWS = CPU_FULL_LOG_ROWS + CPU_FULL_LOG_BLOWUP;
 static constexpr unsigned FIRST_10_SHARED_MEM_SIZE = sizeof(Field) * 2 * 32 * 16 * 16;
 
 // Source-specific projection is local; all butterfly arithmetic is shared.
@@ -23,6 +28,11 @@ struct CompactNttRead
     const CompactColumn *columns;
     DEVICE_FORCEINLINE Field at(unsigned column, unsigned row) const { return columns[column].at(row); }
 };
+
+// The 16 suffixes of a full CPU column group read adjacent words from
+// the same eight packed planes. Schedule them together for L2 reuse.
+struct CpuFullNttRead : CompactNttRead {};
+struct SelectedNttRead : CompactNttRead {};
 
 // Prefix arithmetic is unchanged. Only completed output coordinates are packed.
 struct NttWrite
@@ -66,7 +76,7 @@ DEVICE_FORCEINLINE Field get_twiddle(unsigned branch, unsigned stage, unsigned p
     return memory::load_g(device_twiddles + (branch << (stage - 1)) + pair);
 }
 
-template <unsigned LOG_WARP_PER_BLOCK, unsigned LOG_VALS_PER_THREAD>
+template <unsigned LOG_WARP_PER_BLOCK, unsigned LOG_VALS_PER_THREAD, bool CpuFull = false>
 __global__ void ntt_opt_final_block_warp(Field *inout, const unsigned log_n, unsigned log_blow_up,
                                          const unsigned *groups, size_t column_stride,
                                          unsigned branch);
@@ -147,7 +157,12 @@ EXTERN cudaError_t ntt_set_up()
     RETURN_IF_CUDA_ERROR((set_ntt_opt_final_block_warp_smem_attr<3, 4>()));
     RETURN_IF_CUDA_ERROR((set_ntt_opt_final_block_warp_smem_attr<4, 4>()));
     RETURN_IF_CUDA_ERROR((set_ntt_opt_final_block_warp_smem_attr<4, 5>()));
+    RETURN_IF_CUDA_ERROR(cudaFuncSetAttribute(ntt_opt_final_block_warp<4, 5, true>,
+                                              cudaFuncAttributePreferredSharedMemoryCarveout,
+                                              cudaSharedmemCarveoutMaxShared));
     RETURN_IF_CUDA_ERROR(set_ntt_first_ten_attrs(std::make_integer_sequence<unsigned, 11>{}));
+    RETURN_IF_CUDA_ERROR((set_ntt_opt_first_10_block_smem_attr<2, CpuFullNttRead>()));
+    RETURN_IF_CUDA_ERROR((set_ntt_opt_first_10_block_smem_attr<2, SelectedNttRead>()));
 
     Field *twiddles = nullptr;
     RETURN_IF_CUDA_ERROR(cudaMalloc(&twiddles, sizeof(Field) << (OMEGA_LOG_ORDER - 1)));
@@ -348,14 +363,16 @@ __global__ __launch_bounds__(1024, 1) void ntt_opt_first_10_block(Read input, Nt
                                                                   unsigned branch)
 {
     constexpr unsigned LOG_VALS_PER_THREAD = 5;
-    const unsigned log_n_blow_up = log_n + LOG_BLOW_UP;
     constexpr unsigned min_stage = 1;
     constexpr unsigned middle_stage = min_stage + LOG_VALS_PER_THREAD;
     constexpr unsigned max_stage = middle_stage + LOG_VALS_PER_THREAD - 1;
-    const unsigned min_stride = 1 << (log_n_blow_up - max_stage);
+    constexpr bool selected = std::is_same_v<Read, SelectedNttRead>;
+    constexpr bool column_in_x = selected || std::is_same_v<Read, CpuFullNttRead>;
 
-    const unsigned ntt_idx = blockIdx.z;
-    const unsigned block_index_x = blockIdx.x;
+    const unsigned log_n_blow_up = log_n + LOG_BLOW_UP;
+    const unsigned min_stride = 1 << (log_n_blow_up - max_stage);
+    const unsigned ntt_idx = column_in_x ? blockIdx.x : blockIdx.z;
+    const unsigned block_index_x = column_in_x ? blockIdx.z : blockIdx.x;
     const unsigned warp_idx_in_block = threadIdx.y;
     const unsigned thread_idx_in_warp = threadIdx.x;
 
@@ -447,6 +464,16 @@ __global__ __launch_bounds__(1024, 1) void ntt_opt_first_10_block(Read input, Nt
             vals[var_index] =
                 smem[thread_idx_in_warp + var_index * 32 + (warp_idx_in_block - 16) * 32 * 16 + 32 * 16 * 16];
 
+    // After the last block barrier each warp owns 32 consecutive groups.
+    // All lanes use the same group map, with distinct low suffix bits.
+    unsigned lane_slot = 0, selected_mask = 0;
+    if constexpr (selected)
+    {
+        lane_slot = output.slots[warp_idx_in_block * 32 + thread_idx_in_warp];
+        selected_mask = __ballot_sync(0xffffffffu, lane_slot != 0xffffffffu);
+        if (!selected_mask)
+            return;
+    }
     offset = warp_idx_in_block * (min_stride << LOG_VALS_PER_THREAD) + thread_idx_in_warp;
 #pragma unroll
     for (unsigned stage = middle_stage; stage <= max_stage; stage++)
@@ -461,6 +488,15 @@ __global__ __launch_bounds__(1024, 1) void ntt_opt_first_10_block(Read input, Nt
             const unsigned inner_pair_idx = gid >> log_inner_stride_size;
             const unsigned inner_left_idx = inner_group_idx + (inner_pair_idx << (log_inner_stride_size + 1));
             const unsigned inner_right_idx = inner_left_idx + (1 << log_inner_stride_size);
+            if constexpr (selected)
+            {
+                // The final two stages are independent within groups of
+                // four and two outputs respectively. Skip only dead subtrees.
+                if (stage == max_stage - 1 && !(selected_mask & (15u << (4 * inner_pair_idx))))
+                    continue;
+                if (stage == max_stage && !(selected_mask & (3u << (2 * inner_pair_idx))))
+                    continue;
+            }
             const unsigned outer_pair_idx = (block_start + offset) >> (1 + log_n_blow_up - stage);
             const Field twiddle = get_twiddle(branch, stage, outer_pair_idx + inner_pair_idx) *
                                   (vals[inner_right_idx] - vals[inner_left_idx]);
@@ -470,7 +506,37 @@ __global__ __launch_bounds__(1024, 1) void ntt_opt_first_10_block(Read input, Nt
             vals[inner_right_idx] = diff;
         }
     }
-    output.store<LOG_VALS_PER_THREAD>(ntt_idx, block_start + offset, min_stride, vals);
+    if constexpr (selected)
+    {
+        Field *out = output.values + size_t(ntt_idx) * output.column_stride;
+#pragma unroll
+        for (unsigned i = 0; i < 32; ++i)
+        {
+            if (!(selected_mask & (1u << i)))
+                continue;
+            const unsigned slot = __shfl_sync(0xffffffffu, lane_slot, i);
+            memory::store_cg(out + slot * min_stride + block_start + thread_idx_in_warp, vals[i]);
+        }
+    }
+    else
+    {
+        output.store<LOG_VALS_PER_THREAD>(ntt_idx, block_start + offset, min_stride, vals);
+    }
+}
+
+EXTERN cudaError_t ntt_cpu_full_group(const CompactColumn *columns, Field *output, cudaStream_t stream)
+{
+    constexpr size_t column_stride = size_t(1) << CPU_FULL_ENCODED_LOG_ROWS;
+    constexpr unsigned bytes = ntt_opt_final_block_warp_smem_bytes<4, 5>();
+    const CpuFullNttRead input{{columns}};
+    const NttWrite writer{output, column_stride, nullptr, CPU_FULL_ENCODED_LOG_ROWS - 10};
+    ntt_opt_first_10_block<CPU_FULL_LOG_BLOWUP>
+        <<<dim3(16, 1, 512), dim3(32, 32), FIRST_10_SHARED_MEM_SIZE, stream>>>(input, writer, CPU_FULL_LOG_ROWS, 0);
+    RETURN_IF_CUDA_ERROR(cudaGetLastError());
+
+    ntt_opt_final_block_warp<4, 5, true><<<dim3(1024, 1, 16), dim3(32, 16), bytes, stream>>>(
+        output, CPU_FULL_LOG_ROWS, CPU_FULL_LOG_BLOWUP, nullptr, column_stride, 0);
+    return cudaGetLastError();
 }
 
 template <class Read>
@@ -587,6 +653,17 @@ EXTERN cudaError_t ntt_compact_first_stage(const CompactColumn *columns, Field *
         return ntt_first_small<4>(input, NttWrite{output, column_stride, slots, suffix_bits}, log_blow_up,
                                   log_n, num_poly, branch, stream);
     case 10:
+        // Packed groups only. The low suffix is exactly the final-stage stride.
+        if (slots && log_blow_up == 2 && log_n >= 20 && log_n <= 22 && num_poly >= 8 &&
+            suffix_bits == log_n + log_blow_up - 10)
+        {
+            const dim3 grid{num_poly, 1, 1u << (log_n - 13)};
+            const SelectedNttRead input{{columns}};
+            const NttWrite writer{output, column_stride, slots, suffix_bits};
+            ntt_opt_first_10_block<2><<<grid, dim3(32, 32), FIRST_10_SHARED_MEM_SIZE, stream>>>(
+                input, writer, log_n, branch);
+            return cudaGetLastError();
+        }
         return ntt_first_ten(input, NttWrite{output, column_stride, slots, suffix_bits}, log_blow_up, log_n,
                              num_poly, branch, stream);
     default:
@@ -706,35 +783,42 @@ static cudaError_t launch_final_warp(Field *inout, unsigned log_n, unsigned log_
         <<<grid, block, 0, stream>>>(inout, log_n, log_blow_up, groups, n, column_stride, branch);
     return cudaGetLastError();
 }
-EXTERN cudaError_t ntt_opt_final_7_stage(Field *inout, unsigned log_n, unsigned log_blow_up,
-                                         unsigned num_poly, unsigned branch, cudaStream_t stream)
-{
-    return launch_final_warp<2>(inout, log_n, log_blow_up, num_poly, nullptr, 0,
-                                size_t(1) << (log_n + log_blow_up), branch, stream);
-}
-EXTERN cudaError_t ntt_opt_final_8_stage(Field *inout, unsigned log_n, unsigned log_blow_up,
-                                         unsigned num_poly, unsigned branch, cudaStream_t stream)
-{
-    return launch_final_warp<3>(inout, log_n, log_blow_up, num_poly, nullptr, 0,
-                                size_t(1) << (log_n + log_blow_up), branch, stream);
-}
 
-template <unsigned LOG_WARP_PER_BLOCK, unsigned LOG_VALS_PER_THREAD>
+template <unsigned LOG_WARP_PER_BLOCK, unsigned LOG_VALS_PER_THREAD, bool CpuFull>
 __global__ void ntt_opt_final_block_warp(Field *inout, const unsigned log_n, unsigned log_blow_up,
                                          const unsigned *groups, size_t column_stride,
                                          unsigned branch)
 {
-    const unsigned log_n_blowup = log_n + log_blow_up;
+    // A band of 64 adjacent blocks shares its twiddles across all 16
+    // columns. The permutation covers each (column, block) exactly once.
+    static_assert(!CpuFull || (LOG_WARP_PER_BLOCK == 4 && LOG_VALS_PER_THREAD == 5));
+    constexpr unsigned band_bits = 6;
+    constexpr unsigned band_mask = (1u << band_bits) - 1;
     constexpr unsigned num_stage = LOG_VALS_PER_THREAD + LOG_WARP + LOG_WARP_PER_BLOCK;
+
+    unsigned column, slot;
+    if constexpr (CpuFull)
+    {
+        column = blockIdx.x >> band_bits;
+        slot = (blockIdx.z << band_bits) | (blockIdx.x & band_mask);
+        column_stride = size_t(1) << CPU_FULL_ENCODED_LOG_ROWS;
+        branch = 0;
+    }
+    else
+    {
+        const bool column_in_x = groups && gridDim.y > 1;
+        column = column_in_x ? blockIdx.x : blockIdx.z;
+        slot = column_in_x ? blockIdx.y : blockIdx.x;
+    }
+    const unsigned log_n_blowup = CpuFull ? CPU_FULL_ENCODED_LOG_ROWS : log_n + log_blow_up;
     const unsigned min_stage = log_n_blowup - num_stage + 1;
-    const unsigned ntt_idx = blockIdx.z;
     const unsigned warp_idx_in_block = threadIdx.y;
     const unsigned thread_idx_in_warp = threadIdx.x;
 
-    const Field *input_ntt_start = inout + size_t(ntt_idx) * column_stride;
-    const unsigned block_index_y = groups ? groups[blockIdx.x] : blockIdx.x;
+    const Field *input_ntt_start = inout + size_t(column) * column_stride;
+    const unsigned block_index_y = !CpuFull && groups ? groups[slot] : slot;
     const unsigned block_start = (block_index_y << (LOG_WARP + LOG_VALS_PER_THREAD + LOG_WARP_PER_BLOCK));
-    const unsigned storage_block_start = blockIdx.x << num_stage;
+    const unsigned storage_block_start = slot << num_stage;
 
     extern __shared__ Field smem[];
     Field vals[1 << LOG_VALS_PER_THREAD];
@@ -854,8 +938,8 @@ __global__ void ntt_opt_final_block_warp(Field *inout, const unsigned log_n, uns
         }
     }
 
-    Field *output_ntt_start = inout + size_t(ntt_idx) * column_stride;
-    warp_start = ((blockDim.y * blockIdx.x + threadIdx.y) << log_vals_per_warp) + thread_idx_in_warp * 2;
+    Field *output_ntt_start = inout + size_t(column) * column_stride;
+    warp_start = ((blockDim.y * slot + threadIdx.y) << log_vals_per_warp) + thread_idx_in_warp * 2;
     uint64_t *src = reinterpret_cast<uint64_t *>(vals);
     uint64_t *dst = reinterpret_cast<uint64_t *>(output_ntt_start + warp_start);
 
@@ -874,29 +958,12 @@ static cudaError_t launch_final_block(Field *inout, unsigned log_n, unsigned log
         return cudaErrorInvalidValue;
     const dim3 block{32, 1u << LOG_WARPS, 1};
     const unsigned n = groups ? count : 1u << (total_log - LOG_WARP - LOG_VALUES - LOG_WARPS);
-    const dim3 grid{n, 1, num_poly};
+    const dim3 grid = groups && num_poly >= 8 && n > 1 && n <= 256
+        ? dim3(num_poly, n, 1) : dim3(n, 1, num_poly);
     constexpr unsigned bytes = ntt_opt_final_block_warp_smem_bytes<LOG_WARPS, LOG_VALUES>();
     ntt_opt_final_block_warp<LOG_WARPS, LOG_VALUES>
         <<<grid, block, bytes, stream>>>(inout, log_n, log_blow_up, groups, column_stride, branch);
     return cudaGetLastError();
-}
-EXTERN cudaError_t ntt_opt_final_12_stage(Field *inout, unsigned log_n, unsigned log_blow_up,
-                                          unsigned num_poly, unsigned branch, cudaStream_t stream)
-{
-    return launch_final_block<3, 4>(inout, log_n, log_blow_up, num_poly, nullptr, 0,
-                                    size_t(1) << (log_n + log_blow_up), branch, stream);
-}
-EXTERN cudaError_t ntt_opt_final_13_stage(Field *inout, unsigned log_n, unsigned log_blow_up,
-                                          unsigned num_poly, unsigned branch, cudaStream_t stream)
-{
-    return launch_final_block<4, 4>(inout, log_n, log_blow_up, num_poly, nullptr, 0,
-                                    size_t(1) << (log_n + log_blow_up), branch, stream);
-}
-EXTERN cudaError_t ntt_opt_final_14_stage(Field *inout, unsigned log_n, unsigned log_blow_up,
-                                          unsigned num_poly, unsigned branch, cudaStream_t stream)
-{
-    return launch_final_block<4, 5>(inout, log_n, log_blow_up, num_poly, nullptr, 0,
-                                    size_t(1) << (log_n + log_blow_up), branch, stream);
 }
 EXTERN cudaError_t ntt_opt_final_selected(Field *inout, unsigned log_n, unsigned log_blow_up,
                                           unsigned num_poly, unsigned stages, const unsigned *groups,

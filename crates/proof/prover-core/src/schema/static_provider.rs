@@ -1,4 +1,5 @@
 //! Immutable application dictionaries and their independently rooted preprocessing.
+
 use crate::{
     protocol::{
         hash::{BlakePurpose, ByteDigest},
@@ -17,9 +18,8 @@ use serde::{Deserialize, Serialize};
 
 const VERSION: u16 = 1;
 
-// Program Prep begins with is_real and the ROM fetch tag.
+// The real-row flag and ROM selector precede the instruction index and target/opcode.
 pub const PROGRAM_ROM_PC_COLUMN: usize = 2;
-pub const PROGRAM_ROM_TARGET_COLUMN: usize = 3;
 
 /// Both immutable catalogs belong to application setup, before private input.
 /// Their dynamic multiplicity columns live only in bounded Boundary members.
@@ -35,10 +35,12 @@ impl CatalogKind {
             Self::Image => 1,
         }
     }
+
+    /// Number of preprocessed columns in one dictionary row.
     pub const fn width(self) -> usize {
         match self {
-            Self::Program => 47,
-            Self::Image => 8,
+            Self::Program => 51,
+            Self::Image => 12,
         }
     }
 }

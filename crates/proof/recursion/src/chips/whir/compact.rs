@@ -362,7 +362,7 @@ impl PreparedInputPath {
     }
 }
 
-pub(crate) struct OriginalCompactSource {
+pub(crate) struct OriginalCompactSource<'a> {
     pub prepared_inputs: Option<PreparedInputPaths>,
     pub num_queries: usize,
     pub query_bits: usize,
@@ -372,22 +372,22 @@ pub(crate) struct OriginalCompactSource {
     pub opening: std::sync::Arc<ChildOpeningProof>,
     pub original_point: Vec<EF>,
     /// Physical root slot, then active source position, then original column.
-    pub values: Vec<Vec<Vec<EF>>>,
+    pub values: &'a [Vec<Vec<EF>>],
     pub opened_eval_publications: Vec<crate::dsl::system::RecursionWhirOpenedEvalPublication>,
 }
 
 pub(crate) fn materialize_original(
     p: &mut crate::dsl::system::RecursionProofRecord,
-    source: OriginalCompactSource,
+    source: OriginalCompactSource<'_>,
 ) -> Result<(), WhirRecordError> {
     use RecursionTranscriptEventKind as Kind;
     let proof_idx = p.proof_idx;
     let inventory = source.inventory;
     let proof = source.opening.as_ref();
-    admit_compact_proof(proof, &inventory, source.num_queries)?;
+    let schedule = inventory.transcript(source.num_queries);
+    admit_compact_proof(proof, &inventory, source.num_queries, &schedule)?;
     // Materialization preserves the finalized statement generation.
     let events = &p.transcript.events;
-    let schedule = inventory.transcript(source.num_queries);
     let base = source.transcript_start;
     let rho = (0..inventory.layouts[0].geometry().prefix_bits())
         .map(|i| {
@@ -409,7 +409,7 @@ pub(crate) fn materialize_original(
         },
         &inventory.layouts.iter().map(|l| l.source_dimensions()).collect::<Vec<_>>(),
         &air_point,
-        &source.values,
+        source.values,
         rho,
         batch_point,
     )
@@ -769,7 +769,7 @@ pub(crate) fn produce_original_compact_transcript(
     grinding_bits_query: usize,
 ) -> Result<(), String> {
     let events = inventory.transcript(num_queries);
-    admit_compact_proof(proof, inventory, num_queries)
+    admit_compact_proof(proof, inventory, num_queries, &events)
         .map_err(|e| format!("Core PCS shape: {e:?}"))?;
     for batch in values {
         for source in batch {
@@ -824,13 +824,13 @@ pub(crate) fn produce_original_compact_transcript(
     Ok(())
 }
 
-pub(crate) fn admit_compact_proof(
+fn admit_compact_proof(
     proof: &ChildOpeningProof,
     inventory: &CompactInventory,
     queries: usize,
+    events: &CompactTranscriptLayout,
 ) -> Result<(), WhirRecordError> {
     let invalid = |relation| WhirRecordError::InvalidCompactProof { relation };
-    let events = inventory.transcript(queries);
     let input = proof
         .query_openings
         .pruned

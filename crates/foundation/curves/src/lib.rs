@@ -66,15 +66,21 @@ impl<E: EllipticCurveParameters> AffinePoint<E> {
     pub fn to_words_le(&self) -> Vec<u32> {
         let num_words = <E::BaseField as FieldParameters>::WordsCurvePoint::LEN;
         let mut words = vec![0; num_words];
-        let (x_words, y_words) = words.split_at_mut(num_words / 2);
-        // The fixed-width encoding retains the low words.
-        for (out, word) in x_words.iter_mut().zip(self.x.iter_u32_digits()) {
-            *out = word;
-        }
-        for (out, word) in y_words.iter_mut().zip(self.y.iter_u32_digits()) {
-            *out = word;
-        }
+        self.write_words_le(&mut words);
         words
+    }
+
+    /// Overwrite both coordinates, including zero padding, in a fixed-width point.
+    pub fn write_words_le(&self, words: &mut [u32]) {
+        let width = <E::BaseField as FieldParameters>::WordsCurvePoint::LEN;
+        assert_eq!(words.len(), width);
+        let (x, y) = words.split_at_mut(width / 2);
+        for (out, value) in [(x, &self.x), (y, &self.y)] {
+            let mut digits = value.iter_u32_digits();
+            for word in out {
+                *word = digits.next().unwrap_or(0);
+            }
+        }
     }
 }
 

@@ -35,5 +35,9 @@ name = "zkdtvm"
 path = "src/main.rs"
 doc = false
 
+[[test]]
+name = "guest"
+required-features = ["cpu"]
+
 [lints]
 workspace = true

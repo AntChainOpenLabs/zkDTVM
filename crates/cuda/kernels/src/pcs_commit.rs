@@ -10,13 +10,12 @@ use crate::{
         memory_pool::CudaMemPool,
         stream::CudaStream,
     },
-    matrix::DeviceMatrixRef,
 };
 
 pub const COMPACT_PARK_BOTTOM_LAYERS: usize = 5;
 
 pub(crate) struct OwnedLeafMatrix<T: Sized + Debug + Clone + Send + Sync + Default + Copy> {
-    allocation: DeviceAllocation<T>,
+    pub(crate) allocation: DeviceAllocation<T>,
     pub(crate) log_n: usize,
     pub(crate) num_poly: usize,
 }
@@ -73,14 +72,6 @@ impl<T: Sized + Debug + Clone + Send + Sync + Default + Copy> MerkleTree<T> {
 
     pub(crate) fn leaf_matrix(&self) -> Option<&OwnedLeafMatrix<T>> {
         self.leaf_matrix.as_ref()
-    }
-
-    pub(crate) fn leaf_matrix_ref(&self) -> Option<DeviceMatrixRef<T>> {
-        self.leaf_matrix().map(|matrix| DeviceMatrixRef {
-            ptr: matrix.allocation.as_mut_ptr(),
-            log_n: matrix.log_n,
-            num_poly: matrix.num_poly,
-        })
     }
 
     pub fn has_device_storage(&self) -> bool {

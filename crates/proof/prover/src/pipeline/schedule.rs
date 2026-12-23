@@ -51,7 +51,10 @@ impl TimelineSimulator {
             }
             assigned[0].max(assigned[1])
         };
-        order.sort_by(|&left, &right| native_ready(left).total_cmp(&native_ready(right)));
+        if regions.len() > 1 {
+            let ready = (0..regions.len()).map(native_ready).collect::<Vec<_>>();
+            order.sort_unstable_by(|&a, &b| ready[a].total_cmp(&ready[b]).then(a.cmp(&b)));
+        }
         order
     }
 
@@ -81,7 +84,7 @@ impl TimelineSimulator {
         folds: &[(Range<usize>, StageCost)],
         dispatch: &[usize],
         apex: Option<StageCost>,
-        seal: Option<StageCost>,
+        seal: StageCost,
     ) -> f64 {
         let workers = self.topology.worker_count;
         let mut devices = [None; 2];
@@ -223,12 +226,8 @@ impl TimelineSimulator {
         } else {
             Publication { body: first_body.unwrap_or(child_time), opening: child_time }
         };
-        if let Some(cost) = seal {
-            read_parent(terminal.body, terminal.opening, cost, self.topology.streaming_seal)
-                + execution(cost, self.topology.cooperative_stage)
-        } else {
-            terminal.opening
-        }
+        read_parent(terminal.body, terminal.opening, seal, self.topology.streaming_seal)
+            + execution(seal, self.topology.cooperative_stage)
     }
 }
 

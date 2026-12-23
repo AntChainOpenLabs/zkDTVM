@@ -1,5 +1,6 @@
-//! Physical identities reconstructed from the same native roots and registry
-//! geometry consumed by the complete verifier.
+//! Reconstruct physical packet identities from the roots and registry geometry
+//! used by the verifier.
+
 use super::{
     alu::{AluKeys, AluPacket},
     byte::ByteKeys,
@@ -10,7 +11,7 @@ use super::{
     numeric::NumericKeys,
     packing,
     static_keys::{StaticCatalog, StaticKeys},
-    unit::NativeCommitFacts,
+    unit::{Forecast, NativeCommitFacts, Unit},
     window::Program,
 };
 use crate::backend::CoreBackend;
@@ -26,14 +27,13 @@ use prover_core::{
     schema::manifest::{physical, profile::Profile, tree::Digest, MemberDescription},
     AirSet,
 };
-use rv32::witness::Rv32DeviceWitness;
+use rv64::witness::DeviceWitness;
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CommitPass {
     Manifest,
-    /// Commit once during manifest assembly and retain the parked Main commitment + trace
-    /// through proving, eliminating redundant tracegen and Main re-commit after challenges.
+    /// Reuse the manifest's Main commitment and trace after sampling challenges.
     Retain,
     Proof,
 }
@@ -90,7 +90,7 @@ fn descriptor<A: AirSchema<F>>(
     ))
 }
 
-/// One finite profile registry prepared before the request exists.
+/// Keys for a numeric or hash profile.
 pub enum ComputationKeys<P = prover_core::engine::proof::ProvingKey<HartSuite>> {
     Numeric(NumericKeys<P>),
     Hash(HashKeys<P>),
@@ -110,17 +110,18 @@ impl ComputationKeys {
         &self,
         packet: &packing::Packet,
         backend: &B,
-        device_bytes: Option<&<B::Witness as Rv32DeviceWitness>::ByteCounts>,
+        pass: CommitPass,
+        device_bytes: Option<&<B::Witness as DeviceWitness>::ByteCounts>,
     ) -> Result<super::unit::MainRows<B>, &'static str> {
         match self {
-            Self::Numeric(k) => k.main_rows(packet, backend, device_bytes),
-            Self::Hash(k) => k.main_rows(packet, backend, device_bytes),
+            Self::Numeric(k) => k.main_rows(packet, backend, pass, device_bytes),
+            Self::Hash(k) => k.main_rows(packet, backend, pass, device_bytes),
         }
     }
 }
 
 pub struct ProverFacts {
-    pub pools: packing::Packer,
+    pub geometry: packing::Geometry,
     pub program: Program,
     pub catalogs: [StaticCatalog; 2],
 }
@@ -148,7 +149,7 @@ impl Registry {
         output_hash: zkdtvm_verifier::OutputHash,
     ) -> Result<Self, String> {
         use prover_core::schema::static_provider::CatalogKind;
-        let cpu = CpuKeys::setup_with_budget(program.pc_start, exec_log, budget.clone())?;
+        let cpu = CpuKeys::setup_with_budget(program.entry_index, exec_log, budget.clone())?;
         let alu = AluKeys::setup_with_budget(budget.clone())?;
         let mut computation = BTreeMap::new();
         for profile in Profile::ALL {
@@ -207,11 +208,9 @@ impl Registry {
             keys,
             catalogs.each_ref().map(|c| &c.authority),
         )?;
-        let pools = packing::Packer::new()
-            .with_working_set(budget.clone())
-            .with_work_limit(budget.as_ref().map_or(usize::MAX, |b| b.limit()));
+        let geometry = packing::Geometry::new(&computation, budget);
         let registry = Self {
-            facts: ProverFacts { program, catalogs, pools },
+            facts: ProverFacts { program, catalogs, geometry },
             cpu,
             alu,
             computation,
@@ -286,6 +285,15 @@ impl<P, Facts> Registry<P, Facts> {
         }
         match profile {
             Profile::Cpu => descriptor(&self.cpu.machine, &self.cpu.verifying, &roots, facts),
+            Profile::WideHigh => descriptor(
+                &self.alu.wide_high.machine,
+                &self.alu.wide_high.verifying,
+                &roots,
+                facts,
+            ),
+            Profile::ByteMem => {
+                descriptor(&self.alu.byte_mem.machine, &self.alu.byte_mem.verifying, &roots, facts)
+            }
             Profile::Bitwise => {
                 descriptor(&self.alu.bitwise.machine, &self.alu.bitwise.verifying, &roots, facts)
             }
@@ -355,8 +363,8 @@ impl<P, Facts> Registry<P, Facts> {
     }
 }
 
-/// Final packet facts, with no heavy trace or original commitment allocated.
-pub enum Sealed<W: Rv32DeviceWitness, R> {
+/// Packet inputs and shape fixed before the Main commitment.
+pub enum Sealed<W: DeviceWitness, R> {
     Cpu(CpuPacket<W>),
     Alu(AluPacket),
     SortedRam(SortedRamPacket<W>),
@@ -372,7 +380,7 @@ pub enum Sealed<W: Rv32DeviceWitness, R> {
     },
     Byte {
         scope: u8,
-        record: rv32_air::bytes::Record,
+        counts: rv64::byte::ByteCounts,
     },
     Static {
         ordinal: u64,
@@ -389,7 +397,7 @@ pub enum Sealed<W: Rv32DeviceWitness, R> {
     },
 }
 
-impl<W: Rv32DeviceWitness, R: Send + Sync + 'static> Sealed<W, R> {
+impl<W: DeviceWitness, R: Send + Sync + 'static> Sealed<W, R> {
     pub(super) fn main_shape<'a>(
         &'a self,
         registry: &Registry,
@@ -397,7 +405,7 @@ impl<W: Rv32DeviceWitness, R: Send + Sync + 'static> Sealed<W, R> {
         use std::borrow::Cow;
         match self {
             Self::Cpu(packet) => Some(Cow::Owned(vec![packet.main_shape()])),
-            Self::Alu(packet) => Some(Cow::Owned(vec![packet.shape()])),
+            Self::Alu(packet) => Some(Cow::Owned(vec![packet.owned_shape()])),
             Self::SortedRam(packet) => {
                 Some(Cow::Owned(vec![registry.ram(packet.profile()).packet_shape(packet)]))
             }
@@ -430,13 +438,13 @@ impl<W: Rv32DeviceWitness, R: Send + Sync + 'static> Sealed<W, R> {
         } else {
             let shape = match self {
                 Self::Byte { .. } => std::borrow::Cow::Owned(vec![(
-                    rv32_air::bytes::NAME.into(),
-                    rv32_air::bytes::LOG_HEIGHT,
+                    rv64_air::bytes::NAME.into(),
+                    rv64_air::bytes::LOG_HEIGHT,
                 )]),
                 Self::Static { kind, index, .. } | Self::DeviceStatic { kind, index, .. } => {
                     let height = registry.facts.catalogs[*kind].blocks[*index].dimensions[0].height;
                     std::borrow::Cow::Owned(vec![(
-                        rv32_air::static_provider::name(*kind),
+                        rv64_air::static_provider::name(*kind),
                         height.ilog2() as usize,
                     )])
                 }
@@ -479,6 +487,103 @@ impl<W: Rv32DeviceWitness, R: Send + Sync + 'static> Sealed<W, R> {
         }
     }
 
+    fn tail_rows<B: CoreBackend<Witness = W, Resident = R>>(
+        members: &[Self],
+        registry: &Registry,
+        backend: &B,
+        pass: CommitPass,
+        byte_scopes: &[u8],
+        device_bytes: &[Option<W::ByteCounts>],
+    ) -> Vec<Result<super::unit::MainRows<B>, &'static str>> {
+        use rayon::prelude::*;
+
+        let byte_counts = |index| device_bytes.get(index).and_then(Option::as_ref);
+        let scope_at = |index| byte_scopes.get(index).copied().unwrap_or(0);
+        for member in members {
+            if let Self::Computation(packet) = member {
+                packet.wait_cpu_rows();
+            }
+        }
+        let materialize = |index, member: &Self| {
+            member
+                .main_rows(registry, backend, pass, byte_counts(index))
+                .map(|rows| rows.with_byte_scope(scope_at(index)).retain_bundle_rows())
+        };
+        // Keep one slot per member to preserve bundle order across both passes.
+        let mut rows = (0..members.len()).map(|_| None).collect::<Vec<_>>();
+        // Input siblings share a cache built with Rayon. Process them serially to
+        // avoid waiting on a stolen task. Packed device writers need a CUDA permit.
+        for (index, (row, member)) in rows.iter_mut().zip(members).enumerate() {
+            let is_input = matches!(member, Self::Input { .. });
+            let uses_device = backend.uses_packed_originals()
+                && packing::calls::device_profile(member.identity().0);
+            if is_input || uses_device {
+                *row = Some(materialize(index, member));
+            }
+        }
+        rows.par_iter_mut().zip(members).enumerate().for_each(|(index, (row, member))| {
+            if row.is_none() {
+                *row = Some(materialize(index, member));
+            }
+        });
+        rows.into_iter().map(|row| row.expect("tail member rows")).collect()
+    }
+
+    /// Release a retained bundle's sources during commitment. A manifest-only
+    /// pass needs the original calls for replay after sampling challenges.
+    pub(super) fn commit_retained<B: CoreBackend<Witness = W, Resident = R>>(
+        &mut self,
+        registry: &Registry,
+        backend: &B,
+        byte_scopes: &[u8],
+        device_bytes: &[Option<W::ByteCounts>],
+    ) -> Result<super::unit::Pending<B>, String> {
+        use rayon::prelude::*;
+
+        let Self::TailBundle { ordinal, members } = self else {
+            return Ok(self.commit_unit(
+                registry,
+                backend,
+                CommitPass::Retain,
+                byte_scopes,
+                device_bytes,
+            )?);
+        };
+        let pass = CommitPass::Retain;
+        let rows = Self::tail_rows(members, registry, backend, pass, byte_scopes, device_bytes);
+        // Rows now own the trace buffers. Keep each source charged until its
+        // last reader drops it, and join cleanup before returning the commitment.
+        members.iter_mut().try_for_each(Sealed::retire_ingress)?;
+        let sources = std::mem::take(members);
+        let start = std::time::Instant::now();
+        let result = std::thread::scope(|scope| {
+            let cleanup = scope.spawn(move || {
+                sources.into_par_iter().for_each(|member| {
+                    if let Self::Computation(packet) = member {
+                        packet.release_sources();
+                    }
+                });
+                start.elapsed()
+            });
+            let pending =
+                super::unit::MainRows::commit_bundle(registry, *ordinal, rows, backend, pass);
+            let committed = start.elapsed();
+            let released = cleanup.join().map_err(|_| "retained tail release panicked")?;
+            if prover_core::diag_enabled() {
+                tracing::debug!(
+                    target: "zkdtvm::diagnostics",
+                    "TAIL_RELEASE ordinal={} release_ns={} commit_ns={} joined_ns={}",
+                    *ordinal,
+                    released.as_nanos(),
+                    committed.as_nanos(),
+                    start.elapsed().as_nanos(),
+                );
+            }
+            pending
+        });
+        Ok(result?)
+    }
+
     pub(super) fn commit_unit<B: CoreBackend<Witness = W, Resident = R>>(
         &self,
         registry: &Registry,
@@ -506,42 +611,14 @@ impl<W: Rv32DeviceWitness, R: Send + Sync + 'static> Sealed<W, R> {
                 )
             }
             Self::TailBundle { ordinal, members } => {
-                use rayon::prelude::*;
-                for member in members {
-                    if let Self::Computation(packet) = member {
-                        packet.wait_cpu_rows();
-                    }
-                }
-                let materialize = |index, member: &Self| {
-                    member
-                        .main_rows(registry, backend, pass, byte_counts(index))
-                        .map(|rows| rows.with_byte_scope(scope_at(index)).retain_bundle_rows())
-                };
-                let mut rows = (0..members.len()).map(|_| None).collect::<Vec<_>>();
-                for (index, (row, member)) in rows.iter_mut().zip(members).enumerate() {
-                    // Input siblings share one cache whose source construction
-                    // itself uses Rayon. A stolen sibling must not wait on that cache.
-                    let input = matches!(member, Self::Input { profile, .. } if *profile != Profile::InputWords);
-                    // Packed device writers also acquire a CUDA permit.
-                    let device = backend.uses_packed_originals()
-                        && super::packing::numeric_profile(member.identity().0)
-                            .is_some_and(rv32_air::numeric::Kind::is_fixed_256);
-                    if input || device {
-                        *row = Some(materialize(index, member));
-                    }
-                }
-                rows.par_iter_mut().zip(members).enumerate().for_each(|(index, (row, member))| {
-                    if row.is_none() {
-                        *row = Some(materialize(index, member));
-                    }
-                });
-                let rows = rows.into_iter().map(|row| row.expect("tail member rows"));
+                let rows =
+                    Self::tail_rows(members, registry, backend, pass, byte_scopes, device_bytes);
                 return super::unit::MainRows::commit_bundle(
                     registry, *ordinal, rows, backend, pass,
                 );
             }
-            Self::Byte { scope, record } => {
-                return registry.byte.commit(*scope, record, backend, pass)
+            Self::Byte { scope, counts } => {
+                return registry.byte.commit(*scope, counts, backend, pass)
             }
             Self::Static { ordinal, kind, index, counts, .. } => registry.providers[*kind]
                 .commit_counts(
@@ -578,7 +655,7 @@ impl<W: Rv32DeviceWitness, R: Send + Sync + 'static> Sealed<W, R> {
     ) -> Result<super::unit::MainRows<B>, &'static str> {
         match self {
             Self::Computation(packet) => {
-                registry.computation[&packet.profile].main_rows(packet, backend, device_bytes)
+                registry.computation[&packet.profile].main_rows(packet, backend, pass, device_bytes)
             }
             Self::Input { profile, ordinal, packet } => registry.input[profile.input().unwrap()]
                 .main_rows(*profile, *ordinal, packet, backend.uses_packed_originals(), pass),
@@ -596,10 +673,10 @@ impl<W: Rv32DeviceWitness, R: Send + Sync + 'static> Sealed<W, R> {
         if !Profile::TAIL.contains(&profile) {
             return Ok(None);
         }
-        let single_shape;
         let shape = match self {
             Self::Computation(packet) if packet.profile != Profile::KeccakRounds => {
-                packet.shapes.as_slice()
+                let [(name, height)] = packet.shapes.as_slice() else { return Ok(None) };
+                (name.as_str(), *height)
             }
             Self::Input { profile, packet, .. } => {
                 let (_, name, height) = packet
@@ -607,24 +684,19 @@ impl<W: Rv32DeviceWitness, R: Send + Sync + 'static> Sealed<W, R> {
                     .iter()
                     .find(|(p, _, _)| p == profile)
                     .ok_or("Input chip not in group")?;
-                single_shape = [(name.clone(), *height)];
-                &single_shape
+                (name.as_str(), *height)
             }
-            Self::Alu(packet) if packet.profile == Profile::DivRem => {
-                single_shape = [packet.shape()];
-                &single_shape
-            }
+            Self::Alu(packet) if packet.profile == Profile::DivRem => packet.shape(),
             _ => return Ok(None),
         };
-        if shape.len() != 1 || shape[0].1 > CompactGeometry::BUNDLE.source_log_height() {
+        let geometry = CompactGeometry::BUNDLE;
+        if shape.1 > geometry.source_log_height() || (profile.optional_tail() && shape.1 > 16) {
             return Ok(None);
         }
-        if profile.optional_tail() && shape[0].1 > 16 {
-            return Ok(None);
-        }
-        let geometry = registry.forecast_shard(profile, shape, CompactGeometry::BUNDLE)?;
+        let shard =
+            registry.forecast_shard(profile, &mut [shape], geometry, Forecast::Dimensions)?;
         let mut dimensions = [Vec::new(), Vec::new()];
-        for (kind, dims) in geometry.batches {
+        for (kind, dims) in shard.batches {
             match kind {
                 PairedBatchKind::Main => dimensions[0] = dims,
                 PairedBatchKind::P => dimensions[1] = dims,
@@ -637,15 +709,21 @@ impl<W: Rv32DeviceWitness, R: Send + Sync + 'static> Sealed<W, R> {
 }
 
 pub trait NativeSink {
-    type Witness: Rv32DeviceWitness;
+    type Witness: DeviceWitness;
     type Resident: Send + Sync + 'static;
+
+    fn prepare_computations(&self, _: &mut [packing::Packet]) -> Result<(), String> {
+        Ok(())
+    }
 
     fn submit(
         &mut self,
         registry: &Registry,
         packet: Sealed<Self::Witness, Self::Resident>,
     ) -> Result<(), String>;
+
     fn finish_tails(&mut self) -> Result<(), String>;
+
     fn submit_ram_accesses(
         &mut self,
         registry: &Registry,
@@ -654,6 +732,7 @@ pub trait NativeSink {
     ) -> Result<(), String>
     where
         Self: Sized;
+
     fn stage_replayed_ram<R>(
         &mut self,
         produce: impl FnOnce(
@@ -663,32 +742,34 @@ pub trait NativeSink {
     ) -> Result<(R, crate::backend::RamInput<Self::Witness>), String>
     where
         Self: Sized;
+
     fn allocate_program_counts(
         &self,
         _: usize,
-    ) -> Result<<Self::Witness as Rv32DeviceWitness>::ProgramCounts, &'static str>;
+    ) -> Result<<Self::Witness as DeviceWitness>::ProgramCounts, &'static str>;
+
     fn program_witness(
         &mut self,
-        _: &<Self::Witness as Rv32DeviceWitness>::ProgramCounts,
+        _: &<Self::Witness as DeviceWitness>::ProgramCounts,
         _: usize,
     ) -> Result<Vec<Option<prover_core::engine::raw::BackendTrace<Self::Resident>>>, String>;
 
     fn image_witness(
         &mut self,
-        _: &<Self::Witness as Rv32DeviceWitness>::ImageCounts,
+        _: &<Self::Witness as DeviceWitness>::ImageCounts,
         _: usize,
     ) -> Result<Vec<Option<prover_core::engine::raw::BackendTrace<Self::Resident>>>, String>;
 
     fn prepare_ram_while<R>(
         &mut self,
-        _: &<Self::Witness as Rv32DeviceWitness>::RamImage,
+        _: &<Self::Witness as DeviceWitness>::RamImage,
         _: crate::backend::RamInput<Self::Witness>,
-        _: &[rv32::witness::HintImportRecord],
         _: usize,
         _: impl FnOnce(&mut Self) -> Result<R, String>,
-    ) -> Result<(rv32::witness::RamPlan<Self::Witness>, R), String>
+    ) -> Result<(rv64::witness::RamPlan<Self::Witness>, R), String>
     where
         Self: Sized;
+
     fn admits_reader(&self, _profile: Profile, _members: &[&[(String, usize)]]) -> bool;
 }
 
@@ -763,7 +844,7 @@ impl<P, Facts> Registry<P, Facts> {
     }
 
     pub(super) fn descriptor_fields(&self, profile: Profile) -> usize {
-        use rv32_air::{cpu, ram, static_provider};
+        use rv64_air::{cpu, ram, static_provider};
         let (public, sources) = match profile {
             Profile::Cpu => (cpu::PUBLIC_WIDTH, self.cpu.machine.chips.len()),
             Profile::SortedRam => (ram::access::PUBLIC_WIDTH, 1),
@@ -805,6 +886,8 @@ impl<P, Facts> Registry<P, Facts> {
         }
         match profile {
             Profile::Cpu => sources(&self.cpu.machine),
+            Profile::WideHigh => sources(&self.alu.wide_high.machine),
+            Profile::ByteMem => sources(&self.alu.byte_mem.machine),
             Profile::Bitwise => sources(&self.alu.bitwise.machine),
             Profile::Shift => sources(&self.alu.shift.machine),
             Profile::Mul => sources(&self.alu.mul.machine),
@@ -858,7 +941,7 @@ impl<P, Facts> Registry<P, Facts> {
                     }
                     ChipIdentity::Hart(HartChip::K1Recover) => {
                         member_slots[0] +=
-                            (1u64 << height) * rv32_air::precompiles::k1_recover::FUSED_ROWS as u64;
+                            (1u64 << height) * rv64_air::precompiles::k1_recover::FUSED_ROWS as u64;
                     }
                     _ => {}
                 }
@@ -878,8 +961,6 @@ impl<P, Facts> Registry<P, Facts> {
             .collect()
     }
 }
-
-use super::unit::Unit;
 
 pub struct ClosedOutput {
     pub region: Unit,

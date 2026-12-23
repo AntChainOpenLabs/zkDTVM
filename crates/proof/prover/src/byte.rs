@@ -9,7 +9,7 @@ use prover_core::{
     schema::manifest::{profile::Profile, MemberDescription, MemberKind},
     AirSet, Chip,
 };
-use rv32_air::bytes::{self as byte, ByteAir, Record};
+use rv64_air::bytes::{self as byte, ByteAir};
 use std::sync::Arc;
 
 pub struct ByteKeys<P = ProvingKey<S>> {
@@ -40,7 +40,7 @@ impl ByteKeys {
     pub(super) fn commit<B: CoreBackend>(
         &self,
         scope: u8,
-        counts: &Record,
+        counts: &rv64::byte::ByteCounts,
         backend: &B,
         pass: super::packet::CommitPass,
     ) -> Result<super::unit::Pending<B>, &'static str> {

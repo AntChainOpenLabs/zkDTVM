@@ -197,6 +197,13 @@ mod tests {
 
     #[test]
     fn uniform_launch_error_retires_through_the_existing_permit() {
+        crate::cudart::resource::run_poison_test(
+            "cuda_sum::tests::uniform_launch_error_retires_through_the_existing_permit",
+            launch_failure,
+        );
+    }
+
+    fn launch_failure() {
         use crate::cudart::{
             error::cuda_check,
             resource::{CudaContext, CudaInFlightScope, RetirementOrder},
@@ -230,7 +237,7 @@ mod tests {
             })
         };
         assert!(result.is_err());
-        permit.retire_resources(RetirementOrder::RecoverProducer, |_| Ok(())).unwrap();
+        permit.retire_resources(RetirementOrder::RecoverProducer).unwrap();
         assert!(permit.recovery_synchronized());
         assert!(session.is_poisoned());
         assert!(session.acquire().is_err());

@@ -14,9 +14,9 @@ pub unsafe extern "C" fn syscall_keccak_permute(state: *mut [u64; 25]) {
     unsafe {
         asm!(
             "ecall",
-            in("t0") crate::syscalls::KECCAK_PERMUTE,
+            in("t0") crate::syscalls::KECCAK_PERMUTE as usize,
             in("a0") state,
-            in("a1") 0
+            in("a1") 0usize
         );
     }
 

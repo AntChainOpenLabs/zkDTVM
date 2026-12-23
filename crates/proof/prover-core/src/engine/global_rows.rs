@@ -199,7 +199,7 @@ impl LinearRows<EF> {
             .zip(weights)
             .map(|(claim, weights)| {
                 let height = claim.point.len();
-                let eq = multilinear::eq_table(&claim.point);
+                let eq = multilinear::numeric_eq_table(&claim.point);
                 let terms = claim.weighted_columns(weights);
                 let column = (0..1 << height)
                     .map(|row| {

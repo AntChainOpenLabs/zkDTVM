@@ -23,7 +23,7 @@ use blake3_air::blake3::NativeWitnessWriter;
 use p3_field::{AbstractField, PrimeField32};
 use prover_core::{
     engine::{
-        backend::{self, Backend, Cpu, SealBackend},
+        backend::{self, Backend, SealBackend},
         proof::{ProvingKey, VerifyingKey},
         working_set::{Discovery, Lease, WorkingSet},
     },
@@ -804,9 +804,6 @@ impl Ladder {
         }
         Ok(input)
     }
-    pub fn fold(&self, children: Vec<Node>) -> RecursionAssemblyResult<Node> {
-        self.fold_with(children, &Cpu, false)
-    }
     pub fn fold_with(
         &self,
         children: Vec<Node>,
@@ -851,14 +848,6 @@ impl Ladder {
             prepared: None,
             summary: compiled.summary.unwrap(),
         })
-    }
-    pub fn apex(
-        &self,
-        children: Vec<Node>,
-        header: &Header,
-        final_cv: Digest,
-    ) -> RecursionAssemblyResult<CompleteProof> {
-        self.apex_with(children, header, final_cv, &Cpu)
     }
     pub fn apex_with(
         &self,
@@ -969,9 +958,6 @@ impl Ladder {
         Ok(CompleteProof { mode, proof, storage })
     }
 
-    pub fn seal(&self, proof: CompleteProof) -> RecursionAssemblyResult<SealProof> {
-        self.seal_with(proof, &Cpu).map(|(proof, _)| proof)
-    }
     pub fn seal_with(
         &self,
         proof: CompleteProof,

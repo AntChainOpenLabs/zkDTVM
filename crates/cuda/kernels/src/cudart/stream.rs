@@ -2,10 +2,10 @@ use std::{os::raw::c_int, ptr};
 
 use crate::cudart::{
     binding::{
-        cudaEventCreateWithFlags, cudaEventDestroy, cudaEventDisableTiming, cudaEventRecord,
-        cudaEventSynchronize, cudaEvent_t, cudaGetDevice, cudaStreamCreateWithFlags,
-        cudaStreamDestroy, cudaStreamNonBlocking, cudaStreamSynchronize, cudaStreamWaitEvent,
-        cudaStream_t,
+        cudaEventCreateWithFlags, cudaEventDestroy, cudaEventDisableTiming, cudaEventElapsedTime,
+        cudaEventRecord, cudaEventSynchronize, cudaEvent_t, cudaGetDevice,
+        cudaStreamCreateWithFlags, cudaStreamDestroy, cudaStreamNonBlocking, cudaStreamSynchronize,
+        cudaStreamWaitEvent, cudaStream_t,
     },
     error::{cuda_check, CudaResult},
 };
@@ -70,7 +70,7 @@ impl Drop for CudaStream {
     }
 }
 
-/// Own a timing-disabled CUDA event used to transfer stream dependencies.
+/// A CUDA event bound to its creation device.
 #[derive(Debug)]
 pub struct CudaEvent {
     handle: cudaEvent_t,
@@ -81,11 +81,29 @@ unsafe impl Send for CudaEvent {}
 unsafe impl Sync for CudaEvent {}
 
 impl CudaEvent {
-    /// Create an owned handle on the current CUDA device.
+    /// Create a timing-disabled event for stream dependencies.
     pub fn new() -> CudaResult<Self> {
+        Self::with_flags(cudaEventDisableTiming)
+    }
+
+    /// Create an event that records device time.
+    pub fn timed() -> CudaResult<Self> {
+        Self::with_flags(0)
+    }
+
+    fn with_flags(flags: u32) -> CudaResult<Self> {
+        let device_id = CudaStream::current_device()?;
         let mut handle = ptr::null_mut();
-        cuda_check(unsafe { cudaEventCreateWithFlags(&mut handle, cudaEventDisableTiming) })?;
-        Ok(Self { handle, device_id: CudaStream::current_device()? })
+        cuda_check(unsafe { cudaEventCreateWithFlags(&mut handle, flags) })?;
+        Ok(Self { handle, device_id })
+    }
+
+    /// Read the interval between two completed timing events on the same device.
+    pub fn elapsed_ms(&self, end: &Self) -> CudaResult<f32> {
+        let _guard = super::resource::CudaDeviceScope::new(self.device_id as usize)?;
+        let mut elapsed = 0.0;
+        cuda_check(unsafe { cudaEventElapsedTime(&mut elapsed, self.handle, end.handle) })?;
+        Ok(elapsed)
     }
 
     /// Record completion of preceding work in this stream without blocking the host.

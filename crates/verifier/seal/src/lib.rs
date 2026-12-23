@@ -29,11 +29,9 @@ pub use verifier::VerifyError;
 
 #[doc(hidden)]
 pub mod air {
-    #[cfg(feature = "catalog")]
-    pub use crate::algebra::{verify_algebra, ActiveChip, AlgebraClaims, PreparedChip};
     pub use crate::{
         catalog::{BakedCatalog, BakedChip},
-        program::{Chip, Known, Lookup, Node, Operation, Source},
+        program::{Known, Lookup, Node, Operation, Source},
     };
 }
 

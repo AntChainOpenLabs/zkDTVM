@@ -1,11 +1,10 @@
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{fs, path::PathBuf};
 
 use anyhow::{anyhow, ensure, Result};
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use prover::pipeline::CpuApplication;
-use rv32_vm::Image;
 use zkdtvm::{derive_seal_key, CpuConfig, Input, OutputHash, Prover, Receipt, SealKey, Verifier};
-use zkdtvm_e2e::Guest;
+use zkdtvm_e2e::{guest_image, Guest};
 
 #[derive(Parser)]
 struct Cli {
@@ -98,8 +97,8 @@ fn hart(tier: Tier) -> Result<()> {
 fn prove_hart(guest: Guest, input: Input, public: &[u8]) -> Result<()> {
     let elf = guest.elf()?;
     let identity = OutputHash::Sha256.digest(elf);
-    let image = Arc::new(Image::from_elf_bytes(elf)?);
-    let app = CpuApplication::prepare(image, identity, CpuConfig::default().memory_gb())
+    let image = guest_image(elf)?;
+    let app = CpuApplication::prepare(image, identity, CpuConfig::default().try_memory_gb()?)
         .map_err(|error| anyhow!(error))?;
     let key = app.verifying_key();
     let output = app
@@ -131,11 +130,11 @@ fn forced_proof(
     elf: &[u8],
     input: Input,
     mode: zkdtvm::SealMode,
+    identity: [u8; 32],
 ) -> Result<(SealKey, Receipt)> {
     use std::time::Instant;
 
-    let identity = OutputHash::Sha256.digest(elf);
-    let image = Arc::new(Image::from_elf_bytes(elf)?);
+    let image = guest_image(elf)?;
     let started = Instant::now();
     if args.cuda {
         #[cfg(feature = "cuda")]
@@ -149,6 +148,7 @@ fn forced_proof(
                 .map_err(|error| anyhow!(error))?;
             let mut app = ApplicationProver::prepare_on(device.clone(), image, identity, &host)
                 .map_err(|error| anyhow!(error))?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             app.prepare_fixed_windows().map_err(|error| anyhow!(error))?;
             app.force_seal_mode(mode);
             device.begin_request()?;
@@ -215,8 +215,10 @@ fn seal(args: Seal, matches: &ArgMatches) -> Result<()> {
         })
         .transpose()?;
     #[cfg(feature = "internal-modes")]
+    let identity = OutputHash::Sha256.digest(elf);
+    #[cfg(feature = "internal-modes")]
     let (proving_key, receipt) = if let Some(mode) = requested {
-        forced_proof(&args, elf, input, mode)?
+        forced_proof(&args, elf, input, mode, identity)?
     } else {
         ordinary_proof(&args, elf, input)?
     };
@@ -227,8 +229,15 @@ fn seal(args: Seal, matches: &ArgMatches) -> Result<()> {
         ensure!(receipt.cycles() == Some(cycles), "unexpected guest cycle count");
     }
     ensure!(receipt.public_bytes() == public, "unexpected public output");
-    ensure!(receipt.seal_bytes().len() <= 285_000, "Seal exceeds the release size budget");
+    ensure!(
+        receipt.seal_bytes().len() <= prover::proof::TARGET_SEAL_PROOF_BYTES,
+        "Seal exceeds the release size budget"
+    );
     fs::create_dir_all(&args.output)?;
+    #[cfg(feature = "internal-modes")]
+    if requested.is_some() {
+        fs::write(args.output.join("elf.sha256"), identity)?;
+    }
     let path = args.output.join("proof.seal");
     fs::write(&path, receipt.seal_bytes())?;
     fs::write(args.output.join("public.bin"), &public)?;
@@ -237,6 +246,10 @@ fn seal(args: Seal, matches: &ArgMatches) -> Result<()> {
     let mut encoded = receipt.to_bytes();
     let decoded = Receipt::from_bytes(&encoded)?;
     assert_eq!(decoded.to_bytes(), encoded);
+    #[cfg(feature = "internal-modes")]
+    if requested == Some(zkdtvm::SealMode::Direct) {
+        fs::write(args.output.join("proof.receipt"), &encoded)?;
+    }
     encoded.push(0);
     assert_eq!(
         Receipt::from_bytes(&encoded).unwrap_err(),

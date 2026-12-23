@@ -57,6 +57,10 @@ impl ByteOpcode {
 
     #[must_use]
     pub fn all() -> Vec<Self> {
+        Self::iter().collect()
+    }
+
+    pub fn iter() -> impl Iterator<Item = Self> {
         [
             Self::AND,
             Self::OR,
@@ -71,7 +75,6 @@ impl ByteOpcode {
         .into_iter()
         .chain(Self::XOR_SPLITS)
         .chain([Self::KeccakChi])
-        .collect()
     }
 
     #[must_use]
@@ -96,6 +99,10 @@ pub const NATIVE_LOOKUP_DEGREE_LIMIT: usize = 1024;
 /// Private MemberBase lookup label within a Jumpdest member.
 pub const JUMPDEST_FSM_BUS: u32 = 30;
 
+/// Private links between the BLAKE2F head and round sources.
+pub const BLAKE2F_STATE_BUS: u32 = 40;
+pub const BLAKE2F_MSG_BUS: u32 = 41;
+
 /// Request-wide native lookup relations.
 pub mod native_request {
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -118,13 +125,15 @@ pub mod native_request {
         InputCall = 27,
         U256ExtraCall = 28,
         RamFirst = 29,
+        WideHigh = 30,
+        ByteMem = 23,
         InputBudgetEdge = 31,
     }
 
     use Relation::*;
 
     impl Relation {
-        pub const ALL: [Self; 18] = [
+        pub const ALL: [Self; 20] = [
             Rom,
             HintFrame,
             HintQueueEdge,
@@ -142,6 +151,8 @@ pub mod native_request {
             InputCall,
             U256ExtraCall,
             RamFirst,
+            WideHigh,
+            ByteMem,
             InputBudgetEdge,
         ];
     }
@@ -150,38 +161,41 @@ pub mod native_request {
         1 << relation as u16
     }
 
-    pub const BOUNDED: [usize; 8] = [
-        NumericCall as usize,
-        KeccakRound as usize,
-        ShaExtendRound as usize,
-        ShaCompressRound as usize,
-        BitwiseEffect as usize,
-        ShiftEffect as usize,
-        MulDivEffect as usize,
-        U256ExtraCall as usize,
-    ];
+    pub const BYTE_LOG_HEIGHT: usize = 16;
+    pub const BYTE_ROWS: usize = 1 << BYTE_LOG_HEIGHT;
+
+    macro_rules! budget_slots {
+        ($($id:ident),+ $(,)?) => {
+            /// Relation IDs in budget-slot order, before CPU rows and the RAM ledger.
+            pub const BOUNDED: [usize; 10] = [$($id as usize),+];
+            pub const RELATION_BUDGET_NAMES: [&str; NATIVE_RELATION_BUDGETS] =
+                [$(stringify!($id)),+, "CPU_ROWS", "RAM_LEDGER"];
+        };
+    }
+    budget_slots!(
+        NumericCall,
+        KeccakRound,
+        ShaExtendRound,
+        ShaCompressRound,
+        BitwiseEffect,
+        ShiftEffect,
+        MulDivEffect,
+        U256ExtraCall,
+        WideHigh,
+        ByteMem
+    );
     pub const BOUNDED_COUNT: usize = BOUNDED.len();
     pub const CPU_ROWS_SLOT: usize = BOUNDED_COUNT;
     pub const RAM_LEDGER_SLOT: usize = BOUNDED_COUNT + 1;
     pub const NATIVE_RELATION_BUDGETS: usize = BOUNDED_COUNT + 2;
-    pub const RELATION_BUDGET_NAMES: [&str; NATIVE_RELATION_BUDGETS] = [
-        "NumericCall",
-        "KeccakRound",
-        "ShaExtendRound",
-        "ShaCompressRound",
-        "BitwiseEffect",
-        "ShiftEffect",
-        "MulDivEffect",
-        "U256ExtraCall",
-        "CPU_ROWS",
-        "RAM_LEDGER",
-    ];
 
     pub const CPU_SENT_BOUNDED_MASK: u32 = relation_bit(NumericCall)
         | relation_bit(BitwiseEffect)
         | relation_bit(ShiftEffect)
         | relation_bit(MulDivEffect)
-        | relation_bit(U256ExtraCall);
+        | relation_bit(U256ExtraCall)
+        | relation_bit(WideHigh)
+        | relation_bit(ByteMem);
     pub const CPU_ROOTED_SEND_MASK: u32 = CPU_SENT_BOUNDED_MASK | relation_bit(InputCall);
     pub const CPU_EFFECT_MASK: u32 = CPU_ROOTED_SEND_MASK | relation_bit(RamEffect);
     pub const HASH_ROUND_MASK: u32 =

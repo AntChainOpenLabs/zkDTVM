@@ -2,7 +2,8 @@
 #include "field.cuh"
 #include <type_traits>
 
-struct PackedColumnFormat { size_t offset; unsigned bytes, kind; };
+#include "packed_column.cuh"
+#include <stddef.h>
 
 // One descriptor for resident tables and bounded uploaded windows.
 struct MatrixRead {
@@ -32,6 +33,12 @@ struct MatrixRead {
             min(row_origin+row, active_rows)];
     }
 };
+
+static_assert(sizeof(MatrixRead) == 32 && alignof(MatrixRead) == 8);
+static_assert(offsetof(MatrixRead, stride) == 8 && offsetof(MatrixRead, row_origin) == 12 &&
+              offsetof(MatrixRead, active_rows) == 16 && offsetof(MatrixRead, packed) == 24);
+static_assert(offsetof(PackedColumnFormat, offset) == 0 && offsetof(PackedColumnFormat, bytes) == 8 &&
+              offsetof(PackedColumnFormat, kind) == 12);
 
 // Return the finite XOR dictionary address only for an exact byte tuple.
 DEVICE_FORCEINLINE bool checked_xor_address(unsigned projection,const field::Field *tuple,unsigned &address) {

@@ -21,7 +21,7 @@ use prover_core::{
         auxiliary::{self, NativeSource},
         counts,
         global_rows::{self, LinearClaim},
-        hart_rows::{interpolate_strides, stride_bits, Proof, HART_UNIT_DOMAIN},
+        hart_rows::{interpolate_strides, stride_bits, NativePacking, Proof, HART_UNIT_DOMAIN},
         working_set::RecordCredit,
     },
     ir::program::{Known, Node, RowVar, Source},
@@ -110,7 +110,7 @@ pub struct Recorded {
     main_strides: Vec<Vec<EF>>,
     auxiliary_strides: Vec<Vec<EF>>,
     tape: BoundedTranscript,
-    geometry: CompactGeometry,
+    auxiliary_packing: NativePacking,
 }
 
 fn stride_sources(
@@ -118,14 +118,14 @@ fn stride_sources(
     sources: &[BoundedSource],
     claims: Option<&[Vec<EF>]>,
     point: &[V],
-    geometry: CompactGeometry,
+    packing: NativePacking,
 ) -> Result<(Vec<(String, usize)>, Vec<BoundedSource>), &'static str> {
     let mut keys = Vec::new();
     let mut rows = Vec::new();
     let mut claims = claims.map(<[_]>::iter);
     for ((name, id), source) in registry.iter().zip(sources) {
         let width = source.columns.len();
-        let bits = stride_bits(width, geometry);
+        let bits = stride_bits(width, packing);
         if bits == 0 || point.len() < bits {
             keys.push((name.clone(), *id));
             rows.push(source.clone());
@@ -158,17 +158,16 @@ fn stride_sources(
             })
             .collect::<Vec<_>>();
         let strided_width = width << bits;
-        let claim =
+        let columns =
             if let Some(claims) = claims.as_mut().filter(|_| !split_active.value().is_zero()) {
                 let claim = claims.next().ok_or("missing bounded native stride claims")?;
                 if claim.len() != strided_width {
                     return Err("bounded native stride width");
                 }
-                claim.clone()
+                claim.iter().map(|&x| V::input(x, Input::Private)).collect::<Vec<_>>()
             } else {
-                vec![EF::zero(); strided_width]
+                (0..strided_width).map(|_| V::input(EF::zero(), Input::Private)).collect()
             };
-        let columns = claim.into_iter().map(|x| V::input(x, Input::Private)).collect::<Vec<_>>();
         for (column, &expected) in source.columns.iter().enumerate() {
             let restored =
                 interpolate_strides(&tail, columns[column..].iter().step_by(width).copied());
@@ -259,7 +258,7 @@ impl Recorded {
                 &sources,
                 tape.materializes().then_some(&member.main_strides),
                 &point,
-                geometry,
+                geometry.into(),
             )?;
             if shared_main {
                 for (&first, &actual) in members[0].2.iter().zip(root) {
@@ -287,8 +286,14 @@ impl Recorded {
         if shared_main {
             main.push((shared_registry, shared_sources, &members[0].2));
         }
-        let (p_registry, p_sources) =
-            stride_sources(&p_registry, &p_sources, auxiliary_strides, &point, geometry)?;
+        // The group leader selects the shared auxiliary layout, as in prove_group.
+        let (p_registry, p_sources) = stride_sources(
+            &p_registry,
+            &p_sources,
+            auxiliary_strides,
+            &point,
+            first.auxiliary_packing,
+        )?;
         let mut batches = main
             .iter()
             .map(|(registry, sources, root)| {
@@ -356,7 +361,7 @@ impl Recorded {
             &main,
             self.tape.materializes().then_some(&self.main_strides),
             &self.point,
-            self.geometry,
+            self.auxiliary_packing.geometry.into(),
         )?;
         let prep = selected
             .iter()
@@ -381,7 +386,7 @@ impl Recorded {
             &aux,
             self.tape.materializes().then_some(&self.auxiliary_strides),
             &self.point,
-            self.geometry,
+            self.auxiliary_packing,
         )?;
         let empty = [V::zero(); 16];
         let mut batches = Vec::<BoundedBatch<'_>>::new();
@@ -408,7 +413,7 @@ impl Recorded {
             opening,
             self.tape,
             crate::chips::whir::compact::OriginalSlots::Native,
-            self.geometry,
+            self.auxiliary_packing.geometry,
             None,
         )?
         .record)
@@ -422,7 +427,7 @@ pub struct SelectedPrep {
 }
 
 pub struct RowWitness<'a> {
-    pub registers: Option<&'a rv32_air::cpu::RegistersProof>,
+    pub registers: Option<&'a rv64_air::cpu::RegistersProof>,
     pub algebra: &'a Proof,
     pub main: &'a [Vec<EF>],
     pub prep: &'a [Vec<EF>],
@@ -555,7 +560,7 @@ pub fn prepare_record<'a>(
     let prep_claims = witness.as_ref().map(|witness| witness.prep);
     let Inventory { names, programs, positions, heights, active, order, ranks } = inventory;
     let programs = programs.iter().map(|p| p.map(V::constant)).collect::<Vec<_>>();
-    let adjacency = rv32_air::row_adjacency(names);
+    let adjacency = rv64_air::row_adjacency(names);
     let fingerprints = challenges.fingerprints;
     let mut plans = Vec::with_capacity(programs.len());
     let mut owners = Vec::with_capacity(programs.len());
@@ -763,7 +768,7 @@ pub fn prepare_record<'a>(
         .collect();
     let cpu_height = if profile == Profile::Cpu {
         use prover_core::engine::twist;
-        use rv32_air::cpu;
+        use rv64_air::cpu;
         let public = members[0].public;
         let geometry_registers;
         let regs = if let Some(registers) = registers {
@@ -772,7 +777,7 @@ pub fn prepare_record<'a>(
             let cut = twist::Cut {
                 step: [F::zero(); 2],
                 microstep: F::zero(),
-                words: [[F::zero(); 2]; 32],
+                words: [[F::zero(); twist::WORD_LIMBS]; twist::REGISTERS],
             };
             geometry_registers = cpu::RegistersProof {
                 initial: cut.clone(),
@@ -781,9 +786,9 @@ pub fn prepare_record<'a>(
                     address: [[EF::zero(); 3]; twist::ADDRESS_BITS],
                     read_rounds: Vec::new(),
                     read_state: EF::zero(),
-                    read_ports: [[EF::zero(); 4]; twist::READ_PORTS],
+                    read_ports: [[EF::zero(); twist::ADDRESS_BITS + 1]; twist::READ_PORTS],
                     write_rounds: Vec::new(),
-                    write_port: [EF::zero(); 5],
+                    write_port: [EF::zero(); twist::WRITE_FACTORS],
                 },
             };
             &geometry_registers
@@ -809,8 +814,9 @@ pub fn prepare_record<'a>(
             (cut.step[0] - public[step]).assert_zero();
             (cut.step[1] - public[step + 1]).assert_zero();
             (cut.microstep - public[micro]).assert_zero();
-            cut.words[0][0].assert_zero();
-            cut.words[0][1].assert_zero();
+            for limb in cut.words[0] {
+                limb.assert_zero();
+            }
             let digest = cut.digest(hash)?;
             for (d, &expected) in digest.into_iter().zip(&public[digest_off..digest_off + 16]) {
                 (d - expected).assert_zero();
@@ -1043,7 +1049,7 @@ pub fn prepare_record<'a>(
                             V::zero(),
                             V::zero(),
                         ])?;
-                        let bits = integers.bits(&origin, rv32_air::cpu::FULL_CLOCK_BITS)?;
+                        let bits = integers.bits(&origin, rv64_air::cpu::FULL_CLOCK_BITS)?;
                         Ok(prover_core::ir::program::offset_index_limbs(
                             &lsb,
                             bits[..16].try_into().unwrap(),
@@ -1187,7 +1193,7 @@ pub fn prepare_record<'a>(
                 auxiliary_strides: proof
                     .map_or_else(Vec::new, |proof| proof.auxiliary_strides.clone()),
                 tape,
-                geometry: compact,
+                auxiliary_packing: NativePacking::auxiliary(compact, profile),
             })
         },
     );

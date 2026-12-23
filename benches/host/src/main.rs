@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
     num::NonZeroUsize,
@@ -34,7 +35,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Build all benchmark guests with the pinned RV32IM toolchain.
+    /// Build all benchmark guests with the pinned RV64IM toolchain.
     BuildGuests {
         #[arg(long)]
         output: Option<PathBuf>,
@@ -253,9 +254,10 @@ fn reference(workload: Workload, scale: u32) -> Result<(Input, Vec<u8>)> {
     Ok((Input::from_frames(vec![input]), public))
 }
 
-fn build_guests(target: &Path, output: &Path) -> Result<()> {
+fn build_guests(target: &Path, output: &Path, binaries: Vec<String>) -> Result<()> {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../guests").canonicalize()?;
     let args = BuildArgs {
+        binaries,
         workspace_target_directory: Some(target.join("bench-guests-target")),
         output_directory: Some(output.to_str().context("non-UTF-8 ELF output directory")?.into()),
         ..BuildArgs::default()
@@ -508,11 +510,31 @@ fn run(
 ) -> Result<()> {
     let selected = options.workload.as_slice();
     let workloads = if selected.is_empty() { &Workload::ALL } else { selected };
+    if let Some(out_dir) = &options.out_dir {
+        let mut leaves = BTreeSet::new();
+        for &workload in workloads {
+            for &scale in scales_for(options, workload) {
+                let leaf = scale_dir(out_dir, workload.name(), scale);
+                ensure!(
+                    leaves.insert((workload.name(), scale)),
+                    "Duplicate benchmark output directory {}",
+                    leaf.display()
+                );
+                ensure!(
+                    !leaf.try_exists()?,
+                    "Benchmark output directory already exists at {}. Choose another --out-dir or remove the existing scale directory.",
+                    leaf.display()
+                );
+            }
+        }
+    }
+
     let directory = override_dir.unwrap_or(elf_dir);
     if override_dir.is_none() {
         for workload in workloads {
             if !elf_dir.join(workload.name()).try_exists()? {
-                build_guests(target, elf_dir)?;
+                let binaries = workloads.iter().map(|w| w.name().to_owned()).collect();
+                build_guests(target, elf_dir, binaries)?;
                 break;
             }
         }
@@ -537,19 +559,6 @@ fn run(
             paths.push(resolve_prebuilt_elf(directory, name)?);
         }
     }
-    if let Some(out_dir) = &options.out_dir {
-        for &workload in workloads {
-            for &scale in scales_for(options, workload) {
-                let leaf = scale_dir(out_dir, workload.name(), scale);
-                ensure!(
-                    !leaf.try_exists()?,
-                    "Benchmark output directory already exists at {}. Choose another --out-dir or remove the existing scale directory.",
-                    leaf.display()
-                );
-            }
-        }
-    }
-
     let csv = options.csv.as_deref().map(create_csv).transpose()?;
     let prover = prover(options)?;
     let mut run = Run {
@@ -615,7 +624,7 @@ fn main() -> Result<()> {
         .map(|dir| current_dir.join(dir));
     match cli.command {
         Some(Action::BuildGuests { output }) => {
-            build_guests(&target, output.as_deref().unwrap_or(&elf_dir))
+            build_guests(&target, output.as_deref().unwrap_or(&elf_dir), Vec::new())
         }
         Some(Action::Run(options)) => run(&options, &target, &elf_dir, override_dir.as_deref()),
         None => run(&RunOptions::default(), &target, &elf_dir, override_dir.as_deref()),

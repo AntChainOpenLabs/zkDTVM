@@ -21,6 +21,10 @@ struct FoldedView {
     }
 };
 
+static_assert(sizeof(FoldedView) == 48 && alignof(FoldedView) == 8);
+constexpr FoldedView folded_layout{nullptr, 8, 12, 16, {}};
+static_assert(folded_layout.stride == 8 && folded_layout.active_rows == 12 && folded_layout.padded == 16);
+
 struct PositionalArgs {
     unsigned total_pairs;
     unsigned round_k;

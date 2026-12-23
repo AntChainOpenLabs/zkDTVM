@@ -14,9 +14,9 @@ pub unsafe extern "C" fn syscall_sha256_extend(w: *mut [u32; 64]) {
     unsafe {
         asm!(
             "ecall",
-            in("t0") crate::syscalls::SHA_EXTEND,
+            in("t0") crate::syscalls::SHA_EXTEND as usize,
             in("a0") w,
-            in("a1") 0
+            in("a1") 0usize
         );
     }
 

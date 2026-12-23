@@ -6,7 +6,7 @@ use std::sync::{LazyLock, Mutex};
 
 #[cfg(target_os = "zkvm")]
 use crate::syscalls::sys_alloc_aligned;
-use crate::syscalls::{syscall_debug_write, syscall_halt};
+use crate::syscalls::syscall_halt;
 
 /// The random number generator seed for the zkVM.
 const PRNG_SEED: u64 = 0x123456789abcdef0;
@@ -46,7 +46,9 @@ pub unsafe extern "C" fn sys_rand(recv_buf: *mut u32, words: usize) {
     fill_random_bytes(bytes);
 }
 
-/// Write a panic message to stderr and halt with failure.
+/// Forward the supplied panic text to the shared diagnostic stream and halt
+/// with failure. The panic runtime may have no message to forward.
+///
 /// # Safety
 /// `msg_ptr` is nonnull and readable for `len` bytes throughout the call.
 #[no_mangle]
@@ -118,12 +120,96 @@ pub unsafe extern "C" fn sys_read(_fd: u32, _recv_buf: *mut u8, _nrequested: usi
     0
 }
 
-/// Forward standard guest output to the debug log.
-/// # Safety
-/// When `nbytes` is nonzero, `write_buf` must be readable for `nbytes` initialized bytes.
-#[no_mangle]
-pub unsafe extern "C" fn sys_write(_fd: u32, write_buf: *const u8, nbytes: usize) {
-    unsafe {
-        syscall_debug_write(write_buf, nbytes);
+// The single-threaded guest owns one partial character per stream. The
+// fourth byte is scratch space for completing a three-byte prefix.
+#[cfg(target_os = "zkvm")]
+static mut PENDING: [([u8; 4], usize); 2] = [([0; 4], 0); 2];
+
+#[cfg(target_os = "zkvm")]
+const REPLACEMENT: &[u8] = "\u{fffd}".as_bytes();
+
+#[cfg(target_os = "zkvm")]
+fn emit(bytes: &[u8]) {
+    if !bytes.is_empty() {
+        unsafe { super::syscall_debug_write(bytes.as_ptr(), bytes.len()) }
     }
+}
+
+#[cfg(target_os = "zkvm")]
+pub(super) fn finish_stdio() {
+    for (_, len) in unsafe { PENDING } {
+        if len != 0 {
+            emit(REPLACEMENT);
+        }
+    }
+}
+
+/// Forward standard output and error to one diagnostic stream. Each source
+/// can split a UTF-8 character across writes. Invalid sequences and incomplete
+/// characters at exit are replaced with U+FFFD.
+///
+/// Flush stdout explicitly for text without a newline (`use std::io::Write;`
+/// then `std::io::stdout().flush().unwrap();`). HALT sees only bytes already
+/// delivered by the standard library.
+///
+/// # Safety
+/// For nonzero `nbytes`, `write_buf` must reference a readable slice of that
+/// many initialized bytes for the duration of the call.
+#[allow(unused_variables)]
+#[no_mangle]
+pub unsafe extern "C" fn sys_write(fd: u32, write_buf: *const u8, nbytes: usize) {
+    if nbytes == 0 {
+        return;
+    }
+    #[cfg(target_os = "zkvm")]
+    {
+        let bytes = unsafe { core::slice::from_raw_parts(write_buf, nbytes) };
+        write_stdio(usize::from(fd == 2), bytes);
+    }
+    #[cfg(not(target_os = "zkvm"))]
+    unreachable!()
+}
+
+#[cfg(target_os = "zkvm")]
+fn write_stdio(stream: usize, mut bytes: &[u8]) {
+    use core::str::from_utf8;
+
+    // Complete at most one character before forwarding the rest in place.
+    // Keep only a local copy of the prefix across ECALLs.
+    let (mut buf, mut len) = unsafe { PENDING[stream] };
+    while len != 0 {
+        let Some((&next, rest)) = bytes.split_first() else {
+            unsafe { PENDING[stream] = (buf, len) };
+            return;
+        };
+        buf[len] = next;
+        match from_utf8(&buf[..=len]) {
+            Ok(text) => {
+                emit(text.as_bytes());
+                bytes = rest;
+            }
+            Err(error) if error.error_len().is_none() => {
+                len += 1;
+                bytes = rest;
+                continue;
+            }
+            // Retry the offending byte as the start of the next character.
+            Err(_) => emit(REPLACEMENT),
+        }
+        unsafe { PENDING[stream].1 = 0 };
+        break;
+    }
+
+    while let Err(error) = from_utf8(bytes) {
+        let (valid, invalid) = bytes.split_at(error.valid_up_to());
+        emit(valid);
+        let Some(skip) = error.error_len() else {
+            buf[..invalid.len()].copy_from_slice(invalid);
+            unsafe { PENDING[stream] = (buf, invalid.len()) };
+            return;
+        };
+        emit(REPLACEMENT);
+        bytes = &invalid[skip..];
+    }
+    emit(bytes);
 }

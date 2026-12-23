@@ -94,7 +94,7 @@ fn verify_gathered_paths<M, W: Clone, const N: usize>(
 {
     let queries = [3, 0, 3, (1u32 << tree.max_log_n) - 1];
     let values = cuda_kernels::ops::iopp::get_leaves_value(
-        &[tree],
+        tree,
         tree.max_log_n as u32,
         &queries,
         stream,
@@ -102,7 +102,7 @@ fn verify_gathered_paths<M, W: Clone, const N: usize>(
     )
     .unwrap();
     let paths = cuda_kernels::ops::iopp::get_merkle_paths(
-        &[tree],
+        tree,
         tree.max_log_n as u32,
         &queries,
         stream,
@@ -110,8 +110,8 @@ fn verify_gathered_paths<M, W: Clone, const N: usize>(
     )
     .unwrap();
     for (slot, query) in queries.into_iter().enumerate() {
-        let path = paths[slot][0].iter().copied().map(&decode).collect::<Vec<_>>();
-        mmcs.verify_batch(root, dims, query as usize, &values[slot][0], &path).unwrap();
+        let path = paths[slot].iter().copied().map(&decode).collect::<Vec<_>>();
+        mmcs.verify_batch(root, dims, query as usize, &values[slot], &path).unwrap();
     }
 }
 

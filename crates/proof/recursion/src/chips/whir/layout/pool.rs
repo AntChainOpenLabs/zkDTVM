@@ -64,34 +64,29 @@ pub struct CorePoolCols<T, const N: usize = 3, const X: usize = 0> {
     pub global_finish_bits: [T; 17],
 }
 impl<T: AbstractField, const N: usize, const X: usize> CorePoolCols<T, N, X> {
-    fn integer(bits: &[T]) -> T {
-        bits.iter()
-            .enumerate()
-            .fold(T::zero(), |s, (i, bit)| s + bit.clone() * T::from_canonical_usize(1 << i))
-    }
     pub fn matrix(&self) -> T {
-        Self::integer(&self.matrix_bits)
+        crate::chips::whir::common::bit_value(&self.matrix_bits)
     }
     pub fn logical_width(&self) -> T {
-        Self::integer(&self.width_bits)
+        crate::chips::whir::common::bit_value(&self.width_bits)
     }
     pub fn blocks(&self) -> T {
-        Self::integer(&self.block_bits)
+        crate::chips::whir::common::bit_value(&self.block_bits)
     }
     pub fn spans(&self) -> T {
-        Self::integer(&self.span_bits)
+        crate::chips::whir::common::bit_value(&self.span_bits)
     }
     pub fn last_source(&self) -> T {
-        Self::integer(&self.source_bits)
+        crate::chips::whir::common::bit_value(&self.source_bits)
     }
     pub fn finish(&self) -> T {
-        Self::integer(&self.finish_bits)
+        crate::chips::whir::common::bit_value(&self.finish_bits)
     }
     pub fn global_index(&self) -> T {
-        Self::integer(&self.global_index_bits)
+        crate::chips::whir::common::bit_value(&self.global_index_bits)
     }
     pub fn global_base(&self) -> T {
-        Self::integer(&self.global_base_bits)
+        crate::chips::whir::common::bit_value(&self.global_base_bits)
     }
 }
 fn pb<AB: NativeAirBuilder<F = F>, const N: usize, const X: usize>(
@@ -618,7 +613,7 @@ impl<const N: usize, const X: usize> RecursionAirRows for CorePoolAir<N, X> {
 }
 
 #[cfg(test)]
-mod stage_b_tests {
+mod tests {
     use super::*;
     use crate::seal::config::EF;
     use p3_field::AbstractExtensionField;
@@ -628,7 +623,7 @@ mod stage_b_tests {
     };
 
     #[test]
-    fn merged_global_order_is_the_old_relation_after_alias_substitution_at_extension_points() {
+    fn global_order_matches_unmerged_relation_at_extension_points() {
         for seed in 1..=8 {
             let row = (0..CorePoolCols::<u8>::width())
                 .map(|i| EF::from_base_fn(|e| f(seed * 13 + i * 17 + e * 23)))

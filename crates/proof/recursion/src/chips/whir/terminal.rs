@@ -106,99 +106,108 @@ fn reverse(i: usize, n: usize) -> usize {
 }
 
 /// Immutable geometry is shared across child identities and covers all f=3..6.
-pub fn geometry() -> Vec<Geometry<F>> {
-    let mut rows = Vec::new();
-    for bits in 3..=6 {
-        let start = rows.len();
-        let len = 1usize << bits;
-        for i in 0..len {
-            rows.push(Geometry {
-                ordinal: F::zero(),
-                operations: F::zero(),
-                f: f(bits),
-                absorb: F::one(),
-                fold: F::zero(),
-                butterfly: F::zero(),
-                input_namespace: F::zero(),
-                first: F::zero(),
-                last: F::zero(),
-                stage: F::zero(),
-                left: f(i),
-                right: F::zero(),
-                left_input: f(i),
-                right_input: F::zero(),
-                twiddle: F::one(),
-                query_output: F::zero(),
-                left_fixed_mult: f(5),
-                right_fixed_mult: F::zero(),
-            });
-        }
-        for stage in 0..bits {
-            for i in 0..len >> (stage + 1) {
+pub fn geometry() -> &'static [Geometry<F>] {
+    static TABLE: std::sync::LazyLock<Vec<Geometry<F>>> = std::sync::LazyLock::new(|| {
+        let mut rows = Vec::with_capacity((3..=6).map(operation_count).sum());
+        for bits in 3..=6 {
+            let start = rows.len();
+            let len = 1usize << bits;
+            for i in 0..len {
                 rows.push(Geometry {
                     ordinal: F::zero(),
                     operations: F::zero(),
                     f: f(bits),
-                    absorb: F::zero(),
-                    fold: F::one(),
+                    absorb: F::one(),
+                    fold: F::zero(),
                     butterfly: F::zero(),
                     input_namespace: F::zero(),
                     first: F::zero(),
-                    last: f(usize::from(stage + 1 == bits)),
-                    stage: f(stage),
+                    last: F::zero(),
+                    stage: F::zero(),
                     left: f(i),
                     right: F::zero(),
-                    left_input: f(2 * i),
-                    right_input: f(2 * i + 1),
+                    left_input: f(i),
+                    right_input: F::zero(),
                     twiddle: F::one(),
                     query_output: F::zero(),
-                    left_fixed_mult: F::one(),
+                    left_fixed_mult: f(5),
                     right_fixed_mult: F::zero(),
                 });
             }
-        }
-        let size = len * 4;
-        let generator = F::two_adic_generator(bits + 2);
-        for stage in 0..bits {
-            let block_bits = stage + 2;
-            let block_size = size >> block_bits;
-            let half = block_size / 2;
-            for block in 0..1 << block_bits {
-                let twiddle =
-                    generator.exp_u64((reverse(block, block_bits) << (bits - stage - 1)) as u64);
-                for offset in 0..half {
-                    let left = block * block_size + offset;
-                    let right = left + half;
+            for stage in 0..bits {
+                for i in 0..len >> (stage + 1) {
                     rows.push(Geometry {
                         ordinal: F::zero(),
                         operations: F::zero(),
                         f: f(bits),
                         absorb: F::zero(),
-                        fold: F::zero(),
-                        butterfly: F::one(),
-                        input_namespace: f(usize::from(stage != 0)),
-                        first: f(usize::from(stage == 0)),
+                        fold: F::one(),
+                        butterfly: F::zero(),
+                        input_namespace: F::zero(),
+                        first: F::zero(),
                         last: f(usize::from(stage + 1 == bits)),
                         stage: f(stage),
-                        left: f(left),
-                        right: f(right),
-                        left_input: f(if stage == 0 { left % len } else { left }),
-                        right_input: f(if stage == 0 { right % len } else { right }),
-                        twiddle,
-                        query_output: f(usize::from(stage + 1 == bits)),
-                        left_fixed_mult: f(usize::from(stage + 1 != bits)),
-                        right_fixed_mult: f(usize::from(stage + 1 != bits)),
+                        left: f(i),
+                        right: F::zero(),
+                        left_input: f(2 * i),
+                        right_input: f(2 * i + 1),
+                        twiddle: F::one(),
+                        query_output: F::zero(),
+                        left_fixed_mult: F::one(),
+                        right_fixed_mult: F::zero(),
                     });
                 }
             }
+            let size = len * 4;
+            let generator = F::two_adic_generator(bits + 2);
+            for stage in 0..bits {
+                let block_bits = stage + 2;
+                let block_size = size >> block_bits;
+                let half = block_size / 2;
+                for block in 0..1 << block_bits {
+                    let twiddle = generator
+                        .exp_u64((reverse(block, block_bits) << (bits - stage - 1)) as u64);
+                    for offset in 0..half {
+                        let left = block * block_size + offset;
+                        let right = left + half;
+                        rows.push(Geometry {
+                            ordinal: F::zero(),
+                            operations: F::zero(),
+                            f: f(bits),
+                            absorb: F::zero(),
+                            fold: F::zero(),
+                            butterfly: F::one(),
+                            input_namespace: f(usize::from(stage != 0)),
+                            first: f(usize::from(stage == 0)),
+                            last: f(usize::from(stage + 1 == bits)),
+                            stage: f(stage),
+                            left: f(left),
+                            right: f(right),
+                            left_input: f(if stage == 0 { left % len } else { left }),
+                            right_input: f(if stage == 0 { right % len } else { right }),
+                            twiddle,
+                            query_output: f(usize::from(stage + 1 == bits)),
+                            left_fixed_mult: f(usize::from(stage + 1 != bits)),
+                            right_fixed_mult: f(usize::from(stage + 1 != bits)),
+                        });
+                    }
+                }
+            }
+            let operations = rows.len() - start;
+            assert_eq!(operations, operation_count(bits));
+            for (ordinal, row) in rows[start..].iter_mut().enumerate() {
+                row.ordinal = f(ordinal);
+                row.operations = f(operations);
+            }
         }
-        let operations = rows.len() - start;
-        for (ordinal, row) in rows[start..].iter_mut().enumerate() {
-            row.ordinal = f(ordinal);
-            row.operations = f(operations);
-        }
-    }
-    rows
+        rows
+    });
+    &TABLE
+}
+
+fn operations(bits: usize) -> &'static [Geometry<F>] {
+    let start: usize = (3..bits).map(operation_count).sum();
+    &geometry()[start..start + operation_count(bits)]
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -401,7 +410,6 @@ impl RecursionAirRows for CoreTerminalAir {
     fn generate_trace(&self, input: &RecursionRecord) -> CompressedMatrix<F> {
         use p3_field::{AbstractExtensionField, PrimeField32};
         let planned = self.num_rows(input).unwrap();
-        let table = geometry();
         let populated = input
             .proof_records
             .iter()
@@ -428,7 +436,7 @@ impl RecursionAirRows for CoreTerminalAir {
             header.geometry.operations = f(operation_count(bits));
 
             let query_counts = query_counts(core, bits);
-            for g in table.iter().filter(|g| g.f == f(bits)) {
+            for g in operations(bits) {
                 let q: &mut TerminalCols<F> = dst.next().unwrap().borrow_mut();
                 q.active = F::one();
                 q.proof = f(proof.proof_idx);
@@ -588,7 +596,7 @@ impl RecursionAirRows for CoreTerminalGeometryAir {
         let table = geometry();
         let mut values = vec![F::zero(); table.len() * PREP];
         for (dst, g) in values.chunks_exact_mut(PREP).zip(table) {
-            *<[_] as BorrowMut<Geometry<F>>>::borrow_mut(dst) = g;
+            *<[_] as BorrowMut<Geometry<F>>>::borrow_mut(dst) = g.clone();
         }
         Some(crate::chips::whir::common::compressed_values(values, PREP, 2048))
     }
@@ -633,7 +641,7 @@ impl RecursionAirRows for CoreTerminalGeometryAir {
 }
 
 #[cfg(test)]
-mod stage_b_tests {
+mod tests {
     use super::*;
     use crate::chips::interaction_full_air::record_check::check_row;
     use p3_field::{Field, PrimeField32};
@@ -821,7 +829,7 @@ pub(crate) fn record_ranges(
     let Some(core) = &proof.whir.compact else { return };
     let bits = core.terminal.evaluations.len().ilog2() as usize;
     let query_counts = query_counts(core, bits);
-    for g in geometry().iter().filter(|g| g.f == f(bits)) {
+    for g in operations(bits) {
         for demand in operation_demands(g, &query_counts) {
             ranges.record_byte(demand as u8);
             ranges.record_byte((prover_core::protocol::COMPACT_NUM_QUERIES - demand) as u8);

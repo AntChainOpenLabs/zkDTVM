@@ -57,7 +57,7 @@ fn c<AB: NativeAirBuilder<F = F>>(n: usize) -> AB::VarMaybeExt {
 }
 
 fn depth<AB: NativeAirBuilder<F = F>>(q: &Cols<AB::VarMaybeExt>) -> AB::VarMaybeExt {
-    q.depth.iter().enumerate().fold(AB::zero_maybe(), |n, (i, bit)| n + bit.clone() * f(1 << i))
+    super::common::unpack::<AB>(&q.depth)
 }
 
 #[derive(Clone, Copy, Debug)]

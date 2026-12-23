@@ -1,4 +1,5 @@
-//! Native authority owns trusted application keys and terminal pins, never PKs.
+//! Application verification keys, catalog roots, and trusted Seal and Apex pins.
+
 use super::{verify_bare_seal, OutputHash};
 use crate::{
     alu::AluKeys,
@@ -12,6 +13,7 @@ use crate::{
     packing,
     static_keys::StaticKeys,
 };
+use p3_field::AbstractField;
 use prover_core::{
     engine::proof::VerifyingKey,
     protocol::{
@@ -144,7 +146,7 @@ impl<'de> Deserialize<'de> for ApplicationKey {
 }
 
 impl ApplicationKey {
-    pub(super) fn from_registry(
+    pub(crate) fn from_registry(
         registry: &Registry,
         program_identity: [u8; 32],
         output_hash: OutputHash,
@@ -158,13 +160,17 @@ impl ApplicationKey {
                 application: registry.application,
                 exec_log: registry.cpu.log_capacity,
                 memory_log: registry.sorted_ram.log_capacity,
-                native: Profile::ALL.into_iter().map(|p| registry.key(p).clone()).collect(),
+                native: Profile::ALL
+                    .into_iter()
+                    .map(|profile| registry.key(profile).clone())
+                    .collect(),
                 catalogs: registry.providers.each_ref().map(|provider| provider.authority.clone()),
                 seal_app_id: [0; 32],
                 apex_pin: [0; 16],
             },
         }
     }
+
     pub(super) fn set_recursive_keys(&mut self, seal: zkdtvm_verifier::SealKey, pin: [u32; 16]) {
         self.inner.seal_app_id = *seal.as_bytes();
         self.inner.apex_pin = pin;
@@ -173,31 +179,40 @@ impl ApplicationKey {
     pub fn program_identity(&self) -> [u8; 32] {
         self.inner.program_identity
     }
+
     pub fn output_hash(&self) -> OutputHash {
         self.inner.output_hash
     }
+
     pub fn application(&self) -> Digest {
         self.inner.application
     }
+
     pub fn seal_key(&self) -> zkdtvm_verifier::SealKey {
         zkdtvm_verifier::SealKey::from_bytes(self.inner.seal_app_id)
     }
+
     pub(crate) fn pc_start(&self) -> F {
         self.inner.native[0].pc_start
     }
+
+    /// Rebuild the verification registry from keys stored in `Profile::ALL` order.
     pub fn registry(&self) -> Result<Registry<(), ()>, String> {
         let key = |profile: Profile| self.inner.native[profile as usize].clone();
         let computation = Profile::ALL
             .into_iter()
             .filter_map(|profile| {
-                if let Some(p) = packing::numeric_profile(profile) {
+                if let Some(kind) = packing::numeric_profile(profile) {
                     Some((
                         profile,
-                        ComputationKeys::Numeric(NumericKeys::from_verifying(key(profile), p)),
+                        ComputationKeys::Numeric(NumericKeys::from_verifying(key(profile), kind)),
                     ))
                 } else {
-                    packing::hash_profile(profile).map(|p| {
-                        (profile, ComputationKeys::Hash(HashKeys::from_verifying(key(profile), p)))
+                    packing::hash_profile(profile).map(|kind| {
+                        (
+                            profile,
+                            ComputationKeys::Hash(HashKeys::from_verifying(key(profile), kind)),
+                        )
                     })
                 }
             })
@@ -206,6 +221,8 @@ impl ApplicationKey {
             facts: (),
             cpu: CpuKeys::from_verifying(key(Profile::Cpu), self.inner.exec_log),
             alu: AluKeys::from_verifying(
+                key(Profile::WideHigh),
+                key(Profile::ByteMem),
                 key(Profile::Bitwise),
                 key(Profile::Shift),
                 key(Profile::Mul),
@@ -233,6 +250,7 @@ impl ApplicationKey {
             application: self.inner.application,
         })
     }
+
     fn check_output(&self, fields: &[F], public: &[u8]) -> Result<(), String> {
         let statement = statement::Statement::from_fields(fields)?;
         if statement.output != self.inner.output_hash.digest(public) {
@@ -240,6 +258,7 @@ impl ApplicationKey {
         }
         Ok(())
     }
+
     pub fn verify_seal(&self, proof: &recursion::SealProof, public: &[u8]) -> Result<(), String> {
         verify_bare_seal(&self.seal_key(), proof.as_bytes(), Some(public)).map(|_| ())
     }
@@ -257,4 +276,3 @@ impl ApplicationKey {
         key.verify(proof, self.inner.application).map_err(str::to_owned)
     }
 }
-use p3_field::AbstractField;

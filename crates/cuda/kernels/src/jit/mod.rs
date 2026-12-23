@@ -7,7 +7,7 @@ mod emit;
 mod module;
 
 pub use cache::CubinCache;
-pub use codegen::uses_boolean_basis;
+pub use codegen::{uses_boolean_basis, uses_paired_basis};
 pub use module::*;
 
 use prover_core::KoalaBear as F;

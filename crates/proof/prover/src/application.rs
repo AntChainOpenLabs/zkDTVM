@@ -1,16 +1,20 @@
 //! Native application authority and exact readers prepared before stdin.
+
 use super::{bridge::PreparedRegions, packet::Registry, window::Program};
-use aot::runner::WindowRunner;
+use aot::runner::rv64::Program as WindowRunner;
 use prover_core::engine::working_set::{Lease, WorkingSet};
 pub use recursion::seal::ladder::RetentionMode;
 use recursion::seal::ladder::{Ladder, LadderKeys, PhysicalProfile};
-use rv32::Image;
+use rv64::Image;
 use std::sync::Arc;
 pub use zkdtvm_verifier::OutputHash;
 
 mod key;
 pub(crate) use key::application_digest;
 pub use key::{native_profile, ApplicationKey};
+
+/// Decoded RV64 program and initial RAM cells as `(byte address, value)` pairs in address order.
+pub type GuestImage = (Arc<Image>, Arc<[(u64, u64)]>);
 
 fn seal_catalog() -> Result<&'static zkdtvm_verifier::air::BakedCatalog, String> {
     zkdtvm_verifier::Verifier::new()
@@ -19,30 +23,30 @@ fn seal_catalog() -> Result<&'static zkdtvm_verifier::air::BakedCatalog, String>
 }
 
 pub fn derive_seal_key(
-    image: Image,
+    image: GuestImage,
     elf_sha256: [u8; 32],
     output_hash: OutputHash,
 ) -> Result<zkdtvm_verifier::SealKey, String> {
     let authority = build_application_authority(
-        Arc::new(image),
+        image,
         elf_sha256,
         output_hash,
         RetentionMode::KeyOnly,
-        rv32_air::cpu::LOG_CAPACITY,
+        rv64_air::cpu::LOG_CAPACITY,
         Some(WorkingSet::new(usize::MAX)),
     )?;
     Ok(authority.seal_key())
 }
 
 fn prepare_registry(
-    image: &Image,
+    (image, cells): GuestImage,
     program_identity: [u8; 32],
     exec_log: usize,
     budget: Option<Arc<WorkingSet>>,
     output_hash: OutputHash,
 ) -> Result<Registry, String> {
     Registry::setup_with_budget(
-        Program::from_image(image),
+        Program::from_image(image, cells)?,
         program_identity,
         exec_log,
         super::memory::MAX_MEMORY_LOG_CAPACITY,
@@ -81,46 +85,53 @@ pub fn verify_bare_seal(
         .map_err(|error| error.to_string())
 }
 
-/// Capture can own one pending payload in addition to these resident jobs.
 pub(super) const MAX_RESIDENT: usize = 3;
 
 pub(super) struct RuntimeConfig {
     pub resident: usize,
     pub manifest: usize,
-    pub cpu_group_width: usize,
 }
 
 impl RuntimeConfig {
-    fn prepare(backend: &impl crate::backend::CoreBackend) -> Self {
+    pub(super) fn prepare(backend: &impl crate::backend::CoreBackend) -> Self {
         let resident = if backend.worker_count() == 2 { MAX_RESIDENT } else { 2 };
-        let manifest = if backend.uses_packed_originals() { MAX_RESIDENT } else { resident };
-        Self { resident, manifest, cpu_group_width: 5 }
+        let manifest = if backend.uses_packed_originals() {
+            let extra_prefetch_slot = backend.worker_count() == 1
+                && std::env::var_os("ZKDTVM_PREFETCH_EXTRA_SLOT").as_deref()
+                    == Some(std::ffi::OsStr::new("1"));
+            MAX_RESIDENT + usize::from(extra_prefetch_slot)
+        } else {
+            resident
+        };
+        Self { resident, manifest }
     }
 }
 
 pub struct ApplicationProver<B: crate::backend::CoreBackend> {
+    // Drain the runner before returning the program credit held by the authority.
+    pub(super) execution: PreparedExecution,
     authority: Arc<ApplicationAuthority>,
     pub(super) prepared_backend: PreparedBackend<B>,
-    pub(super) execution: PreparedExecution,
     #[cfg(feature = "test-utils")]
     pub(super) qualification_mode: Option<zkdtvm_verifier::SealMode>,
 }
 
 /// Application identities and circuit data prepared without a device or executable window.
 pub struct ApplicationAuthority {
-    key: ApplicationKey,
-    keys: LadderKeys,
+    seal: zkdtvm_verifier::SealKey,
     proving: Option<ProvingAuthority>,
 }
 
 impl ApplicationAuthority {
     pub fn seal_key(&self) -> zkdtvm_verifier::SealKey {
-        self.keys.seal
+        self.seal
     }
 }
 
 pub(super) struct ProvingAuthority {
-    image: Arc<Image>,
+    program_identity: [u8; 32],
+    pub(super) output_hash: OutputHash,
+    apex_pin: [u32; 16],
     pub registry: Registry,
     pub working_set: Arc<WorkingSet>,
     _program_storage: Lease,
@@ -143,7 +154,8 @@ pub struct PreparedExecution {
 impl<B: crate::backend::CoreBackend> ApplicationProver<B> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn prepare_fixed_windows(&mut self) -> Result<(), String> {
-        self.execution = attach_execution(&self.authority, true)?;
+        self.execution =
+            attach_execution(&self.authority, true, self.prepared_backend.runtime.manifest)?;
         Ok(())
     }
 
@@ -152,7 +164,11 @@ impl<B: crate::backend::CoreBackend> ApplicationProver<B> {
     }
 
     pub fn verifying_key(&self) -> ApplicationKey {
-        self.authority.key.clone()
+        let data = self.proving();
+        let mut key =
+            ApplicationKey::from_registry(&data.registry, data.program_identity, data.output_hash);
+        key.set_recursive_keys(self.seal_key(), data.apex_pin);
+        key
     }
 
     pub fn registry(&self) -> &Registry {
@@ -175,7 +191,7 @@ impl<B: crate::backend::CoreBackend> ApplicationProver<B> {
     /// execution backend that will use the resulting roots and exact readers.
     pub fn prepare_on(
         backend: B,
-        image: Arc<Image>,
+        image: GuestImage,
         program_identity: [u8; 32],
         host: &WorkingSet,
     ) -> Result<Self, String> {
@@ -190,7 +206,7 @@ impl<B: crate::backend::CoreBackend> ApplicationProver<B> {
 
     pub fn prepare_on_with_output_hash(
         backend: B,
-        image: Arc<Image>,
+        image: GuestImage,
         program_identity: [u8; 32],
         host: &WorkingSet,
         output_hash: OutputHash,
@@ -200,7 +216,7 @@ impl<B: crate::backend::CoreBackend> ApplicationProver<B> {
             image,
             program_identity,
             host,
-            rv32_air::cpu::LOG_CAPACITY,
+            rv64_air::cpu::LOG_CAPACITY,
             output_hash,
         )
     }
@@ -212,7 +228,7 @@ impl<B: crate::backend::CoreBackend> ApplicationProver<B> {
 
     pub(super) fn prepare_native(
         backend: B,
-        image: Arc<Image>,
+        image: GuestImage,
         program_identity: [u8; 32],
         host: &WorkingSet,
         exec_log: usize,
@@ -227,7 +243,7 @@ impl<B: crate::backend::CoreBackend> ApplicationProver<B> {
             Some(host.application()),
         )?);
         let prepared_backend = attach_backend(&authority, backend)?;
-        let execution = attach_execution(&authority, false)?;
+        let execution = attach_execution(&authority, false, prepared_backend.runtime.manifest)?;
         Ok(Self {
             authority,
             prepared_backend,
@@ -239,7 +255,7 @@ impl<B: crate::backend::CoreBackend> ApplicationProver<B> {
 }
 
 pub fn build_application_authority(
-    image: Arc<Image>,
+    (image, cells): GuestImage,
     program_identity: [u8; 32],
     output_hash: OutputHash,
     retention: RetentionMode,
@@ -251,7 +267,9 @@ pub fn build_application_authority(
     }
     let _dft = working_set.as_ref().map(WorkingSet::prepare_cpu_dft).transpose()?;
     let program_storage = if let Some(working_set) = &working_set {
-        let lanes=<<prover_core::protocol::Val as p3_field::Field>::Packing as p3_field::PackedValue>::WIDTH;
+        use p3_field::{Field, PackedValue};
+
+        let lanes = <<prover_core::protocol::Val as Field>::Packing as PackedValue>::WIDTH;
         if prover_core::diag_enabled() {
             tracing::debug!(target: "zkdtvm::diagnostics",
                 "ZKDTVM_HART_PREPARE rayon={} packed_lanes={lanes} host_limit_bytes={}",
@@ -259,16 +277,15 @@ pub fn build_application_authority(
                 working_set.limit()
             );
         }
-        let program_bytes = image
-            .memory_image
+        let program_bytes = cells
             .len()
             .checked_mul(128)
-            .and_then(|n| {
-                n.checked_add(
+            .and_then(|cell_bytes| {
+                cell_bytes.checked_add(
                     image.instructions.len()
-                        * (std::mem::size_of::<rv32::Inst>()
-                            + std::mem::size_of::<rv32_air::cpu::RomRow>()
-                            + std::mem::size_of::<rv32::native_record::CpuRomRecord>()),
+                        * (std::mem::size_of::<rv64::Inst>()
+                            + std::mem::size_of::<rv64_air::cpu::rom::RomRow>()
+                            + std::mem::size_of::<rv64::native_record::CpuRomRecord>()),
                 )
             })
             .ok_or("program storage size")?;
@@ -276,11 +293,19 @@ pub fn build_application_authority(
     } else {
         None
     };
-    let registry =
-        prepare_registry(&image, program_identity, exec_log, working_set.clone(), output_hash)?;
+    let registry = prepare_registry(
+        (image, cells),
+        program_identity,
+        exec_log,
+        working_set.clone(),
+        output_hash,
+    )?;
     let (regional, regions) = PreparedRegions::prepare(&registry, retention)?;
-    let profile = PhysicalProfile { application: registry.application, entry_pc: image.pc_start };
-    let mut key = ApplicationKey::from_registry(&registry, program_identity, output_hash);
+    // The profile uses the instruction index (the guest byte PC divided by four).
+    let profile = PhysicalProfile {
+        application: registry.application,
+        entry_pc: registry.facts.program.entry_index,
+    };
     let retained = if let Some(regions) = regions {
         Some((registry, regions))
     } else {
@@ -295,13 +320,14 @@ pub fn build_application_authority(
         output_hash,
         retention,
     )?;
-    key.set_recursive_keys(keys.seal, keys.complete.pin());
     let proving = retained.map(|(registry, regions)| {
         let payload_slot_bytes =
             registry.cpu.event_memory_bound(registry.facts.program.rom.len()).div_ceil(1 << 20)
                 * (1 << 20);
         ProvingAuthority {
-            image,
+            program_identity,
+            output_hash,
+            apex_pin: keys.complete.pin(),
             registry,
             regions,
             working_set: working_set.expect("admitted proving working set"),
@@ -310,7 +336,7 @@ pub fn build_application_authority(
             payload_slot_bytes,
         }
     });
-    Ok(ApplicationAuthority { key, keys, proving })
+    Ok(ApplicationAuthority { seal: keys.seal, proving })
 }
 
 pub fn attach_backend<B: crate::backend::CoreBackend>(
@@ -321,15 +347,17 @@ pub fn attach_backend<B: crate::backend::CoreBackend>(
         authority.proving.as_ref().ok_or("backend requires proving authority")?;
     let runtime = RuntimeConfig::prepare(&backend);
     let device_inputs = if backend.uses_packed_originals() {
-        let rom = backend.prepare_cpu_rom(&registry.facts.program.rom_records)?;
+        let rom = backend
+            .prepare_cpu_rom(registry.facts.program.rom_records())?
+            .ok_or("RV64 GPU ROM not prepared")?;
         let image = super::dictionary::image_rows(&registry.facts.program.ordered_memory)
-            .map(|row| rv32::native_record::RamImageEntry {
+            .map(|row| rv64::native_record::RamImageEntry {
                 lower: row.lower,
                 upper: row.upper,
                 value: row.value,
             })
             .collect::<Vec<_>>();
-        crate::backend::DeviceInputs { rom, image: backend.prepare_ram_image(&image)? }
+        crate::backend::DeviceInputs { rom: Some(rom), image: backend.prepare_ram_image(&image)? }
     } else {
         crate::backend::DeviceInputs { rom: None, image: None }
     };
@@ -362,12 +390,14 @@ pub fn attach_backend<B: crate::backend::CoreBackend>(
     Ok(PreparedBackend { backend, device_inputs, runtime })
 }
 
-pub fn attach_execution(
+fn attach_execution(
     authority: &ApplicationAuthority,
     fixed_windows: bool,
+    manifest_slots: usize,
 ) -> Result<PreparedExecution, String> {
     let data = authority.proving.as_ref().ok_or("execution requires proving authority")?;
-    let (window_runner, storage) = if fixed_windows {
+    let program = &data.registry.facts.program;
+    let execution = if fixed_windows {
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         return Err("fixed-window execution requires Linux x86-64".into());
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -375,18 +405,24 @@ pub fn attach_execution(
             let storage =
                 data.working_set.reserve(WindowRunner::RESIDENT_BYTES, "prepared guest RAM")?;
             let runner = WindowRunner::prepare(
-                Arc::clone(&data.image),
-                &authority.key.program_identity(),
-                &data.registry.facts.program.ordered_memory,
+                Arc::clone(&program.image),
+                data.program_identity,
+                &program.ordered_memory,
+                &aot::runner::cache_dir()?,
             )?;
-            (runner, Some(storage))
+            PreparedExecution { window_runner: runner, _window_storage: Some(storage) }
         }
     } else {
-        (WindowRunner::portable(Arc::clone(&data.image), data.registry.cpu.log_capacity), None)
+        let runner = WindowRunner::portable(
+            Arc::clone(&program.image),
+            Arc::clone(&program.ordered_memory),
+            data.registry.cpu.log_capacity,
+        );
+        PreparedExecution { window_runner: runner, _window_storage: None }
     };
-    // The producer can own the next sealed handoff while every resident worker is occupied.
+    // Capture may hold the next payload while all manifest slots are occupied.
     data.working_set.finish_preparation(
-        super::window::capture_memory_need() + (MAX_RESIDENT + 1) * data.payload_slot_bytes,
+        super::window::capture_memory_need() + (manifest_slots + 1) * data.payload_slot_bytes,
     )?;
-    Ok(PreparedExecution { window_runner, _window_storage: storage })
+    Ok(execution)
 }

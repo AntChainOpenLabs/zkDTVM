@@ -1,6 +1,8 @@
 //! Ethereum recovery values and integer witness for the short verification relation.
+
 use super::Secp256k1BaseField;
 use crate::params::FieldParameters;
+use abi::k1_recover::{INPUT_BYTES, OUTPUT_BYTES};
 use k256::{
     elliptic_curve::{
         bigint::U256,
@@ -13,11 +15,19 @@ use k256::{
 use num::{BigInt, BigUint, Integer, One, Signed, Zero};
 use std::{array::from_fn, sync::OnceLock};
 
-use abi::k1_recover::{INPUT_BYTES, OUTPUT_BYTES};
 pub const ORDER_LE: [u8; 32] = [
     0x41, 0x41, 0x36, 0xd0, 0x8c, 0x5e, 0xd2, 0xbf, 0x3b, 0xa0, 0x48, 0xaf, 0xe6, 0xdc, 0xae, 0xba,
     0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 ];
+
+/// Inputs and host result saved together so replay can check the call before reusing its result.
+pub struct CapturedRecovery {
+    /// Big-endian message digest followed by the little-endian signature scalars `r` and `s`.
+    pub input: [u8; INPUT_BYTES],
+    /// Whether the ephemeral point's y-coordinate is odd, as selected by the recovery ID.
+    pub odd: bool,
+    pub result: Recovery,
+}
 
 #[derive(Clone)]
 pub enum Recovery {
@@ -53,13 +63,13 @@ fn scalar_from_le(mut bytes: [u8; 32]) -> Option<Scalar> {
 
 /// A raw Ethereum signature accepts either half of the scalar field for s.
 /// The caller chooses the parity from the already validated recovery ID.
-pub fn recover(input: &[u8; INPUT_BYTES], odd: bool) -> Recovery {
+pub fn recover(input: &[u8; INPUT_BYTES], ephemeral_y_is_odd: bool) -> Recovery {
     let [message, r, s] = input.as_chunks::<32>().0 else { unreachable!() };
     let (Some(scalar_r), Some(scalar_s)) = (scalar_from_le(*r), scalar_from_le(*s)) else {
         return Recovery::InvalidScalar;
     };
     let mut compressed = [0; 33];
-    compressed[0] = 2 + u8::from(odd);
+    compressed[0] = 2 + u8::from(ephemeral_y_is_odd);
     for (dst, src) in compressed[1..].iter_mut().zip(r.iter().rev()) {
         *dst = *src;
     }
@@ -221,7 +231,7 @@ fn reduce_basis(mut basis: Basis) -> Vector {
     basis.into_iter().next().unwrap()
 }
 
-/// Find [u0,u1,v0,v1] with U = (s/r)V, where U and V use the fixed K1 endomorphism.
+/// Find `[u0, u1, v0, v1]` with `U = (s/r)V`, where U and V use the fixed K1 endomorphism.
 /// The primitive computes the witness independently of the proof schedule.
 pub fn short_relation(input: &[u8; INPUT_BYTES]) -> Option<ShortRelation> {
     use num::bigint::Sign;

@@ -100,6 +100,22 @@ pub enum WeierstrassPoint<const N: usize> {
     Affine([u32; N]),
 }
 
+impl<const N: usize> WeierstrassPoint<N> {
+    pub(crate) fn limbs_ref(&self) -> &[u32; N] {
+        match self {
+            Self::Infinity => panic!("Infinity point has no limbs"),
+            Self::Affine(limbs) => limbs,
+        }
+    }
+
+    pub(crate) fn limbs_mut(&mut self) -> &mut [u32; N] {
+        match self {
+            Self::Infinity => panic!("Infinity point has no limbs"),
+            Self::Affine(limbs) => limbs,
+        }
+    }
+}
+
 /// A trait for affine points on Weierstrass curves.
 pub trait WeierstrassAffinePoint<const N: usize>: AffinePoint<N> {
     /// The infinity point representation of the Weierstrass curve. Typically an enum variant.

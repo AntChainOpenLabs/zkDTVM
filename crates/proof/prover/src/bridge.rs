@@ -3,6 +3,7 @@
 use super::{
     packet::{ClosedOutput, Registry},
     reader,
+    unit::{Forecast, GroupRole},
 };
 use p3_field::PrimeField32;
 use prover_core::{
@@ -90,8 +91,7 @@ pub(super) struct RequestPlan {
     pub region_work: Vec<ProducerWork>,
     pub direct: bool,
     pub folds: Vec<FoldJob>,
-    pub seal_size_upper_bound: Option<usize>,
-    pub seal_work: Option<ProducerWork>,
+    pub seal_work: ProducerWork,
     pub peak: usize,
     pub deferred_regions: Vec<bool>,
 }
@@ -188,6 +188,56 @@ struct ScoredPlan {
     graph: RequestPlan,
 }
 
+// Reconsider Direct after ranking only when it uses the same regions and
+// cohorts as Single. Streaming can overlap part of the extra Seal work.
+fn prefer_streaming_terminal(
+    candidates: &mut [ScoredPlan],
+    topology: ExecutionTopology,
+    rates: DeviceRates,
+    available_bytes: usize,
+) -> bool {
+    if topology.worker_count != 1 || topology.cooperative_stage || !topology.streaming_seal {
+        return false;
+    }
+    let eligible = |plan: &ScoredPlan| {
+        plan.graph.regions.len() == 1
+            && plan.graph.folds.is_empty()
+            && plan.graph.peak <= available_bytes
+            && plan
+                .size
+                .is_some_and(|bytes| bytes <= recursion::seal::proof::TARGET_SEAL_PROOF_BYTES)
+            && plan.seconds.is_finite()
+    };
+    let Some(single) = candidates.first().filter(|plan| !plan.graph.direct && eligible(plan))
+    else {
+        return false;
+    };
+    let Some(direct_index) = candidates.iter().position(|plan| plan.graph.direct && eligible(plan))
+    else {
+        return false;
+    };
+    let direct = &candidates[direct_index];
+    if direct.graph.regions != single.graph.regions
+        || direct.graph.cohorts() != single.graph.cohorts()
+    {
+        return false;
+    }
+    // Paired single-device runs exposed 57–66% of the estimated increment.
+    // Charge 75% of the extra Seal execution time and keep all other costs.
+    const SEAL_INCREMENT_DISCOUNT: f64 = 0.25;
+    let seal_seconds = |plan: &ScoredPlan| rates.price(&plan.graph.seal_work.ops).lane_exec;
+    let extra_seal_seconds = seal_seconds(direct) - seal_seconds(single);
+    if !extra_seal_seconds.is_finite()
+        || extra_seal_seconds <= 0.0
+        || direct.seconds - SEAL_INCREMENT_DISCOUNT * extra_seal_seconds >= single.seconds
+    {
+        return false;
+    }
+    // Keep Single first among compatible fallbacks.
+    candidates[..=direct_index].rotate_right(1);
+    true
+}
+
 struct Component {
     id: u16,
     plan: Option<Arc<ExecutionPlan>>,
@@ -225,7 +275,7 @@ pub struct PreparedRegions {
     prepared: Vec<Prep>,
     catalog: [PreparedCatalog<ProverData<NativeRecursiveSuite>>; 2],
     readers: BTreeMap<Profile, Component>,
-    shared_readers: BTreeMap<(Profile, usize), Component>,
+    shared_readers: BTreeMap<(GroupRole, usize), Component>,
     joins: [Vec<Join>; 2],
     entry_pc: u32,
     sources: recursive::SourceCatalog,
@@ -294,24 +344,24 @@ impl PreparedRegions {
             );
         }
         let mut shared_readers = BTreeMap::new();
-        for profile in Profile::ALL {
-            for members in 2..=super::unit::max_shared_members(profile) {
-                let fragment =
-                    reader::compile_group(registry, profile, members).map_err(|error| {
-                        format!("native group geometry {profile:?}/{members}: {error}")
-                    })?;
-                shared_readers.insert(
-                    (profile, members),
-                    insert(
-                        ComponentRole::SharedFragment {
-                            profile: profile as u8,
-                            members: members as u8,
-                        },
-                        fragment.program,
-                        fragment.tape,
-                    )?,
-                );
-            }
+        let uniform_groups = Profile::ALL.into_iter().flat_map(|profile| {
+            (2..=super::unit::max_shared_members(profile))
+                .map(move |members| (GroupRole::Uniform(profile), members))
+        });
+        for (role, members) in uniform_groups.chain([(GroupRole::HighByte, 2)]) {
+            let fragment = reader::compile_group(registry, role, members)
+                .map_err(|error| format!("native group geometry {role:?}/{members}: {error}"))?;
+            shared_readers.insert(
+                (role, members),
+                insert(
+                    ComponentRole::SharedFragment {
+                        profile: role.catalog_tag(),
+                        members: members as u8,
+                    },
+                    fragment.program,
+                    fragment.tape,
+                )?,
+            );
         }
         let catalog_size = 1 + readers.len() + shared_readers.len();
         let mut joins = [Vec::new(), Vec::new()];
@@ -343,6 +393,8 @@ impl PreparedRegions {
             Profile::RamOrigin,
             Profile::SortedRam,
             Profile::Bitwise,
+            Profile::WideHigh,
+            Profile::ByteMem,
             Profile::Shift,
             Profile::Mul,
             Profile::Program,
@@ -467,20 +519,20 @@ impl PreparedRegions {
         members: &[super::unit::TailMember],
         was_retained: bool,
     ) -> Result<FragmentWork, String> {
-        let shape =
-            facts.names.iter().cloned().zip(facts.heights.iter().copied()).collect::<Vec<_>>();
-        self.estimate_geometry(registry, profile, &shape, members, was_retained)
+        let shape = facts.names.iter().map(String::as_str).zip(facts.heights.iter().copied());
+        self.estimate_geometry(registry, profile, shape, members, was_retained, Forecast::Schedule)
     }
 
     /// Arithmetic/Main geometry is owned by the same shape builders as the
     /// committed sources. The reader costs each real Compact context once.
-    fn estimate_geometry(
+    fn estimate_geometry<'a>(
         &self,
         registry: &Registry,
         profile: Profile,
-        shape: &[(String, usize)],
+        mut shape: impl ExactSizeIterator<Item = (&'a str, usize)>,
         members: &[super::unit::TailMember],
         was_retained: bool,
+        usage: Forecast,
     ) -> Result<FragmentWork, String> {
         use pcs::whir::{paired::CompactGeometry, PairedBatchKind};
         let reader = self.readers.get(&profile).ok_or("unprepared native fragment")?;
@@ -494,11 +546,8 @@ impl PreparedRegions {
             let mut height = 0;
             let mut accounts = 0;
             for (member, source) in members.iter().zip(shape) {
-                let member = registry.forecast_shard(
-                    member.profile,
-                    std::slice::from_ref(source),
-                    geometry,
-                )?;
+                let member =
+                    registry.forecast_shard(member.profile, &mut [source], geometry, usage)?;
                 ops.row_ops += member.row_ops;
                 for (kind, dims) in member.batches {
                     match kind {
@@ -519,7 +568,11 @@ impl PreparedRegions {
             }
             (batches, degree, height, accounts)
         } else {
-            let source = registry.forecast_shard(profile, shape, geometry)?;
+            let source = if shape.len() == 1 {
+                registry.forecast_shard(profile, &mut [shape.next().unwrap()], geometry, usage)?
+            } else {
+                registry.forecast_shard(profile, &mut shape.collect::<Vec<_>>(), geometry, usage)?
+            };
             ops.row_ops = source.row_ops;
             (source.batches, source.degree, source.log_height, usize::from(source.counted))
         };
@@ -546,25 +599,27 @@ impl PreparedRegions {
     pub(super) fn estimate_group(
         &self,
         registry: &Registry,
-        profile: Profile,
+        role: GroupRole,
         shapes: &[(&str, usize)],
     ) -> Result<FragmentWork, String> {
         use pcs::whir::{paired::CompactGeometry, PairedBatchKind};
         let geometry = CompactGeometry::CORE;
         let reader =
-            self.shared_readers.get(&(profile, shapes.len())).ok_or("unprepared shared reader")?;
+            self.shared_readers.get(&(role, shapes.len())).ok_or("unprepared shared reader")?;
+        let profiles = role.profiles(shapes.len()).ok_or("shared forecast profiles")?;
+        let first_profile = profiles[0];
         let mut batches = Vec::new();
         let mut auxiliary = Vec::new();
         let mut degree_height = 0;
         let mut max_height = 0;
-        let mut observations = 40 + registry.descriptor_fields(profile) + 12 * shapes.len();
+        let mut observations = 40 + registry.descriptor_fields(first_profile) + 12 * shapes.len();
         let mut samples = 0;
         let mut flushes = 4;
         let mut accounts = 0;
         let mut ops = WorkVector::new(StageKind::NativeClose);
-        for &(name, height) in shapes {
+        for (&shape, profile) in shapes.iter().zip(profiles) {
             let member =
-                registry.forecast_shard(profile, &[(name.to_owned(), height)], geometry)?;
+                registry.forecast_shard(profile, &mut [shape], geometry, Forecast::Schedule)?;
             ops.row_ops += member.row_ops;
             for (kind, dims) in member.batches {
                 if kind == PairedBatchKind::P {
@@ -594,7 +649,7 @@ impl PreparedRegions {
         self.estimate_opening(
             registry,
             reader.id,
-            profile,
+            first_profile,
             geometry,
             &batches,
             observations,
@@ -735,7 +790,8 @@ impl PreparedRegions {
         let [shape] = members else {
             return false;
         };
-        self.estimate_geometry(registry, profile, shape, &[], false)
+        let shape = shape.iter().map(|(name, h)| (name.as_str(), *h));
+        self.estimate_geometry(registry, profile, shape, &[], false, Forecast::Reader)
             .is_ok_and(|fragment| self.forecast(&[fragment], false, offloaded_codewords).is_ok())
     }
 
@@ -1022,19 +1078,13 @@ impl PreparedRegions {
         start: usize,
         max_regions: usize,
         context: &PartitionContext<'_>,
-        memo: &mut BTreeMap<(usize, usize, usize), [Vec<Subtree>; FRONTIER_CAPACITY]>,
     ) -> [Vec<Subtree>; FRONTIER_CAPACITY] {
-        let key = (start, fragments.len(), max_regions);
-        if let Some(cached) = memo.get(&key) {
-            return cached.clone();
-        }
         let end = start + fragments.len();
         let choices = context.choices;
         let mut results: [Vec<Subtree>; FRONTIER_CAPACITY] = std::array::from_fn(|_| Vec::new());
         if choices[start].shared_main_follower
             || choices.get(end).is_some_and(|choice| choice.shared_main_follower)
         {
-            memo.insert(key, results.clone());
             return results;
         }
         let offloaded = context.topology.device_offloaded_codewords;
@@ -1056,7 +1106,6 @@ impl PreparedRegions {
             }
         }
         if fragments.len() <= 1 || max_regions <= 1 {
-            memo.insert(key, results.clone());
             return results;
         }
         let split = prover_core::schema::manifest::physical::left_count(fragments.len());
@@ -1064,11 +1113,10 @@ impl PreparedRegions {
         let left_min = left.len().div_ceil(MAX_FRAGMENTS);
         let right_min = right.len().div_ceil(MAX_FRAGMENTS);
         if left_min + right_min > max_regions {
-            memo.insert(key, results.clone());
             return results;
         }
-        let left = self.subtree(left, start, max_regions - right_min, context, memo);
-        let right = self.subtree(right, start + split, max_regions - left_min, context, memo);
+        let left = self.subtree(left, start, max_regions - right_min, context);
+        let right = self.subtree(right, start + split, max_regions - left_min, context);
         for (i, left) in left.iter().enumerate() {
             for (j, right) in right.iter().enumerate().take(FRONTIER_CAPACITY - i - 1) {
                 for l in left {
@@ -1172,7 +1220,6 @@ impl PreparedRegions {
         for bucket in &mut results {
             prune_bucket(bucket);
         }
-        memo.insert(key, results.clone());
         results
     }
 
@@ -1265,7 +1312,7 @@ impl PreparedRegions {
             &folds,
             &dispatch,
             apex.map(|work| rates.price(&work.ops)),
-            graph.seal_work.map(|work| rates.price(&work.ops)),
+            rates.price(&graph.seal_work.ops),
         );
         graph.native_order = dispatch
             .iter()
@@ -1277,7 +1324,7 @@ impl PreparedRegions {
             })
             .collect();
 
-        let size = graph.seal_work.and_then(|work| work.predicted_seal_bytes);
+        let size = graph.seal_work.predicted_seal_bytes;
         let above_target =
             size.is_some_and(|bytes| bytes > recursion::seal::proof::TARGET_SEAL_PROOF_BYTES);
         ScoredPlan { above_target, seconds, size, graph }
@@ -1326,19 +1373,17 @@ impl PreparedRegions {
             input.add(work.next);
         }
         let apex = if graph.direct {
-            graph.seal_work =
-                Some(context.ladder.seal_work(SealMode::Direct, input, offloaded).ok()?);
+            graph.seal_work = context.ladder.seal_work(SealMode::Direct, input, offloaded).ok()?;
             None
         } else {
             let (work, seal) =
                 context.ladder.terminal_work(input, live.len(), true, offloaded).ok()?;
-            graph.seal_work = seal;
+            graph.seal_work = seal?;
             peak = peak.max(live_bytes + work.workspace + work.output_bytes);
             live_bytes = work.output_bytes;
             Some(work)
         };
-        let seal = graph.seal_work?;
-        graph.seal_size_upper_bound = seal.seal_size_upper_bound;
+        let seal = graph.seal_work;
         graph.peak = peak.max(live_bytes + seal.workspace + seal.output_bytes);
         (graph.peak <= context.capacity).then(|| self.score(graph, fragments, context, apex))
     }
@@ -1348,7 +1393,6 @@ impl PreparedRegions {
         fragments: &[FragmentWork],
         choices: &[GroupChoices],
         ladder: &Ladder,
-        wants_seal: bool,
         topology: ExecutionTopology,
         rates: DeviceRates,
         early_device_bytes: usize,
@@ -1373,36 +1417,30 @@ impl PreparedRegions {
         if count <= MAX_FRAGMENTS && matches!(qualification_mode, Some(SealMode::Direct) | None) {
             let packed = self.pack_fragment_work(fragments, 0, choices);
             if let Ok(work) = self.forecast(&packed, true, offloaded) {
-                let seal = wants_seal
-                    .then(|| ladder.seal_work(SealMode::Direct, work.next, offloaded))
-                    .transpose();
-                if let Ok(seal) = seal {
+                if let Ok(seal) = ladder.seal_work(SealMode::Direct, work.next, offloaded) {
+                    let terminal_peak = work.output_bytes + seal.workspace + seal.output_bytes;
                     let originals = packed.iter().map(|f| f.original_bytes).sum::<usize>();
                     if originals + work.workspace + work.output_bytes <= capacity
-                        && seal.is_none_or(|s| {
-                            work.output_bytes + s.workspace + s.output_bytes <= capacity
-                        })
+                        && terminal_peak <= capacity
                     {
-                        candidates.push(self.score(
-                            RequestPlan {
-                                regions: std::iter::once(0..count).collect(),
-                                region_work: vec![work],
-                                direct: true,
-                                folds: Vec::new(),
-                                seal_size_upper_bound: seal.and_then(|s| s.seal_size_upper_bound),
-                                seal_work: seal,
-                                peak: (originals + work.workspace + work.output_bytes).max(
-                                    seal.map_or(0, |s| {
-                                        work.output_bytes + s.workspace + s.output_bytes
-                                    }),
-                                ),
-                                native_order: Vec::new(),
-                                deferred_regions: Vec::new(),
-                            },
-                            fragments,
-                            &context,
-                            None,
-                        ));
+                        candidates.push(
+                            self.score(
+                                RequestPlan {
+                                    regions: std::iter::once(0..count).collect(),
+                                    region_work: vec![work],
+                                    direct: true,
+                                    folds: Vec::new(),
+                                    seal_work: seal,
+                                    peak: (originals + work.workspace + work.output_bytes)
+                                        .max(terminal_peak),
+                                    native_order: Vec::new(),
+                                    deferred_regions: Vec::new(),
+                                },
+                                fragments,
+                                &context,
+                                None,
+                            ),
+                        );
                     }
                 }
             }
@@ -1411,28 +1449,23 @@ impl PreparedRegions {
         if qualification_mode != Some(SealMode::Direct) {
             let first_budget = FRONTIER_CAPACITY.max(count.div_ceil(MAX_FRAGMENTS)).min(count);
             let max_budget = count;
-            let mut subtree_memo = BTreeMap::new();
             for budget in first_budget..=max_budget {
                 candidates
                     .truncate(usize::from(candidates.first().is_some_and(|p| p.graph.direct)));
-                for (index, subtrees) in self
-                    .subtree(fragments, 0, budget, &context, &mut subtree_memo)
-                    .into_iter()
-                    .enumerate()
+                for (index, subtrees) in
+                    self.subtree(fragments, 0, budget, &context).into_iter().enumerate()
                 {
                     if !frontier_arity_matches(index + 1) {
                         continue;
                     }
                     for subtree in subtrees {
-                        let Ok((apex, seal)) =
-                            ladder.terminal_work(subtree.input, index + 1, wants_seal, offloaded)
+                        let Ok((apex, Some(seal))) =
+                            ladder.terminal_work(subtree.input, index + 1, true, offloaded)
                         else {
                             continue;
                         };
                         if subtree.output_bytes + apex.workspace + apex.output_bytes > capacity
-                            || seal.is_some_and(|s| {
-                                apex.output_bytes + s.workspace + s.output_bytes > capacity
-                            })
+                            || apex.output_bytes + seal.workspace + seal.output_bytes > capacity
                         {
                             continue;
                         }
@@ -1443,8 +1476,6 @@ impl PreparedRegions {
                                     region_work: subtree.region_work,
                                     direct: false,
                                     folds: subtree.folds,
-                                    seal_size_upper_bound: seal
-                                        .and_then(|s| s.seal_size_upper_bound),
                                     seal_work: seal,
                                     peak: subtree
                                         .peak
@@ -1453,9 +1484,9 @@ impl PreparedRegions {
                                                 + apex.workspace
                                                 + apex.output_bytes,
                                         )
-                                        .max(seal.map_or(0, |s| {
-                                            apex.output_bytes + s.workspace + s.output_bytes
-                                        })),
+                                        .max(
+                                            apex.output_bytes + seal.workspace + seal.output_bytes,
+                                        ),
                                     native_order: Vec::new(),
                                     deferred_regions: Vec::new(),
                                 },
@@ -1508,12 +1539,17 @@ impl PreparedRegions {
                 .sum::<usize>()
         };
         let retained = original_bytes(&primary_cohorts);
+        if qualification_mode.is_none() && retained <= capacity {
+            // Identical cohorts preserve the retained byte count and legal cuts.
+            prefer_streaming_terminal(&mut candidates, topology, rates, capacity - retained);
+        }
+        let primary = &candidates[0];
         let primary_above_target = primary.above_target;
-        let retry_needed = wants_seal
-            && primary
-                .graph
-                .seal_size_upper_bound
-                .is_none_or(|bytes| bytes > recursion::seal::proof::TARGET_SEAL_PROOF_BYTES);
+        let retry_needed = primary
+            .graph
+            .seal_work
+            .seal_size_upper_bound
+            .is_none_or(|bytes| bytes > recursion::seal::proof::TARGET_SEAL_PROOF_BYTES);
         let mut candidates = candidates.into_iter();
         let primary = candidates.next().unwrap().graph;
         if !retry_needed || primary.peak.saturating_add(retained) > capacity {
@@ -1522,17 +1558,20 @@ impl PreparedRegions {
         let mut alternates = Vec::new();
         let mut has_target_alternate = false;
         for alternate in candidates {
-            let alternate_within_target = !alternate.above_target
-                || alternate
-                    .graph
-                    .seal_size_upper_bound
-                    .is_some_and(|bytes| bytes <= recursion::seal::proof::TARGET_SEAL_PROOF_BYTES);
+            let alternate_within_target =
+                !alternate.above_target
+                    || alternate.graph.seal_work.seal_size_upper_bound.is_some_and(|bytes| {
+                        bytes <= recursion::seal::proof::TARGET_SEAL_PROOF_BYTES
+                    });
             let alternate = alternate.graph;
             if alternate.cohorts() == primary_cohorts
                 && alternate.peak.saturating_add(retained) <= capacity
             {
                 has_target_alternate |= alternate_within_target;
                 alternates.push(alternate);
+                continue;
+            }
+            if has_target_alternate {
                 continue;
             }
             let mut cuts = choices.to_vec();
@@ -1550,7 +1589,7 @@ impl PreparedRegions {
                     }
                 }
             }
-            if !legal || has_target_alternate {
+            if !legal {
                 continue;
             }
             let cut_context = PartitionContext { choices: &cuts, ..context };
@@ -1612,22 +1651,7 @@ impl PreparedRegions {
             discovery.as_ref().map(recursive::Discovery::record_credit),
         )?;
         let port = fragment.port.take().ok_or("regional fragment port")?;
-        let mut record = fragment.into_record();
-        record.presort_blake_inputs();
-        let storage = discovery
-            .map(|credit| {
-                let bytes =
-                    record.owned_bytes() + region::fragment_private_bytes(&self.recursive, &record);
-                credit.finish(bytes, bytes)
-            })
-            .transpose()?;
-        Ok(RecordedFragment {
-            component: reader.id,
-            ports: vec![port],
-            record,
-            private: BTreeMap::new(),
-            storage,
-        })
+        self.finish_fragment(reader.id, vec![port], fragment.into_record(), discovery)
     }
 
     pub(super) fn record_group<P, Facts>(
@@ -1638,7 +1662,7 @@ impl PreparedRegions {
     ) -> Result<RecordedFragment, String> {
         let reader = self
             .shared_readers
-            .get(&(proof.profile, proof.members.len()))
+            .get(&(proof.role, proof.members.len()))
             .ok_or("unprepared native group")?;
         let bytes = prover_core::protocol::compact_opening_owned_bytes(&proof.opening)
             + proof.members.len() * (256 << 10);
@@ -1651,7 +1675,16 @@ impl PreparedRegions {
             Some(reader.plan()),
             discovery.as_ref().map(recursive::Discovery::record_credit),
         )?;
-        let mut record = group.record;
+        self.finish_fragment(reader.id, group.ports, group.record, discovery)
+    }
+
+    fn finish_fragment(
+        &self,
+        component: u16,
+        ports: Vec<recursion::readers::coverage::FragmentPort>,
+        mut record: VerifierRecord,
+        discovery: Option<recursive::Discovery>,
+    ) -> Result<RecordedFragment, String> {
         record.presort_blake_inputs();
         let storage = discovery
             .map(|credit| {
@@ -1660,13 +1693,7 @@ impl PreparedRegions {
                 credit.finish(bytes, bytes)
             })
             .transpose()?;
-        Ok(RecordedFragment {
-            component: reader.id,
-            ports: group.ports,
-            record,
-            private: BTreeMap::new(),
-            storage,
-        })
+        Ok(RecordedFragment { component, ports, record, private: BTreeMap::new(), storage })
     }
 
     pub(super) fn prepare_fragment_rows(&self, mut fragment: RecordedFragment) -> RecordedFragment {
@@ -1793,7 +1820,7 @@ impl PreparedRegions {
     ) -> Result<(Certificate, Option<prover_core::engine::working_set::Lease>, Summary), String>
     {
         let record = self.prepare_recorded(registry, request, fragments, complete)?;
-        self.prove_prepared_region(record, complete, join, backend, true, |_, _| ())
+        self.prove_prepared_region(record, complete, join, backend, true, || Ok(()), |_, _| ())
     }
 
     pub(super) fn prove_prepared_region(
@@ -1803,6 +1830,7 @@ impl PreparedRegions {
         join: &OpenJoin,
         backend: &impl RecursionBackend,
         cooperate: bool,
+        before_admission: impl FnOnce() -> Result<(), String>,
         publish_rows: impl FnOnce(&Arc<composite::CertificateBody>, &Summary),
     ) -> Result<(Certificate, Option<prover_core::engine::working_set::Lease>, Summary), String>
     {
@@ -1816,6 +1844,7 @@ impl PreparedRegions {
                 join,
                 backend,
                 cooperate,
+                before_admission,
                 prover_core::protocol::compact_opening_owned_bytes,
                 publish_rows,
             )
@@ -1829,6 +1858,7 @@ impl PreparedRegions {
                 join,
                 backend,
                 cooperate,
+                before_admission,
                 prover_core::protocol::compact_opening_owned_bytes,
                 publish_rows,
             )
@@ -1845,6 +1875,7 @@ impl PreparedRegions {
         join_opening: &OpenJoin<ProverData<S>>,
         backend: &B,
         cooperate: bool,
+        before_admission: impl FnOnce() -> Result<(), String>,
         opening_bytes: impl FnOnce(&OpeningProof<S>) -> usize,
         publish_rows: impl FnOnce(&Arc<composite::CertificateBody>, &Summary),
     ) -> Result<
@@ -1877,6 +1908,9 @@ impl PreparedRegions {
             backend.execution_topology().device_offloaded_codewords,
         )?;
         let output = sources.compact_output_for(config, &prep_dims)?;
+        // Host planning uses recorded fragments. Wait for Native before
+        // admitting the workspace or submitting device work.
+        before_admission()?;
         let (workspace, storage, record_credit) = if let Some(discovery) = discovery {
             let lease = discovery.finish(bytes + output + staged.record_bytes, output)?;
             let storage = lease.carve(output)?;
@@ -1938,9 +1972,9 @@ impl PreparedRegions {
             })?;
         drop(workspace);
         let bytes = bincode::serialized_size(&proof).map_err(|e| e.to_string())?;
-        let values =
-            proof.prep.iter().flatten().chain(&proof.main_values).map(Vec::len).sum::<usize>();
         if prover_core::diag_enabled() {
+            let values =
+                proof.prep.iter().flatten().chain(&proof.main_values).map(Vec::len).sum::<usize>();
             tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_BRIDGE_CERT role={role:?} bytes={bytes} prep_roots={} main_sources={} original_ext_values={values} auxiliary_ext_values={} row_rounds={}",
             proof.prep.len(), proof.families.len(), proof.auxiliary.as_ref().map_or(0, |c| c.values.iter().map(Vec::len).sum::<usize>()), proof.joint.rounds.len());
         }
@@ -1976,4 +2010,84 @@ where
         return Err("regional trusted AIR authority");
     }
     composite::verify(&machine, authority, proof)
+}
+
+#[cfg(test)]
+mod streaming_terminal_tests {
+    use super::*;
+
+    fn candidate(direct: bool) -> ScoredPlan {
+        let mut ops = WorkVector::new(StageKind::Seal);
+        ops.encoded_fields = if direct { 4_000_000_000 } else { 2_000_000_000 };
+        let work = ProducerWork {
+            ops,
+            overlap_bytes: 0,
+            workspace: 0,
+            output_bytes: 0,
+            predicted_seal_bytes: Some(250_000),
+            seal_size_upper_bound: None,
+            next: ChildWork::default(),
+        };
+        ScoredPlan {
+            above_target: false,
+            seconds: if direct { 1.02 } else { 1.0 },
+            size: work.predicted_seal_bytes,
+            graph: RequestPlan {
+                native_order: vec![(0, 2, Some(0))],
+                regions: std::iter::once(0..2).collect(),
+                region_work: vec![work],
+                direct,
+                folds: Vec::new(),
+                seal_work: work,
+                peak: if direct { 20 } else { 10 },
+                deferred_regions: vec![false],
+            },
+        }
+    }
+
+    #[test]
+    fn streaming_terminal_rotation_preserves_fallback() {
+        let mut pair = [candidate(false), candidate(true)];
+        let rates = DeviceRates::cuda(170);
+        let gpu = ExecutionTopology::cuda(1, true);
+        assert!(!prefer_streaming_terminal(
+            &mut pair,
+            ExecutionTopology::CPU,
+            DeviceRates::cpu(),
+            20
+        ));
+        assert!(!prefer_streaming_terminal(&mut pair, ExecutionTopology::cuda(2, true), rates, 20));
+        assert!(!prefer_streaming_terminal(&mut pair, gpu, rates, 19));
+        assert!(prefer_streaming_terminal(&mut pair, gpu, rates, 20));
+        assert!(pair[0].graph.direct && !pair[1].graph.direct);
+        assert!(!prefer_streaming_terminal(&mut pair, gpu, rates, 20));
+    }
+
+    #[test]
+    fn streaming_terminal_rejects_unmatched_or_expensive_paths() {
+        for case in 0..7 {
+            let mut pair = [candidate(false), candidate(true)];
+            let plan = &mut pair[1];
+            match case {
+                0 => plan.size = None,
+                1 => plan.size = Some(recursion::seal::proof::TARGET_SEAL_PROOF_BYTES + 1),
+                2 => plan.graph.native_order = vec![(0, 1, None), (1, 1, None)],
+                3 => plan.seconds = 1.10,
+                4 => plan.graph.regions = vec![0..1, 1..2],
+                5 => pair[0].size = None,
+                _ => pair[0].graph.folds.push(FoldJob {
+                    start: 0,
+                    end: 2,
+                    work: candidate(false).graph.seal_work,
+                }),
+            }
+            assert!(!prefer_streaming_terminal(
+                &mut pair,
+                ExecutionTopology::cuda(1, true),
+                DeviceRates::cuda(170),
+                20,
+            ));
+            assert!(!pair[0].graph.direct && pair[1].graph.direct);
+        }
+    }
 }

@@ -23,7 +23,7 @@ pub unsafe extern "C" fn syscall_u256x2048_mul(
     unsafe {
         asm!(
             "ecall",
-            in("t0") crate::syscalls::U256XU2048_MUL,
+            in("t0") crate::syscalls::U256XU2048_MUL as usize,
             in("a0") a,
             in("a1") b,
             in("a2") lo,

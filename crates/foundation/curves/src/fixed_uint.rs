@@ -1,4 +1,4 @@
-//! Little-endian fixed-width host arithmetic for the RV32 numeric precompiles.
+//! Little-endian fixed-width host arithmetic for numeric precompiles.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FixedUint<const W: usize>(pub [u64; W]);

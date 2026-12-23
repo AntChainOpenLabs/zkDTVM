@@ -10,20 +10,25 @@ use std::{
     fmt::Write,
 };
 
+/// Emit the leading cubic coefficient and return its estimated arithmetic cost.
 pub(super) fn emit_cubic_group(
     code: &mut String,
     group: usize,
     program: &Program<E>,
     dag: &GateDag,
     leaves: &[Option<LeafKind>],
-) {
+    tiled: bool,
+    slope_columns: &mut BTreeSet<usize>,
+    ext_base: &[bool],
+) -> usize {
     let degree = |node: usize| program.info[node].row_degree;
     let inner_degree = 3 - dag.factor.map_or(0, degree);
     let has_cubic = dag.sinks.keys().any(|&root| degree(root) == inner_degree);
-    writeln!(code, "__device__ __noinline__ QuinticExt eval_cubic_g{group}(const GateExtLaunchArgs &a, unsigned pair) {{").unwrap();
+    let tile = if tiled { ", const QuinticExt *tile" } else { "" };
+    writeln!(code, "__device__ __noinline__ QuinticExt eval_cubic_g{group}(const GateExtLaunchArgs &a, unsigned pair{tile}) {{").unwrap();
     if !has_cubic {
         code.push_str("    return QuinticExt::zero();\n}\n");
-        return;
+        return 0;
     }
 
     let operands = |id| match (leaves[id], &program.nodes[id]) {
@@ -32,6 +37,7 @@ pub(super) fn emit_cubic_group(
         }
         (leaf, node) => gate_operands(node, leaf),
     };
+    let words = |id: usize| if ext_base[id] { 1usize } else { 5 };
     let mut needed = BTreeSet::new();
     needed.extend(dag.sinks.keys().copied().filter(|&id| degree(id) == inner_degree));
     needed.extend(dag.factor);
@@ -40,11 +46,24 @@ pub(super) fn emit_cubic_group(
             needed.extend(operands(id).into_iter().flatten());
         }
     }
+    let mut cost = 0;
     code.push_str("    QuinticExt acc = QuinticExt::zero();\n");
     for &id in &dag.order {
         if !needed.contains(&id) {
             continue;
         }
+        // A copy is free. A product costs one base multiplication per pair of words.
+        cost += match (leaves[id], &program.nodes[id]) {
+            (Some(LeafKind::ConstBaseLit(_)), _) => 0,
+            (Some(_), _) => words(id),
+            (_, Node::Mul(x, y)) => words(*x) * words(*y),
+            (_, Node::Add(..) | Node::Sub(..)) => match operands(id) {
+                [Some(_), Some(_)] => words(id),
+                [None, Some(_)] if matches!(program.nodes[id], Node::Sub(..)) => words(id),
+                _ => 0,
+            },
+            _ => words(id),
+        };
         let expr = match leaves[id] {
             Some(LeafKind::ConstBaseLit(value)) => format!("Field({value}u)"),
             Some(LeafKind::ConstBaseSlot(slot)) => {
@@ -52,6 +71,10 @@ pub(super) fn emit_cubic_group(
             }
             Some(LeafKind::ConstExtSlot(slot)) => {
                 format!("static_cast<const QuinticExt *>(a.const_ext)[{slot}]")
+            }
+            Some(LeafKind::Main(col)) if tiled => {
+                slope_columns.insert(col);
+                format!("tile[32 * {col}u]")
             }
             Some(LeafKind::Main(col)) => format!("folded_slope(a.orig, {col}, pair)"),
             Some(LeafKind::Prep(col)) => {
@@ -94,6 +117,7 @@ pub(super) fn emit_cubic_group(
         }
         if degree(id) == inner_degree {
             for &slot in dag.sinks.get(&id).into_iter().flatten() {
+                cost += 30;
                 writeln!(
                     code,
                     "    acc = acc + static_cast<const QuinticExt *>(a.weights)[{slot}] * v{id};"
@@ -106,6 +130,7 @@ pub(super) fn emit_cubic_group(
         Some(factor) => writeln!(code, "    return acc * v{factor};\n}}").unwrap(),
         None => code.push_str("    return acc;\n}\n"),
     }
+    cost + 25 * usize::from(dag.factor.is_some())
 }
 
 /// Render indexed evaluator templates. Constant or evenly spaced indices require
@@ -236,7 +261,15 @@ pub(super) fn emit_group_fn(
                             k
                         });
                         if tile_width != 0 {
-                            writeln!(body, "    b{dst} = tile[32 * {}u];", c % tile_width).unwrap();
+                            let header = program.kernel_hints.shared_lane_header;
+                            let slot = if header == 0 {
+                                c % tile_width
+                            } else if c <= header {
+                                c
+                            } else {
+                                header + 1 + (c - header) % (tile_width - header - 1)
+                            };
+                            writeln!(body, "    b{dst} = tile[32 * {slot}u];").unwrap();
                         } else {
                             writeln!(body, "    b{dst} = rd_raw(a.main_raw, {}, pair, fx, fs, x, s, is_replay, is_pad);", parameter(c)).unwrap();
                         }
@@ -247,12 +280,16 @@ pub(super) fn emit_group_fn(
                             ext_slots += 1;
                             k
                         });
-                        writeln!(
-                            body,
-                            "    e{dst} = rd_{reader}(a.orig, {}, pair, fx, x, is_pad);",
-                            parameter(c)
-                        )
-                        .unwrap();
+                        if tile_width != 0 {
+                            writeln!(body, "    e{dst} = tile[32 * {c}u];").unwrap();
+                        } else {
+                            writeln!(
+                                body,
+                                "    e{dst} = rd_{reader}(a.orig, {}, pair, fx, x, is_pad);",
+                                parameter(c)
+                            )
+                            .unwrap();
+                        }
                         ValRef::ExtSlot(dst)
                     }
                 }
@@ -502,6 +539,11 @@ pub(super) fn emit_group_fn(
         .unwrap();
         writeln!(code, "    const Field fx = Field::from_u32_dynamic(x); (void)fx;").unwrap();
         writeln!(code, "    const Field fs = Field::from_u32_dynamic(s); (void)fs;").unwrap();
+    } else if tile_width != 0 {
+        writeln!(code, "__device__ __noinline__ QuinticExt eval_tile_g{g_idx}(const GateExtLaunchArgs &a, unsigned pair, const QuinticExt *tile, unsigned x) {{").unwrap();
+        code.push_str(
+            "    constexpr bool is_pad = false; const Field fx = Field::from_u32_dynamic(x);\n",
+        );
     } else if affine_pair {
         writeln!(code, "__device__ __noinline__ QuinticExt eval_affine_pair_g{g_idx}(const GateExtLaunchArgs &a, unsigned pair) {{").unwrap();
         code.push_str("    const unsigned x = 2u + (threadIdx.x & 1u); constexpr bool is_pad = false; const Field fx = Field::from_u32_dynamic(x);\n");

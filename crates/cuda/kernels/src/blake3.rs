@@ -21,6 +21,7 @@ pub const SINGLE_TILE_MAX_WORDS: u64 = 4096;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Key(pub [u32; 8]);
+
 #[repr(C)]
 struct Prefix {
     cv: [u32; 8],
@@ -30,7 +31,21 @@ struct Prefix {
     reserved: u32,
 }
 const _: () = assert!(std::mem::size_of::<Prefix>() == 112);
+
 extern "C" {
+    fn blake3_cpu_full(
+        chaining: *mut u32,
+        tile: *const c_void,
+        digests: *mut u32,
+        first: u32,
+        width: u32,
+        total: u32,
+        stride: u32,
+        key: Key,
+        fold_bottom: bool,
+        node_key: Key,
+        stream: cudaStream_t,
+    ) -> cudaError_t;
     fn blake3_absorb_rows_single_tile(
         tile: *const c_void,
         digests: *mut u32,
@@ -176,9 +191,9 @@ pub fn grind(
     Ok(None)
 }
 
-/// One allocation owns CV, pending block, and one CV plane per actual tree
-/// level. When absorbing the full row width in one tile (`total_words <= 4096`),
-/// `storage` is omitted (`0 B`) and the single-tile register-frontier kernel runs.
+/// The general path stores a chaining value, a pending block and a frontier per row.
+/// Small rows absorbed in one tile use registers. CpuFull tiles span complete
+/// blocks of a single chunk, so only the chaining value persists between tiles.
 pub struct Blake3Rows {
     storage: Option<DeviceAllocation<u32>>,
     stream: Arc<CudaStream>,
@@ -188,8 +203,12 @@ pub struct Blake3Rows {
     total_words: u64,
     key: Key,
     fold_bottom: bool,
+    cpu_full: bool,
 }
+
 impl Blake3Rows {
+    const BLOCK_WORDS: usize = BLOCK_BYTES / size_of::<u32>();
+
     pub const fn single_tile_fast_path(total_words: u64) -> bool {
         total_words <= SINGLE_TILE_MAX_WORDS
     }
@@ -216,12 +235,26 @@ impl Blake3Rows {
             total_words,
             key: Key(purpose.key_words()),
             fold_bottom: false,
+            cpu_full: false,
         }
     }
 
     pub fn fold_bottom_five(&mut self) {
         assert!(self.log_n >= 5);
         self.fold_bottom = true;
+    }
+
+    /// Select the CpuFull kernel before absorbing any blocks.
+    pub fn use_cpu_full_blocks(&mut self) {
+        const CHUNK_WORDS: u64 = (CHUNK_BYTES / size_of::<u32>()) as u64;
+        const RESIDENT_LOG_ROWS: usize = 24;
+
+        assert_eq!((self.log_n, self.words), (RESIDENT_LOG_ROWS, 0));
+        assert!(
+            (Self::BLOCK_WORDS as u64..=CHUNK_WORDS).contains(&self.total_words)
+                && self.total_words % Self::BLOCK_WORDS as u64 == 0
+        );
+        self.cpu_full = true;
     }
 
     /// # Safety
@@ -236,6 +269,35 @@ impl Blake3Rows {
         stride: usize,
     ) -> CudaResult<()> {
         let stream = self.stream.as_raw();
+        if self.cpu_full {
+            assert!(
+                width > 0
+                    && width % Self::BLOCK_WORDS == 0
+                    && width <= (self.total_words - self.words) as usize
+            );
+            if self.storage.is_none() {
+                self.storage = Some(DeviceAllocation::alloc_async_from_pool(
+                    DIGEST_ELEMS << self.log_n,
+                    self.stream.clone(),
+                    &self.pool,
+                )?);
+            }
+            cuda_check(blake3_cpu_full(
+                self.storage.as_ref().unwrap().as_mut_ptr(),
+                tile,
+                digests,
+                self.words as u32,
+                width as u32,
+                self.total_words as u32,
+                stride as u32,
+                self.key,
+                self.fold_bottom,
+                Key(Purpose::Node.key_words()),
+                stream,
+            ))?;
+            self.words += width as u64;
+            return Ok(());
+        }
         if self.words == 0
             && width as u64 == self.total_words
             && Self::single_tile_fast_path(self.total_words)

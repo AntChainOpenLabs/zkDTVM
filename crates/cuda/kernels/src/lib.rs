@@ -2,6 +2,18 @@
 //!
 //! The `cuda` feature enables kernels for the KoalaBear quintic extension.
 
+// Check the concrete DMA layout, including equal-width fields that can silently swap.
+#[cfg(feature = "cuda")]
+macro_rules! cuda_layout {
+    ($ty:ty, $size:expr, $align:literal, $($field:ident: $offset:literal),+ $(,)?) => {
+        const _: () = {
+            assert!(std::mem::size_of::<$ty>() == $size);
+            assert!(std::mem::align_of::<$ty>() == $align);
+            $(assert!(std::mem::offset_of!($ty, $field) == $offset);)+
+        };
+    };
+}
+
 #[cfg(feature = "cuda")]
 pub mod cudart;
 
@@ -9,6 +21,8 @@ pub mod cudart;
 #[cfg(feature = "cuda")]
 pub mod ops;
 
+#[cfg(feature = "cuda")]
+pub mod blake2f_witness;
 #[cfg(feature = "cuda")]
 pub mod blake3;
 #[cfg(feature = "cuda")]

@@ -1,15 +1,20 @@
 //! Stable export of the parameters used by the proof soundness calculation.
 
-use ::protocol::interaction::native_request::NATIVE_RELATION_BUDGETS;
+use ::protocol::interaction::native_request::{
+    BOUNDED, CPU_SENT_BOUNDED_MASK, HASH_ROUND_MASK, NATIVE_RELATION_BUDGETS, RELATION_BUDGET_NAMES,
+};
 use core::fmt::{self, Display, Formatter};
 use p3_field::{AbstractExtensionField, PrimeField32, TwoAdicField};
 use pcs::whir::paired::{COMPACT_BATCH_EQ_BITS, CORE_PHYSICAL_LOG_HEIGHT, CORE_TERMINAL_BITS};
 
 use crate::{
     protocol::{config::SEAL_MAX_STACKED_WIDTH, protocol_config, Challenge, ConfigClass, Val},
-    schema::range::{
-        BYTE_DEMAND_CLASSES, LOCAL_LOOKUP_POW_BITS, MAX_BYTE_SCOPES, MAX_NATIVE_GATE_DEGREE,
-        MAX_NATIVE_KEY_DEGREE, MAX_NATIVE_POLES, NATIVE_POW_BITS,
+    schema::{
+        range::{
+            BYTE_DEMAND_CLASSES, LOCAL_LOOKUP_POW_BITS, MAX_BYTE_SCOPES, MAX_NATIVE_GATE_DEGREE,
+            MAX_NATIVE_KEY_DEGREE, MAX_NATIVE_POLES, NATIVE_POW_BITS,
+        },
+        static_provider::CatalogKind,
     },
 };
 
@@ -22,6 +27,9 @@ impl Display for ProtocolSpec {
         let inner = protocol.stage(ConfigClass::Hart);
         let seal = protocol.stage(ConfigClass::Seal);
         let stack = seal.stacking.as_ref().ok_or(fmt::Error)?;
+        // The Program row starts with a real-row flag, followed by the ROM lookup tuple.
+        let rom_tuple_width = CatalogKind::Program.width() - 1;
+
         writeln!(out, "{{")?;
         writeln!(out, r#"  "schema": 1, "hash": "BLAKE3-256","#)?;
         writeln!(
@@ -36,7 +44,8 @@ impl Display for ProtocolSpec {
             concat!(
                 r#"  "native": {{"max_poles": {}, "max_key_degree": {}, "max_gate_degree": {},"#,
                 r#" "grinding_bits": {}, "local_grinding_bits": {}, "byte_classes": {},"#,
-                r#" "byte_scopes": {}, "relation_budgets": {}}},"#,
+                r#" "byte_scopes": {}, "relation_budgets": {}, "budget_names": {:?},"#,
+                r#" "bounded": {:?}, "cpu_mask": {}, "round_mask": {}, "rom_fields": {}}},"#,
             ),
             MAX_NATIVE_POLES,
             MAX_NATIVE_KEY_DEGREE,
@@ -46,6 +55,11 @@ impl Display for ProtocolSpec {
             BYTE_DEMAND_CLASSES,
             MAX_BYTE_SCOPES,
             NATIVE_RELATION_BUDGETS,
+            RELATION_BUDGET_NAMES,
+            BOUNDED,
+            CPU_SENT_BOUNDED_MASK,
+            HASH_ROUND_MASK,
+            rom_tuple_width,
         )?;
         writeln!(
             out,

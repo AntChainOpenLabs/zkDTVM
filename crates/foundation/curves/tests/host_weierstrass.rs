@@ -26,26 +26,34 @@ fn reference<E: WeierstrassParameters>(
 fn normal_and_raw<E: WeierstrassParameters>() {
     let p = SwCurve::<E>::generator();
     let doubled = reference(&p, None);
-    assert_eq!(p.sw_double().to_words_le(), doubled.to_words_le());
-    assert_eq!(p.sw_add(&doubled).to_words_le(), reference(&p, Some(&doubled)).to_words_le());
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.sw_add(&p))).is_err());
+    assert_eq!(p.try_sw_double().unwrap().to_words_le(), doubled.to_words_le());
+    assert_eq!(
+        p.try_sw_add(&doubled).unwrap().to_words_le(),
+        reference(&p, Some(&doubled)).to_words_le()
+    );
+    assert!(p.try_sw_add(&p).is_none());
 
     let same_x = AffinePoint::new(p.x.clone(), &p.y + 1u32);
-    assert_eq!(p.sw_add(&same_x).to_words_le(), reference(&p, Some(&same_x)).to_words_le());
+    assert!(p.try_sw_add(&same_x).is_none());
     let y_zero = AffinePoint::<SwCurve<E>>::new(p.x.clone(), BigUint::zero());
-    assert_eq!(y_zero.sw_double().to_words_le(), reference(&y_zero, None).to_words_le());
+    assert!(y_zero.try_sw_double().is_none());
 
     let signed_p = AffinePoint::<SwCurve<E>>::new(BigUint::zero(), E::BaseField::modulus() + 1u32);
     let signed_q = AffinePoint::new(BigUint::one(), BigUint::zero());
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| signed_p.sw_add(&signed_q)))
-        .is_err());
+    assert!(signed_p.try_sw_add(&signed_q).is_none());
 
     let width = E::BaseField::NB_LIMBS / 4;
     let oversized = AffinePoint::<SwCurve<E>>::new(
         (BigUint::one() << (32 * width)) + 7u32,
         BigUint::from(9u32),
     );
-    let words = oversized.to_words_le();
+    let mut words = vec![u32::MAX; 2 * width];
+    signed_q.write_words_le(&mut words);
+    assert_eq!(words[0], 1);
+    assert!(words[1..].iter().all(|&v| v == 0));
+    words.fill(u32::MAX);
+    oversized.write_words_le(&mut words);
+    assert_eq!(words, oversized.to_words_le());
     assert_eq!(words.len(), 2 * width);
     assert_eq!(words[0], 7);
     assert_eq!(words[width], 9);

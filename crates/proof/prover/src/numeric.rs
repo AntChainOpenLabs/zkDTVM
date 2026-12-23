@@ -1,11 +1,12 @@
-//! Numerical packet owner and trusted geometry for its typed arithmetic and Byte sources.
+//! Keys and trace geometry for numerical precompile packets.
+use crate::packet::CommitPass;
 use prover_core::{
     engine::proof::{ProvingKey, VerifyingKey},
     ir::air::AirSchema,
     protocol::HartSuite as S,
     AirSet, Chip,
 };
-use rv32_air::numeric::{Kind, NumericAir};
+use rv64_air::numeric::{blake2f, Kind, NumericAir};
 
 pub struct NumericKeys<P = ProvingKey<S>> {
     pub machine: AirSet<S, NumericAir>,
@@ -13,6 +14,7 @@ pub struct NumericKeys<P = ProvingKey<S>> {
     pub verifying: VerifyingKey<S>,
     kind: Kind,
 }
+
 impl NumericKeys {
     pub fn setup_with_budget(
         kind: Kind,
@@ -27,12 +29,12 @@ impl NumericKeys {
             Kind::Jumpdest => Some(prover_core::PrepSource {
                 identity: NumericAir::JumpdestDictionary.identity(),
                 dimensions: Table::JumpdestFsm.dimensions(),
-                generate: Box::new(rv32_air::precompiles::direct::jumpdest::dictionary_prep),
+                generate: Box::new(rv64_air::precompiles::direct::jumpdest::dictionary_prep),
             }),
             Kind::K1Recover => Some(prover_core::PrepSource {
                 identity: NumericAir::K1Dictionary.identity(),
                 dimensions: Table::K1Comb.dimensions(),
-                generate: Box::new(rv32_air::precompiles::k1_recover::dictionary_prep),
+                generate: Box::new(rv64_air::precompiles::k1_recover::dictionary_prep),
             }),
             _ => None,
         };
@@ -44,7 +46,8 @@ impl NumericKeys {
         &self,
         packet: &super::packing::Packet,
         backend: &B,
-        device_bytes: Option<&<B::Witness as rv32::witness::Rv32DeviceWitness>::ByteCounts>,
+        pass: CommitPass,
+        device_bytes: Option<&<B::Witness as rv64::witness::DeviceWitness>::ByteCounts>,
     ) -> Result<super::unit::MainRows<B>, &'static str> {
         super::unit::MainRows::materialize(
             packet.profile,
@@ -55,40 +58,52 @@ impl NumericKeys {
             &[],
             backend.uses_packed_originals(),
             |owner| {
-                if let Some(widths) =
-                    self.kind.fixed_storage_widths().filter(|_| backend.uses_packed_originals())
-                {
-                    if self.kind == Kind::Uint256DivRem {
-                        let trace = backend
-                            .divrem256_witness(&packet.divrem256_records(), widths, device_bytes)?
-                            .ok_or("division precompile CUDA writer unavailable")?;
-                        return Ok((vec![(self.kind.source_name(), trace)], Vec::new(), None));
+                if self.kind == Kind::Blake2f {
+                    let calls = packet.blake2f_calls()?;
+                    let collect_bytes = pass.collects_bytes();
+                    let (head, mut counts) = blake2f::head_trace(&calls, collect_bytes)?;
+                    let (segments, active_rows) = blake2f::build_round_segments(&calls)?;
+                    let mut traces =
+                        super::unit::into_backend_rows(vec![(self.kind.source_name(), head)]);
+                    let round_name = protocol::chip::HartChip::Blake2fRound.name().to_owned();
+                    let round = if backend.uses_call_writer() {
+                        backend.blake2f_witness(
+                            &segments,
+                            active_rows,
+                            blake2f::round_widths(),
+                            device_bytes,
+                        )?
+                    } else {
+                        None
+                    };
+                    if let Some(round) = round {
+                        traces.push((round_name, round));
+                    } else {
+                        let (round, round_counts) = if backend.uses_packed_originals() {
+                            let (planes, counts) =
+                                blake2f::packed_round_planes(&segments, active_rows, collect_bytes);
+                            (planes.into_trace(owner), counts)
+                        } else {
+                            blake2f::compressed_round_trace(&segments, active_rows, collect_bytes)
+                        };
+                        if let Some(round_counts) = round_counts {
+                            counts.get_or_insert_with(Default::default).merge(round_counts);
+                        }
+                        traces.extend(super::unit::into_backend_rows(vec![(round_name, round)]));
                     }
-                    let code = self.kind.fixed_code().expect("fixed precompile shape") as u32;
-                    let trace = backend
-                        .fixed256_witness(code, &packet.fixed256_records(), widths, device_bytes)?
-                        .ok_or("fixed precompile CUDA writer unavailable")?;
+                    return Ok((traces, Vec::new(), counts));
+                }
+                // Device writers use the optional device counters. Host writers
+                // return their counts alongside the traces.
+                if let Some(trace) = packet.native_device(backend, device_bytes)? {
                     return Ok((vec![(self.kind.source_name(), trace)], Vec::new(), None));
                 }
-                if let Some((mut traces, counts)) = packet.take_cpu_rows()? {
-                    for (_, trace) in &mut traces {
-                        if let prover_core::engine::raw::HostTrace::Packed(packed) = trace {
-                            std::sync::Arc::get_mut(packed)
-                                .expect("unpublished packed rows")
-                                .lease = owner.cloned();
-                        }
-                    }
-                    return Ok((super::unit::into_backend_rows(traces), Vec::new(), Some(counts)));
-                }
-                if self.kind.is_stream() && backend.uses_packed_originals() {
-                    let (traces, counts) =
-                        self.kind.packed_host_rows(&packet.call_chunks(), owner)?;
-                    return Ok((super::unit::into_backend_rows(traces), Vec::new(), Some(counts)));
-                }
-                let record = packet.numeric_rows(self.kind)?;
-                let (traces, counts) = record.into_traces();
-                let traces = traces.into_iter().map(|(name, trace)| (name, trace.into())).collect();
-                Ok((traces, Vec::new(), Some(counts)))
+                let (traces, byte_counts) = packet.native_host(
+                    backend.uses_packed_originals(),
+                    owner,
+                    pass.collects_bytes(),
+                )?;
+                Ok((super::unit::into_backend_rows(traces), Vec::new(), byte_counts))
             },
         )
     }

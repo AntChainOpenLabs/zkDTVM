@@ -1,4 +1,5 @@
 //! Static packet proving over independent application-authorized P roots.
+
 use p3_field::{AbstractField, PrimeField32};
 use p3_matrix::{dense::RowMajorMatrix, Matrix};
 use prover_core::{
@@ -21,7 +22,8 @@ use prover_core::{
     },
     AirSet, Chip,
 };
-use rv32_air::static_provider::{self as air, StaticAir, StaticRecord};
+use rv64::witness::DeviceWitness;
+use rv64_air::static_provider::{self as air, StaticAir, StaticRecord};
 use std::sync::Arc;
 
 /// This entire authority is setup-owned, before private execution. Block
@@ -49,7 +51,7 @@ impl StaticCatalog {
             CatalogKind::Image => super::dictionary::image_dictionary(&program.ordered_memory),
         };
         let count = rows.main.height();
-        if count == 0 || count > 1 << 29 {
+        if count == 0 || count > protocol::chip::MAX_STATIC_CATALOG_ROWS {
             return Err("Static catalog domain".into());
         }
         let working_set = budget
@@ -340,25 +342,35 @@ impl<P> StaticKeys<P> {
     }
 }
 
-/// The two demand vectors share the immutable catalog's actual row indices.
-pub struct Demand<W: rv32::witness::Rv32DeviceWitness> {
+/// Per-row demand for the program and image catalogs.
+pub struct Demand<W: DeviceWitness> {
     pub program: Vec<u32>,
     image: Vec<u32>,
     pub(super) device_program: Option<W::ProgramCounts>,
     pub(super) device_image: Option<W::ImageCounts>,
 }
-impl<W: rv32::witness::Rv32DeviceWitness> Demand<W> {
-    pub fn new(catalogs: &[StaticCatalog; 2], device: [bool; 2]) -> Self {
+
+impl<W: DeviceWitness> Demand<W> {
+    pub fn new(
+        catalogs: &[StaticCatalog; 2],
+        [program_on_device, image_on_device]: [bool; 2],
+    ) -> Self {
         Self {
-            program: if device[0] { Vec::new() } else { vec![0; catalogs[0].authority.count] },
-            image: if device[1] { Vec::new() } else { vec![0; catalogs[1].authority.count] },
+            program: if program_on_device {
+                Vec::new()
+            } else {
+                vec![0; catalogs[0].authority.count]
+            },
+            image: if image_on_device { Vec::new() } else { vec![0; catalogs[1].authority.count] },
             device_program: None,
             device_image: None,
         }
     }
-    pub(super) fn image(&mut self, index: usize) {
-        self.image[index] = 1;
+
+    pub(super) fn image(&mut self, row_index: usize) {
+        self.image[row_index] = 1;
     }
+
     pub fn prove<Sink: super::packet::NativeSink<Witness = W>>(
         self,
         registry: &super::packet::Registry,
@@ -376,6 +388,7 @@ impl<W: rv32::witness::Rv32DeviceWitness> Demand<W> {
                     .then_some(())
                     .ok_or("Static dictionary block exceeds recursive capacity")
             };
+            let witness_start = prover_core::witness_diagnostics().then(std::time::Instant::now);
             let blocks = if kind == CatalogKind::Image.tag() {
                 self.device_image.as_ref().map(|source| emit.image_witness(source, capacity))
             } else {
@@ -383,6 +396,7 @@ impl<W: rv32::witness::Rv32DeviceWitness> Demand<W> {
             }
             .transpose()?;
             if let Some(blocks) = blocks {
+                let timing = witness_start.map(|start| (start, start.elapsed().as_nanos()));
                 if blocks.len() != catalogs[kind].blocks.len() {
                     return Err("Static device block inventory".into());
                 }
@@ -393,6 +407,15 @@ impl<W: rv32::witness::Rv32DeviceWitness> Demand<W> {
                     admits(emit, index)?;
                     emit.submit(registry, Sealed::DeviceStatic { ordinal, kind, index, trace })?;
                     ordinal += 1;
+                }
+                if let Some((start, witness_ns)) = timing {
+                    tracing::debug!(
+                        target: "zkdtvm::diagnostics", "ZKDTVM_STATIC_DEVICE profile={profile:?} catalog_rows={} blocks={} submitted={ordinal} wait_and_witness_ns={} total_ns={}",
+                        catalogs[kind].authority.count,
+                        catalogs[kind].blocks.len(),
+                        witness_ns,
+                        start.elapsed().as_nanos(),
+                    );
                 }
                 continue;
             }

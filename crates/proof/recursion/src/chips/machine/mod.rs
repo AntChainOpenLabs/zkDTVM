@@ -148,37 +148,6 @@ macro_rules! dispatch {
         }
     };
 }
-macro_rules! inner_dispatch {
-    ($s:expr,$a:ident=>$e:expr) => {
-        match $s {
-            VerificationAir::Shared($a) => $e,
-            VerificationAir::WhirRosterPrelude($a) => $e,
-            VerificationAir::WhirRosterSource($a) => $e,
-            VerificationAir::WhirRosterPool($a) => $e,
-            VerificationAir::WhirRosterLeafBase($a) => $e,
-            VerificationAir::WhirRosterLeafExt($a) => $e,
-            VerificationAir::WhirRosterInput($a) => $e,
-            VerificationAir::WhirHartSource($a) => $e,
-            VerificationAir::WhirHartPool($a) => $e,
-            VerificationAir::WhirPrelude($a) => $e,
-            VerificationAir::OriginalLeaf($a) => $e,
-            VerificationAir::OriginalLeafExt($a) => $e,
-            VerificationAir::OriginalInput($a) => $e,
-            VerificationAir::NativeBlake($a) => $e,
-            VerificationAir::Projection($a) => $e,
-            VerificationAir::Catalog($a) => $e,
-            VerificationAir::Round($a) => $e,
-            VerificationAir::Terminal($a) => $e,
-            VerificationAir::Query($a) => $e,
-            VerificationAir::Merkle($a) => $e,
-            VerificationAir::Scoped($a) => {
-                let $a = $a.as_ref();
-                $e
-            }
-            _ => unreachable!(),
-        }
-    };
-}
 #[derive(PartialEq, Eq, Hash)]
 struct ChipProgramKey {
     family: std::mem::Discriminant<VerificationAir>,
@@ -645,7 +614,7 @@ impl VerificationAir {
                 {
                     Some(air.identity())
                 }
-                Self::Binding(a) if !a.bindings(program).is_empty() => Some(air.identity()),
+                Self::Binding(a) if a.bindings(program).next().is_some() => Some(air.identity()),
                 _ => None,
             })
             .collect()
@@ -694,21 +663,11 @@ impl AirSchema<F> for VerificationAir {
 
 impl RecursionAirRows for VerificationAir {
     fn included(&self, r: &VerifierRecord) -> bool {
-        match self {
-            Self::Arithmetic(a) => a.included(r),
-            Self::Binding(a) => a.included(r),
-            Self::Public(a) => a.included(r),
-            _ => inner_dispatch!(self,a=>a.included(r)),
-        }
+        dispatch!(self,a=>a.included(r))
     }
 
     fn num_rows(&self, r: &VerifierRecord) -> Option<usize> {
-        match self {
-            Self::Arithmetic(a) => a.num_rows(r),
-            Self::Binding(a) => a.num_rows(r),
-            Self::Public(a) => a.num_rows(r),
-            _ => inner_dispatch!(self,a=>a.num_rows(r)),
-        }
+        dispatch!(self,a=>a.num_rows(r))
     }
 
     fn generate_trace(&self, r: &VerifierRecord) -> CompressedMatrix<F> {
@@ -731,29 +690,14 @@ impl RecursionAirRows for VerificationAir {
                 tracing::debug!(target: "zkdtvm::diagnostics","ZKDTVM_BRIDGE_BLAKE_PURPOSES purposes={:?}", r.blake.purpose_census());
             }
         }
-        match self {
-            Self::Arithmetic(a) => a.generate_trace(r),
-            Self::Binding(a) => a.generate_trace(r),
-            Self::Public(a) => a.generate_trace(r),
-            _ => inner_dispatch!(self,a=>a.generate_trace(r)),
-        }
+        dispatch!(self,a=>a.generate_trace(r))
     }
 
     fn preprocessed_num_rows(&self, p: &VerifierProgram, n: usize) -> Option<usize> {
-        match self {
-            Self::Arithmetic(a) => a.preprocessed_num_rows(p, n),
-            Self::Binding(a) => a.preprocessed_num_rows(p, n),
-            Self::Public(a) => a.preprocessed_num_rows(p, n),
-            _ => inner_dispatch!(self,a=>a.preprocessed_num_rows(p,n)),
-        }
+        dispatch!(self,a=>a.preprocessed_num_rows(p,n))
     }
 
     fn generate_preprocessed_trace(&self, p: &VerifierProgram) -> Option<CompressedMatrix<F>> {
-        match self {
-            Self::Arithmetic(a) => a.generate_preprocessed_trace(p),
-            Self::Binding(a) => a.generate_preprocessed_trace(p),
-            Self::Public(a) => a.generate_preprocessed_trace(p),
-            _ => inner_dispatch!(self,a=>a.generate_preprocessed_trace(p)),
-        }
+        dispatch!(self,a=>a.generate_preprocessed_trace(p))
     }
 }

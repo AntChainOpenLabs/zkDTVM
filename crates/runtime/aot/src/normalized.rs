@@ -1,8 +1,6 @@
 use std::io::{self, Write};
 
-use rv32::{Image, Operands, ValueSource};
-
-use crate::AOT_ABI_VERSION;
+use rv64::{Image, Operands, ValueSource};
 
 /// The instructions already admitted by the Rust ELF loader, in translator wire order.
 /// The native tool only needs the executable extent. Rust initializes the guest memory.
@@ -14,7 +12,7 @@ impl NormalizedProgram<'_> {
         let count = u32::try_from(image.instructions.len())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         output.write_all(b"DTRV2X86")?;
-        output.write_all(&AOT_ABI_VERSION.to_le_bytes())?;
+        output.write_all(&crate::AOT_ABI_VERSION.to_le_bytes())?;
         output.write_all(&image.pc_base.to_le_bytes())?;
         output.write_all(&count.to_le_bytes())?;
         for instruction in &image.instructions {

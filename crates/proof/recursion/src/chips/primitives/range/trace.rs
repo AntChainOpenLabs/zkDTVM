@@ -24,7 +24,7 @@ impl RangeCheckerTraceGenerator {
             return CompressedMatrix::new(main, PaddingRow::None, 1);
         }
 
-        let height = count.max(1).next_power_of_two();
+        let height = count.next_power_of_two();
         let width = RangeCheckerCols::<u8, 8>::width();
         let mut trace = Vec::with_capacity(width * count);
         for (value, count) in pool.counts() {
@@ -45,13 +45,13 @@ impl RangeCheckerTraceGenerator {
 
     fn push_row(trace: &mut Vec<F>, value: usize, mult: u32) {
         let width = RangeCheckerCols::<u8, 8>::width();
-        let mut row = vec![F::zero(); width];
-        let cols: &mut RangeCheckerCols<F, 8> = row.as_mut_slice().borrow_mut();
+        let start = trace.len();
+        trace.resize(start + width, F::zero());
+        let cols: &mut RangeCheckerCols<F, 8> = trace[start..].borrow_mut();
         cols.value = F::from_canonical_usize(value);
         for (i, bit) in cols.bits.iter_mut().enumerate() {
             *bit = F::from_bool(((value >> i) & 1) == 1);
         }
         cols.mult = F::from_canonical_u32(mult);
-        trace.extend(row);
     }
 }

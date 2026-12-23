@@ -1,22 +1,28 @@
 //! The bounded RLP branch recognized by the scan syscall.
 
 pub const CHILDREN: usize = 16;
+/// Each child and the trailing value have one RLP prefix.
 pub const PREFIXES: usize = CHILDREN + 1;
+/// One offset per prefix followed by the exclusive end of the payload.
 pub const OFFSETS: usize = PREFIXES + 1;
 
-/// Guest RAM descriptor for a branch payload within an RLP node.
-#[repr(C, align(4))]
+/// Three RV64 RAM cells hold the node address, the range `begin..end` in
+/// bytes relative to that address, and the result with its reserved word.
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Descriptor {
-    pub node: u32,
+    pub node: u64,
     pub begin: u32,
     pub end: u32,
+    /// The syscall writes one on a match and zero otherwise.
     pub matched: u32,
+    /// The guest initializes this word to zero. The syscall leaves it unchanged.
+    pub reserved: u32,
 }
 
 const _: () = {
-    assert!(size_of::<Descriptor>() == 16);
-    assert!(align_of::<Descriptor>() == 4);
+    assert!(size_of::<Descriptor>() == 24);
+    assert!(align_of::<Descriptor>() == 8);
 };
 
 /// Accept a list payload consisting of empty children or 32-byte references

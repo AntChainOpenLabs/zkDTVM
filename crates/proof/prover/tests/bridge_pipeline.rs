@@ -1,8 +1,14 @@
-//! Mixed-profile regional qualification with externally saved authority.
+//! Reload mixed-profile proofs with authority saved before proving.
 
+#[path = "support/mixed.rs"]
+mod mixed;
+
+use prover::application::{derive_seal_key, OutputHash};
 use prover::{bridge, pipeline::CpuApplication};
+use prover_core::engine::backend::Cpu;
 use prover_core::schema::manifest::physical;
-use rv32_vm::{ExecutionConfig, Image};
+use recursion::seal::ladder::{CompleteProof, SealMode};
+use rv64_vm::{ExecutionConfig, Image};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc};
 
@@ -25,23 +31,64 @@ fn directory() -> PathBuf {
     std::env::var_os("ZKDTVM_TEST_BRIDGE_ARTIFACTS").unwrap().into()
 }
 
-#[test]
-#[ignore = "release qualification using the existing mixed-profile ELF"]
-fn direct_complete_mixed() {
-    let elf = std::fs::read(std::env::var_os("ZKDTVM_TEST_BRIDGE_ELF").unwrap()).unwrap();
-    let host = std::env::var("ZKDTVM_TEST_HOST_GIB").unwrap().parse().unwrap();
-    let image = Arc::new(Image::from_elf_bytes(&elf).unwrap());
-    let app = CpuApplication::prepare(image, Sha256::digest(&elf).into(), host).unwrap();
-    let prepared = app.regions();
-    let dir = directory();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("region.authority"), bincode::serialize(prepared.authority()).unwrap())
+fn mode() -> String {
+    match std::env::var("ZKDTVM_TEST_BRIDGE_MODE") {
+        Err(std::env::VarError::NotPresent) => "regional".into(),
+        Ok(value)
+            if matches!(value.as_str(), "regional" | "partial" | "single" | "fold" | "direct") =>
+        {
+            value
+        }
+        other => panic!("invalid ZKDTVM_TEST_BRIDGE_MODE: {other:?}"),
+    }
+}
+
+fn verify_saved(dir: &std::path::Path, mode: &str, name: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("ZKDTVM_TEST_BRIDGE_ARTIFACTS", dir)
+        .env("ZKDTVM_TEST_BRIDGE_MODE", mode)
+        .args(["--exact", name, "--ignored", "--format", "pretty", "--color", "never"])
+        .output()
         .unwrap();
-    let mode = std::env::var("ZKDTVM_TEST_BRIDGE_MODE").unwrap_or_default();
-    let fold = mode == "fold";
-    let frontier = fold || mode == "single";
-    let direct_seal = mode == "direct";
-    if frontier || direct_seal {
+    let passed = format!("test {name} ... ok");
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).lines().any(|line| line == passed),
+        "{output:?}"
+    );
+    eprintln!("{passed} mode={mode} dir={}", dir.display());
+}
+
+#[test]
+#[ignore = "mixed-profile regional and terminal artifact reload"]
+fn mixed_profile_artifacts() {
+    let mode = mode();
+    let external = std::env::var_os("ZKDTVM_TEST_BRIDGE_ELF");
+    let elf = match &external {
+        Some(path) => std::fs::read(path).unwrap(),
+        None => mixed::fixture_elf(false, mixed::DEFAULT_BASE),
+    };
+    let host = std::env::var("ZKDTVM_TEST_HOST_GIB").unwrap().parse().unwrap();
+    let (image, cells) = Image::from_rv64_elf_bytes(&elf, None).unwrap();
+    let image = (Arc::new(image), cells.into());
+    let digest = Sha256::digest(&elf).into();
+    let expected = derive_seal_key(image.clone(), digest, OutputHash::Sha256).unwrap();
+    let app = CpuApplication::prepare(image, digest, host).unwrap();
+    assert_eq!(app.seal_key(), expected);
+    let prepared = app.regions();
+    let parent = directory();
+    std::fs::create_dir_all(&parent).unwrap();
+    let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let dir = parent.canonicalize().unwrap().join(format!("{mode}-{}", run.as_nanos()));
+    std::fs::create_dir(&dir).unwrap();
+    let regional = matches!(mode.as_str(), "regional" | "partial");
+    if regional {
+        std::fs::write(
+            dir.join("region.authority"),
+            bincode::serialize(prepared.authority()).unwrap(),
+        )
+        .unwrap();
+    } else {
         std::fs::write(
             dir.join("application.key"),
             bincode::serialize(&app.verifying_key()).unwrap(),
@@ -49,21 +96,22 @@ fn direct_complete_mixed() {
         .unwrap();
         std::fs::write(dir.join("apex.key"), app.ladder().apex_verifier_key().to_bytes().unwrap())
             .unwrap();
-        std::fs::write(dir.join("application.id"), app.seal_key().as_bytes()).unwrap();
+        std::fs::write(dir.join("application.id"), expected.as_bytes()).unwrap();
     }
-    let mut stdin = Vec::new();
-    stdin.push(1u32.to_le_bytes().to_vec());
-    stdin.push(vec![1, 2, 3, 4, 5]);
+    let stdin = vec![1u32.to_le_bytes().to_vec(), vec![1, 2, 3, 4, 5]];
     let output = app.prove_hart(stdin, ExecutionConfig::default(), Default::default()).unwrap();
-    let bundle = output.proof;
-    let bundle = Arc::try_unwrap(bundle).ok().unwrap();
+    if external.is_none() {
+        assert!(output.public_values.is_empty());
+    }
+    let bundle = Arc::try_unwrap(output.proof).ok().unwrap();
     let mut fragments = bundle
         .regions
         .into_iter()
         .map(prover::packet::ClosedOutput::from_region)
         .collect::<Vec<_>>();
-    let pos = fragments.len();
-    if frontier {
+    let fold = mode == "fold";
+    eprintln!("request members={} external_elf={}", fragments.len(), external.is_some());
+    let complete = if fold || mode == "single" {
         use recursion::seal::ladder::Node;
         let jobs = if fold {
             let right = fragments.split_off(physical::left_count(fragments.len()));
@@ -81,69 +129,33 @@ fn direct_complete_mixed() {
             })
             .collect::<Vec<_>>();
         if fold {
-            regions = vec![app.ladder().fold(regions).unwrap()];
+            regions = vec![app.ladder().fold_with(regions, &Cpu, false).unwrap()];
         }
-        let complete = app.ladder().apex(regions, &bundle.header, bundle.final_cv).unwrap();
-        std::fs::write(dir.join("complete.proof"), bincode::serialize(&complete).unwrap()).unwrap();
-        std::fs::write(
-            dir.join("public.values"),
-            bincode::serialize(&output.public_values).unwrap(),
-        )
-        .unwrap();
-        if fold {
-            let seal = app.ladder().seal(complete).unwrap();
-            std::fs::write(dir.join("seal.proof"), bincode::serialize(&seal).unwrap()).unwrap();
+        app.ladder().apex_with(regions, &bundle.header, bundle.final_cv, &Cpu).unwrap()
+    } else {
+        let partial = mode == "partial";
+        if partial {
+            assert!(fragments.len() > 2);
+            fragments.truncate(2);
         }
-        let verify = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "verify_saved_frontier", "--ignored", "--nocapture"])
-            .status()
+        let (proof, storage, _) = prepared
+            .prove(app.registry(), &bundle.header, bundle.final_cv, fragments, !partial)
             .unwrap();
-        assert!(verify.success());
-        return;
-    }
-    let partial = std::env::var("ZKDTVM_TEST_BRIDGE_MODE").is_ok_and(|mode| mode == "partial");
-    if partial {
-        fragments.truncate(2);
-    }
-    eprintln!(
-        "ZKDTVM_TEST_BRIDGE complete={} fragments={} request_members={pos}",
-        !partial,
-        fragments.len()
-    );
-    let (proof, _storage, _) = prepared
-        .prove(app.registry(), &bundle.header, bundle.final_cv, fragments, !partial)
+        if regional {
+            std::fs::write(dir.join("region.proof"), bincode::serialize(&proof).unwrap()).unwrap();
+            verify_saved(&dir, &mode, "verify_saved_region");
+            return;
+        }
+        CompleteProof { mode: SealMode::Direct, proof, storage }
+    };
+    std::fs::write(dir.join("complete.proof"), bincode::serialize(&complete).unwrap()).unwrap();
+    std::fs::write(dir.join("public.values"), bincode::serialize(&output.public_values).unwrap())
         .unwrap();
-    if direct_seal {
-        use recursion::seal::ladder::{CompleteProof, SealMode};
-        let complete = CompleteProof { mode: SealMode::Direct, proof, storage: _storage };
-        std::fs::write(dir.join("complete.proof"), bincode::serialize(&complete).unwrap()).unwrap();
-        std::fs::write(
-            dir.join("public.values"),
-            bincode::serialize(&output.public_values).unwrap(),
-        )
-        .unwrap();
-        let seal = app.ladder().seal(complete).unwrap();
+    if mode != "single" {
+        let seal = app.ladder().seal_with(complete, &Cpu).unwrap().0;
         std::fs::write(dir.join("seal.proof"), bincode::serialize(&seal).unwrap()).unwrap();
-        let verify = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "verify_saved_frontier", "--ignored", "--nocapture"])
-            .status()
-            .unwrap();
-        assert!(verify.success());
-        return;
     }
-    eprintln!(
-        "ZKDTVM_TEST_BRIDGE_PROOF prep_roots={} main_sources={} auxiliary_sources={} row_rounds={}",
-        proof.prep.len(),
-        proof.families.len(),
-        proof.auxiliary.as_ref().map_or(0, |claims| claims.values.len()),
-        proof.joint.rounds.len()
-    );
-    std::fs::write(dir.join("region.proof"), bincode::serialize(&proof).unwrap()).unwrap();
-    let verify = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "verify_saved_region", "--ignored", "--nocapture"])
-        .status()
-        .unwrap();
-    assert!(verify.success());
+    verify_saved(&dir, &mode, "verify_saved_frontier");
 }
 
 #[test]
@@ -202,10 +214,22 @@ fn verify_saved_frontier() {
     let proof = bincode::deserialize(&std::fs::read(dir.join("complete.proof")).unwrap()).unwrap();
     let public: Vec<u8> =
         bincode::deserialize(&std::fs::read(dir.join("public.values")).unwrap()).unwrap();
+    assert_eq!(
+        app.seal_key().as_bytes().as_slice(),
+        std::fs::read(dir.join("application.id")).unwrap()
+    );
+    if std::env::var_os("ZKDTVM_TEST_BRIDGE_ELF").is_none() {
+        assert!(public.is_empty());
+    }
     app.verify_apex(&proof, &public, key).unwrap();
-    if dir.join("seal.proof").exists() {
+    let mode = mode();
+    match mode.as_str() {
+        "direct" => assert_eq!(proof.mode, SealMode::Direct),
+        "single" | "fold" => assert_eq!(proof.mode, SealMode::Single),
+        _ => panic!("expected a terminal mode"),
+    }
+    if mode != "single" {
         let seal = bincode::deserialize(&std::fs::read(dir.join("seal.proof")).unwrap()).unwrap();
         app.verify_seal(&seal, &public).unwrap();
     }
-    eprintln!("ZKDTVM_TEST_APEX_RELOAD PASS apex=true seal={}", dir.join("seal.proof").exists());
 }

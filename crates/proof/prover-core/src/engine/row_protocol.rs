@@ -22,7 +22,7 @@ use crate::{
     },
     ir::{
         air::{
-            active_shape_transcript_words, derive_active_shape, AirSchema, ChipIdentity,
+            active_shape_transcript_words, derive_active_shape_from, AirSchema, ChipIdentity,
             FiniteLookupMapping, QuinticExtendable,
         },
         program::{row_index, Affine, Known, Program, RowVar, Source},
@@ -116,8 +116,7 @@ pub fn layout<F: PrimeField32, E: Field>(
         if p.fingerprint_degree() > ::protocol::interaction::NATIVE_LOOKUP_DEGREE_LIMIT {
             return Err("Seal lookup fingerprint degree");
         }
-        // With 20 bits of grinding and list factor seven, M < p and
-        // L <= 2048 fit the 128-bit round-by-round lookup root budget.
+        // The degree bound applies per program. The budget counts lookups across all padded rows.
         budget.add::<F>(p.lookups.len(), h)?;
     }
     let height = *heights.iter().max().unwrap();
@@ -499,27 +498,41 @@ pub fn endpoint_with_known<E: VerifierArithmetic>(
         let first = up.iter().map(|&r| E::one() - r).product();
         let last = up.iter().copied().product();
         let index = row_index(up);
-        maps.push(circuit.append(p, |s| source(i, s), |k| public(k, first, last, index)));
+        maps.push((
+            circuit.append(p, |s| source(i, s), |k| public(k, first, last, index)),
+            first,
+            last,
+            index,
+        ));
     }
     let mut coefficients = circuit.weights();
+    let scale = eta * eq(t, u);
     for (i, p) in programs.iter().map(Borrow::borrow).enumerate() {
         let h = heights[i];
         let up = &u[..h];
         let b = &binding[i];
+        let (map, first, last, index) = &maps[i];
+        let steps =
+            p.step_count.as_ref().filter(|_| active_step_mask.is_none_or(|active| active[i]));
+        let height_scale =
+            if !p.lookups.is_empty() || steps.is_some_and(|(_, cols)| !cols.is_empty()) {
+                E::from_f(E::F::from_canonical_usize(1usize << (layout.height - h)).inverse())
+            } else {
+                E::zero()
+            };
         let factor = if p.lookups.is_empty() {
             E::zero()
         } else {
-            E::from_f(E::F::from_canonical_usize(1usize << (layout.height - h)).inverse())
-                * eq(&input.point[input.point.len() - h..], up)
+            height_scale * eq(&input.point[input.point.len() - h..], up)
         };
         claim -= factor
             * (b.constant
                 + b.terms
                     .iter()
                     .filter_map(|&(v, c)| match v {
-                        RowVar::First => Some(c * up.iter().map(|&r| E::one() - r).product::<E>()),
-                        RowVar::Last => Some(c * up.iter().copied().product::<E>()),
-                        RowVar::Index => Some(c * row_index(up)),
+                        RowVar::First => Some(c * *first),
+                        RowVar::Last => Some(c * *last),
+                        RowVar::Index => Some(c * *index),
                         _ => None,
                     })
                     .sum::<E>());
@@ -528,19 +541,14 @@ pub fn endpoint_with_known<E: VerifierArithmetic>(
                 coefficients[source(i, s)] += factor * c;
             }
         }
-        if let Some((_, columns)) =
-            p.step_count.as_ref().filter(|_| active_step_mask.is_none_or(|active| active[i]))
-        {
+        if let Some((_, columns)) = steps {
+            let weight = count_mix * height_scale;
             for &column in columns {
-                coefficients[source(i, Source::Main(column))] += count_mix
-                    * E::from_f(
-                        E::F::from_canonical_usize(1usize << (layout.height - h)).inverse(),
-                    );
+                coefficients[source(i, Source::Main(column))] += weight;
             }
         }
-        let scale = eta * eq(t, u);
         for (&gate, &weight) in p.gates.iter().zip(&gate_weights[i]) {
-            coefficients[maps[i][gate]] += scale * weight;
+            coefficients[map[gate]] += scale * weight;
         }
     }
     (circuit, coefficients, claim)
@@ -582,7 +590,7 @@ impl<E: VerifierArithmetic> RegisteredEndpoint<E> {
 }
 
 pub fn registered_endpoint<E: VerifierArithmetic>(
-    registry: &[(ChipIdentity, Program<E>)],
+    registry: &[(ChipIdentity, impl Borrow<Program<E>>)],
     external_preprocessing: bool,
     active_names: &[ChipIdentity],
     active_layout: &Layout,
@@ -607,12 +615,13 @@ pub fn registered_endpoint<E: VerifierArithmetic>(
     {
         return Err("registered endpoint inventory");
     }
-    let programs = registry.iter().map(|(_, p)| p).collect::<Vec<_>>();
+    let programs = registry.iter().map(|(_, p)| p.borrow()).collect::<Vec<_>>();
     // An absent optional provider has no original P source. Reserve known-zero
     // columns only inside the fixed endpoint DAG, as for absent Main columns;
     // they are neither committed nor included in the opening obligations.
     let mut full_prep = if external_preprocessing { Vec::new() } else { prep.to_vec() };
     for (name, program) in registry.iter().filter(|_| external_preprocessing) {
+        let program = program.borrow();
         if program.prep_width == 0 {
             continue;
         }
@@ -642,6 +651,7 @@ pub fn registered_endpoint<E: VerifierArithmetic>(
     }
     let mut seen = vec![false; active_names.len()];
     for (slot, (name, p)) in registry.iter().enumerate() {
+        let p = p.borrow();
         let offset = layout.main_offsets[slot];
         let prep_index = full_prep.iter().position(|(n, _)| n == name);
         if p.prep_width != 0 && prep_index.is_none_or(|i| full_prep[i].1.width != p.prep_width) {
@@ -923,7 +933,7 @@ impl<F: PrimeField32, E: ExtensionField<F>> TerminalNumerics<F, E> for CpuTermin
                             input.sources[i],
                             input.bindings[i].clone(),
                             q,
-                            input.gate_weights[i].clone(),
+                            &input.gate_weights[i],
                         )
                     })
                     .collect::<Vec<_>>()
@@ -949,9 +959,9 @@ impl<F: PrimeField32, E: ExtensionField<F>> TerminalNumerics<F, E> for CpuTermin
             let mut original = vec![E::zero(); input.layout.sources];
             let mut eq = std::collections::BTreeMap::new();
             for (i, row) in rows.iter().enumerate() {
-                let weights = eq
-                    .entry(row.height)
-                    .or_insert_with(|| crate::engine::multilinear::eq_table(&point[..row.height]));
+                let weights = eq.entry(row.height).or_insert_with(|| {
+                    crate::engine::multilinear::numeric_eq_table(&point[..row.height])
+                });
                 let values = row.main_values(weights);
                 let offset = input.layout.main_offsets[i];
                 original[offset..offset + values.len()].copy_from_slice(&values);
@@ -970,7 +980,6 @@ impl<F: PrimeField32, E: ExtensionField<F>> TerminalNumerics<F, E> for CpuTermin
 fn prove_algebra_using<S: ProofProtocol, A: AirSchema<Val>, M: RowBacking<Val, R>, R>(
     config: &S,
     chips: &[&Chip<A, Val>],
-    endpoint_chips: &[&Chip<A, Val>],
     preprocessing: &[(ChipIdentity, crate::engine::backend::OriginalMatrix)],
     data: crate::engine::proof::UnitMainData<S, M, ()>,
     driver: &mut ProtocolDriver<S>,
@@ -993,8 +1002,13 @@ where
         numerics,
         grind,
     )?;
-    let result =
-        finish_algebra::<S, A>(endpoint_chips, &data.public_values, joint, driver, workspace)?;
+    let result = finish_algebra::<S>(
+        chips.iter().any(|chip| chip.air.external_preprocessed()),
+        &data.public_values,
+        joint,
+        driver,
+        workspace,
+    )?;
     Ok(ProvedAlgebra {
         data,
         terminal: result.terminal,
@@ -1011,8 +1025,8 @@ pub(crate) struct AlgebraResult<E> {
     pub target: E,
 }
 
-fn finish_algebra<S: ProofProtocol, A: AirSchema<Val>>(
-    endpoint_chips: &[&Chip<A, Val>],
+fn finish_algebra<S: ProofProtocol>(
+    external_preprocessing: bool,
     public: &[Val],
     joint: JointAlgebra<Challenge>,
     driver: &mut ProtocolDriver<S>,
@@ -1043,14 +1057,10 @@ where
         ..
     } = joint;
     let started = Instant::now();
-    let registered = endpoint_chips
-        .iter()
-        .map(|c| c.identity())
-        .zip(compile_programs::<A>(endpoint_chips))
-        .collect::<Vec<_>>();
+    let registered = names.iter().cloned().zip(&programs).collect::<Vec<_>>();
     let mut endpoint = registered_endpoint(
         &registered,
-        endpoint_chips.iter().any(|chip| chip.air.external_preprocessed()),
+        external_preprocessing,
         &names,
         &layout,
         &prep,
@@ -1211,12 +1221,8 @@ where
         }
     }
     driver.observe_commitment(data.main_commit.clone());
-    let shape = derive_active_shape(
-        names
-            .iter()
-            .zip(&programs)
-            .zip(&heights)
-            .map(|((n, p), &h)| (n.name().into_owned(), p.main_width, h)),
+    let shape = derive_active_shape_from(
+        names.iter().zip(&programs).zip(&heights).map(|((n, p), &h)| (n.name(), p.main_width, h)),
     )
     .map_err(|_| "terminal active shape")?;
     driver.observe_values(
@@ -1448,7 +1454,6 @@ where
     let mut numerics = backend.seal_algebra(&original, workspace)?;
     let proved = prove_algebra_using(
         config,
-        &chips,
         &chips,
         &prep,
         data,

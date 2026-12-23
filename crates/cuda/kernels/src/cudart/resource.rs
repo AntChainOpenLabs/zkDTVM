@@ -362,7 +362,6 @@ impl CudaContext {
             consumer: Arc::new(CudaStream::new()?),
             transfer: Arc::new(CudaStream::new()?),
             download: Arc::new(CudaStream::new()?),
-            free: Arc::new(CudaStream::new()?),
         };
         capacity.release();
         Ok(session)
@@ -420,7 +419,6 @@ pub struct CudaSession {
     consumer: Arc<CudaStream>,
     transfer: Arc<CudaStream>,
     download: Arc<CudaStream>,
-    free: Arc<CudaStream>,
 }
 
 impl CudaSession {
@@ -593,9 +591,8 @@ impl CudaSession {
         let producer_ok = device_ok && self.producer.synchronize().is_ok();
         let consumer_ok = device_ok && self.consumer.synchronize().is_ok();
         let transfer_ok = device_ok && self.transfer.synchronize().is_ok();
-        let free_ok = device_ok && self.free.synchronize().is_ok();
         let download_ok = device_ok && self.download.synchronize().is_ok();
-        producer_ok && consumer_ok && transfer_ok && download_ok && free_ok
+        producer_ok && consumer_ok && transfer_ok && download_ok
     }
 }
 
@@ -836,31 +833,14 @@ impl CudaPermit {
         &self.session.consumer
     }
 
-    pub fn free_stream(&self) -> &Arc<CudaStream> {
-        &self.session.free
-    }
-
     pub fn recovery_handle(&self) -> CudaRecoveryHandle {
         CudaRecoveryHandle { session: self.session.clone(), report: self.report.clone() }
     }
 
-    pub fn same_stream(left: &CudaStream, right: &CudaStream) -> CudaResult<bool> {
-        Ok(left.device()? == right.device()? && left.as_raw() == right.as_raw())
-    }
-
-    /// The single production retirement primitive.
-    ///
-    /// `enqueue_free` must only null an allocation after its free was accepted
-    /// by CUDA. On failure the caller therefore still owns every not-yet-freed
-    /// allocation. This method poisons admission and synchronizes all session
-    /// streams before returning the original error. If recovery cannot be
-    /// confirmed, [`Self::recovery_synchronized`] is false and the caller must
-    /// leak rather than destruct stream-ordered allocations.
-    pub fn retire_resources(
-        &mut self,
-        order: RetirementOrder,
-        enqueue_free: impl FnOnce(&Arc<CudaStream>) -> CudaResult<()>,
-    ) -> CudaResult<()> {
+    /// Wait for the consumer frontier before admitting another proof.
+    /// On failure, poison admission and recover all streams. Owners must retain
+    /// allocations if `recovery_synchronized` is false.
+    pub fn retire_resources(&mut self, order: RetirementOrder) -> CudaResult<()> {
         debug_assert!(!self.capacity.returned, "returned CUDA permit retired twice");
         self.retirement_attempted = true;
         let _device = match CudaDeviceScope::new(self.device_id()) {
@@ -873,30 +853,21 @@ impl CudaPermit {
 
         if order == RetirementOrder::RecoverProducer {
             self.poison_and_recover();
-            if !self.recovery_synchronized {
-                return Err(super::error::CudaError::new(cudaError_cudaErrorUnknown));
-            }
+            return if self.recovery_synchronized {
+                Ok(())
+            } else {
+                Err(super::error::CudaError::new(cudaError_cudaErrorUnknown))
+            };
         }
 
-        let result = if order == RetirementOrder::ConsumerOrdered {
-            (|| {
-                let retired = CudaEvent::new()?;
-                retired.record(self.consumer_stream())?;
-                if !Self::same_stream(self.consumer_stream(), self.free_stream())? {
-                    self.free_stream().wait_event(&retired)?;
-                }
-                enqueue_free(self.free_stream())?;
-                self.free_stream().synchronize()
-            })()
-        } else {
-            enqueue_free(self.free_stream()).and_then(|()| self.free_stream().synchronize())
-        };
-
+        let result = (|| {
+            let retired = CudaEvent::new()?;
+            retired.record(self.consumer_stream())?;
+            retired.synchronize()
+        })();
         match result {
             Ok(()) => {
-                if order == RetirementOrder::ConsumerOrdered {
-                    self.return_capacity();
-                }
+                self.capacity.release();
                 Ok(())
             }
             Err(error) => {
@@ -915,10 +886,6 @@ impl CudaPermit {
     fn poison_and_recover(&mut self) {
         self.recovery_synchronized = self.recovery_handle().poison_and_recover();
     }
-
-    fn return_capacity(&mut self) {
-        self.capacity.release();
-    }
 }
 
 impl Drop for CudaPermit {
@@ -930,13 +897,38 @@ impl Drop for CudaPermit {
         // cancellation path. Poison first; synchronize before capacity could
         // become visible. A poisoned context never returns this capacity.
         if !self.retirement_attempted {
-            let _ = self.retire_resources(RetirementOrder::RecoverProducer, |_| Ok(()));
+            let _ = self.retire_resources(RetirementOrder::RecoverProducer);
         }
     }
 }
 
 #[cfg(test)]
+// A poisoned CUDA context outlives its last session in the process.
+pub(crate) fn run_poison_test(name: &str, body: fn()) {
+    const CHILD: &str = "ZKDTVM_CUDA_POISON_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        body();
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--include-ignored", "--nocapture"])
+        .env(CHILD, &name)
+        .output()
+        .expect("could not start isolated CUDA test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // libtest also exits successfully when an exact filter matches zero tests.
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line == "running 1 test"),
+        "{name} child exited with {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(test)]
 mod device_tests {
+    use super::run_poison_test;
     use super::{
         super::{
             allocation::DeviceAllocation,
@@ -956,35 +948,11 @@ mod device_tests {
         assert!(count >= 2, "select two CUDA devices for this test");
     }
 
-    // A poisoned CUDA context outlives its last session in the process.
-    fn run_poison_test(test: &str, body: fn()) {
-        const CHILD: &str = "ZKDTVM_CUDA_POISON_TEST_CHILD";
-        let name = format!("cudart::resource::device_tests::{test}");
-        if std::env::var(CHILD).as_deref() == Ok(name.as_str()) {
-            body();
-            return;
-        }
-
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--ignored", "--nocapture"])
-            .env(CHILD, &name)
-            .output()
-            .expect("could not start isolated CUDA test");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        // libtest also exits successfully when an exact filter matches zero tests.
-        assert!(
-            output.status.success() && stdout.lines().any(|line| line == "running 1 test"),
-            "{name} child exited with {}\n{stdout}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
     #[test]
     #[ignore = "requires two explicitly selected CUDA devices; poisons one owned context"]
     fn group_retains_physical_capacity_through_late_sibling_enqueue() {
         run_poison_test(
-            "group_retains_physical_capacity_through_late_sibling_enqueue",
+            "cudart::resource::device_tests::group_retains_physical_capacity_through_late_sibling_enqueue",
             late_enqueue,
         );
     }
@@ -1056,7 +1024,7 @@ mod device_tests {
             drop(output);
         }
         for permit in &mut permits {
-            permit.retire_resources(RetirementOrder::ConsumerOrdered, |_| Ok(())).unwrap();
+            permit.retire_resources(RetirementOrder::ConsumerOrdered).unwrap();
         }
         // Local typed retirement cannot expose the healthy sibling yet.
         assert!(CudaSession::try_reserve_set(&sessions[1..]).unwrap().is_none());
@@ -1088,7 +1056,7 @@ mod device_tests {
         assert!(recv.try_recv().is_ok());
         let group = std::thread::scope(|threads| {
             let admission = threads.spawn(|| CudaSession::reserve_set(&sessions).unwrap());
-            busy.retire_resources(RetirementOrder::ConsumerOrdered, |_| Ok(())).unwrap();
+            busy.retire_resources(RetirementOrder::ConsumerOrdered).unwrap();
             admission.join().unwrap()
         });
         for s in &sessions {
@@ -1107,7 +1075,7 @@ mod device_tests {
             )
             .unwrap();
             assert_eq!(data.to_host_vec_on(permit.consumer_stream()).unwrap(), vec![17, 23]);
-            permit.retire_resources(RetirementOrder::ConsumerOrdered, |_| Ok(())).unwrap();
+            permit.retire_resources(RetirementOrder::ConsumerOrdered).unwrap();
         }
     }
 
@@ -1127,7 +1095,7 @@ mod device_tests {
             let mut other_held = other.acquire().unwrap();
             let mut scope = CudaInFlightScope::new(other_held.recovery_handle());
             assert_eq!(current(), 0);
-            other_held.retire_resources(RetirementOrder::ConsumerOrdered, |_| Ok(())).unwrap();
+            other_held.retire_resources(RetirementOrder::ConsumerOrdered).unwrap();
             scope.complete();
         }
         assert_eq!(current(), 1);
@@ -1141,11 +1109,11 @@ mod device_tests {
                 tx.send(false).unwrap();
                 let mut permit = same.acquire().unwrap();
                 tx.send(true).unwrap();
-                permit.retire_resources(RetirementOrder::ConsumerOrdered, |_| Ok(())).unwrap();
+                permit.retire_resources(RetirementOrder::ConsumerOrdered).unwrap();
             });
             assert!(!rx.recv().unwrap());
             assert!(rx.try_recv().is_err());
-            held.retire_resources(RetirementOrder::ConsumerOrdered, |_| Ok(())).unwrap();
+            held.retire_resources(RetirementOrder::ConsumerOrdered).unwrap();
             assert!(rx.recv().unwrap());
             join.join().unwrap();
         });
@@ -1155,7 +1123,7 @@ mod device_tests {
     #[test]
     #[ignore = "sticky unconfirmed allocator deliberately closes one test context"]
     fn sticky_unconfirmed_storage_survives_foreign_thread_drop() {
-        run_poison_test("sticky_unconfirmed_storage_survives_foreign_thread_drop", foreign_drop);
+        run_poison_test("cudart::resource::device_tests::sticky_unconfirmed_storage_survives_foreign_thread_drop", foreign_drop);
     }
 
     fn foreign_drop() {
