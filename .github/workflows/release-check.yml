@@ -35,9 +35,10 @@ jobs:
       - name: Build host CLI and verifier
         run: |
           cargo xtask check
-          cargo build --release --locked -p zkdtvm-cli -p zkdtvm-verify
+          cargo build --release --locked -p zkdtvm-cli
+          cargo build --release --locked -p zkdtvm-verify
           cargo test --release --locked -p zkdtvm-verifier --lib
-          echo "$PWD/target/release" >> "$GITHUB_PATH"
+          echo "${CARGO_TARGET_DIR:-$PWD/target}/release" >> "$GITHUB_PATH"
       - name: Provision guest toolchain
         run: zkdtvm setup
       - name: Build and execute the patched crypto guest
@@ -87,7 +88,8 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_TEMP/host"
           export ZKDTVM_BUILD_CACHE_DIR="$RUNNER_TEMP/guest-cache"
           export ZKDTVM_AOT_CACHE_DIR="$RUNNER_TEMP/aot"
-          cargo build --release --locked -p zkdtvm-cli -p zkdtvm-verify -p prover --bin zkdtvm --bin zkdtvm-verify --bin inspect-witness
+          cargo build --release --locked -p zkdtvm-cli -p prover --bin zkdtvm --bin inspect-witness
+          cargo build --release --locked -p zkdtvm-verify
           cmake -S crates/runtime/aot/native -B build/aot -DCMAKE_BUILD_TYPE=Release
           cmake --build build/aot --target rv64tox86 --parallel 2
           export PATH="$CARGO_TARGET_DIR/release:$PWD/build/aot:$PATH"
@@ -173,8 +175,9 @@ jobs:
           set -eo pipefail
           cmake -S crates/runtime/aot/native -B build/aot -DCMAKE_BUILD_TYPE=Release
           cmake --build build/aot --target rv64tox86 --parallel 2
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/cuda-target"
           cargo build --release --locked -p zkdtvm-cli --bin zkdtvm
-          export PATH="$PWD/target/release:$PWD/build/aot:$PATH"
+          export PATH="$CARGO_TARGET_DIR/release:$PWD/build/aot:$PATH"
           export ZKDTVM_AOT_CACHE_DIR="$RUNNER_TEMP/aot"
           export ZKDTVM_PREBUILT_ELF_DIR="$RUNNER_TEMP/artifacts/guests"
           RELEASE_TREE=$(bash scripts/release-source.sh --tree)

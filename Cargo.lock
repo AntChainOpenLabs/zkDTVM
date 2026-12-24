@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 
 [[package]]
 name = "adler2"
@@ -97,7 +97,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "aot"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "abi",
  "libc",
@@ -285,7 +285,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "batch-settlement-host"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "batch-settlement-types",
  "bincode",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "batch-settlement-types"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "serde",
 ]
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "blake3-air"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "derive",
  "dt-p3-air",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "cuda-backend"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "blake3-air",
  "cuda-kernels",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "cuda-kernels"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "bindgen",
  "blake3",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "curves"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "abi",
  "ark-bls12-381",
@@ -717,7 +717,7 @@ checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 
 [[package]]
 name = "derive"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "quote",
  "syn 2.0.117",
@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "fibonacci-host"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "aot",
  "clap",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "dt-p3-field",
  "serde",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "prover"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "abi",
  "aot",
@@ -1649,7 +1649,7 @@ dependencies = [
 
 [[package]]
 name = "prover-core"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "abi",
  "bincode",
@@ -1745,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "recursion"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "bincode",
  "blake3-air",
@@ -1871,7 +1871,7 @@ checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
 
 [[package]]
 name = "rv64"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "abi",
  "elf",
@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "rv64-air"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "abi",
  "curves",
@@ -1905,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "rv64-vm"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "abi",
  "blst",
@@ -1932,14 +1932,14 @@ dependencies = [
 
 [[package]]
 name = "sdk-workflows"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "zkdtvm",
 ]
 
 [[package]]
 name = "seal-bake"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "recursion",
 ]
@@ -2242,7 +2242,7 @@ dependencies = [
 
 [[package]]
 name = "tendermint-host"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "bincode",
  "clap",
@@ -2286,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "tendermint-types"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "serde",
  "tendermint",
@@ -2700,7 +2700,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "anyhow",
  "clap",
@@ -2749,7 +2749,7 @@ dependencies = [
 
 [[package]]
 name = "zkdtvm"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "abi",
  "bincode",
@@ -2766,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "zkdtvm-build"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "abi",
  "anyhow",
@@ -2774,13 +2774,15 @@ dependencies = [
  "clap",
  "dirs",
  "libc",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
 ]
 
 [[package]]
 name = "zkdtvm-cli"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "clap",
  "same-file",
@@ -2793,7 +2795,7 @@ dependencies = [
 
 [[package]]
 name = "zkdtvm-guest"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "abi",
  "bincode",
@@ -2809,7 +2811,7 @@ dependencies = [
 
 [[package]]
 name = "zkdtvm-verifier"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "blake3",
  "miniz_oxide",
@@ -2819,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "zkdtvm-verifier-wasm"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "dlmalloc",
  "spin",
@@ -2828,7 +2830,7 @@ dependencies = [
 
 [[package]]
 name = "zkdtvm-verify"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "zkdtvm-verifier",
 ]

@@ -27,7 +27,7 @@ pub enum WarningLevel {
     /// Show all warning messages (default).
     #[default]
     All,
-    /// Suppress non-essential warnings; show only critical stuff.
+    /// Suppress compiler warnings in the CLI and helper warnings in build scripts.
     Minimal,
 }
 
@@ -41,7 +41,8 @@ pub struct BuildArgs {
         long,
         action,
         value_delimiter = ',',
-        help = "Space or comma separated list of features to activate"
+        num_args = 1..,
+        help = "Guest features, e.g. --features a,b or --features \"a b\""
     )]
     /// Guest Cargo features; each entry is forwarded as a feature selection.
     pub features: Vec<String>,
@@ -49,7 +50,7 @@ pub struct BuildArgs {
         long,
         action,
         value_delimiter = ',',
-        help = "Space or comma separated list of extra flags passed to `rustc`"
+        help = "Extra rustc flags, e.g. --rustflags=\"-Copt-level=2 -Cdebuginfo=0\" or --rustflags=-Copt-level=2,-Cdebuginfo=0"
     )]
     /// Additional rustc argument elements, not shell commands. Overrides of the six
     /// fixed production code-generation options are rejected by the compiler-flag policy.

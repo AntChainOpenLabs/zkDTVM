@@ -7,7 +7,7 @@ use std::{
     thread,
 };
 
-use crate::BuildArgs;
+use crate::{BuildArgs, WarningLevel};
 
 const PRODUCTION_CODEGEN_OPTIONS: [&str; 6] = [
     "embed-bitcode=yes",
@@ -160,10 +160,15 @@ pub(crate) fn command_output(mut command: Command, description: &str) -> Result<
 pub(crate) fn execute_command(
     mut command: Command,
     packages: &HashSet<&PackageId>,
+    warnings: WarningLevel,
 ) -> Result<Vec<(String, Utf8PathBuf)>> {
-    // Add necessary tags for stdout and stderr from the command.
+    // With json-render-diagnostics Cargo prints diagnostics directly to stderr.
+    let format = match warnings {
+        WarningLevel::All => "--message-format=json-render-diagnostics",
+        WarningLevel::Minimal => "--message-format=json",
+    };
     let mut child = command
-        .arg("--message-format=json-render-diagnostics")
+        .arg(format)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -191,8 +196,15 @@ pub(crate) fn execute_command(
                 }
             }
             Ok(Message::CompilerMessage(message)) => {
+                if matches!(warnings, WarningLevel::Minimal)
+                    && message.message.level == cargo_metadata::diagnostic::DiagnosticLevel::Warning
+                {
+                    continue;
+                }
                 if let Some(rendered) = message.message.rendered {
                     eprint!("{rendered}");
+                } else {
+                    eprintln!("{}", message.message.message);
                 }
             }
             Ok(Message::TextLine(line)) => eprintln!("[zkdtvm] {line}"),

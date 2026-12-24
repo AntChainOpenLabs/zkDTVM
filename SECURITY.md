@@ -28,8 +28,8 @@ Do not include private keys, credentials, or sensitive third-party data in repor
 2. **Loading or proving does not establish trust.** `Receipt::from_bytes` only parses wire bytes, and `App::prove` returns an unverified `Receipt`. The `zkdtvm prove` CLI performs an extra local self-check before writing output files, which does not replace verification on the receiving side. Before acting on any public output, call `Verifier::verify_receipt`, `Verifier::verify_seal`, `zkdtvm verify`, `zkdtvm-verify`, or the WASM `seal_verify` export with your own trusted `SealKey`.
 3. **Check guest exit status and public outputs.** Every verifier requires guest exit code `0` and checks the public-output digest (`SHA-256` or `BLAKE3`).
    - Receipt verification authenticates the public bytes embedded in the receipt.
-   - Bare Seal verification with expected public bytes checks them directly.
-   - Bare Seal verification without public bytes returns the authenticated `VerifiedSeal.output_digest`; the caller must compare it with its expected digest.
+   - To check a bare Seal against an expected result with either CLI, supply independently obtained public bytes with `zkdtvm verify --key KEY --seal SEAL --public FILE` or `zkdtvm-verify KEY SEAL FILE`. Without this file, CLI success alone does not establish which result the guest produced.
+   - If you have only an expected digest, compare it with the Rust verifier's `VerifiedSeal.output_digest` or bytes `[6..38]` of the WASM success record, using the output hash selected for the trusted key.
 4. **Treat prover-reported cycle counts as unauthenticated metadata.** `Receipt::cycles()` is intended for operational accounting only. When execution cycles are part of an application contract, compare them against an independent execution of the same ELF (`zkdtvm::execute`).
 5. **Ship verifier binaries and catalogs together.** `zkdtvm-verifier` embeds the baked Seal AIR catalog (`seal-air.deflate`) that every `SealKey` commits to. Mismatched verifier and catalog releases fail verification cleanly.
 

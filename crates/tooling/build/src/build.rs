@@ -18,7 +18,7 @@ use crate::{
     command::{
         local::{
             create_local_command, guest_compilation, pinned_metadata, resolve_toolchain_paths,
-            PinnedRust, ToolchainPaths,
+            uses_memory_precompiles, PinnedRust, ToolchainPaths,
         },
         utils::{command_output, execute_command, get_program_build_args},
         TOOLCHAIN_NAME,
@@ -60,7 +60,7 @@ fn execute_build_with_metadata(
 ) -> Result<Vec<(String, Utf8PathBuf)>> {
     let tools = resolve_toolchain_paths(rust)?;
     let compilation = guest_compilation(args, program_metadata, &tools.sysroot)?;
-    let rustflags = &compilation.rustflags;
+    let mut rustflags = compilation.rustflags;
     if build_script {
         println!("cargo:rerun-if-changed={}", tools.clang.path.display());
         for path in guest_inputs(program_metadata, &compilation.reachable) {
@@ -76,8 +76,17 @@ fn execute_build_with_metadata(
     std::fs::write(&target_spec, crate::TARGET_SPEC)?;
     let cargo_args =
         get_program_build_args(args, target_spec.to_str().context("non-UTF-8 target path")?);
-    let cmd = create_local_command(program_dir, program_metadata, &tools, rustflags, &cargo_args)?;
-    let mut target_elf_paths = execute_command(cmd, &compilation.packages)?;
+    let command = |flags: &str| {
+        create_local_command(program_dir, program_metadata, &tools, flags, &cargo_args)
+    };
+    if uses_memory_precompiles(command(&rustflags)?, program_metadata)? {
+        for symbol in ["memcpy", "memmove", "memset"] {
+            rustflags.push_str(&format!("\x1f-C\x1flink-arg=--wrap={symbol}"));
+        }
+    }
+    let warnings = if build_script { WarningLevel::All } else { args.warning_level };
+    let mut target_elf_paths =
+        execute_command(command(&rustflags)?, &compilation.packages, warnings)?;
     target_elf_paths.sort_unstable();
     target_elf_paths.dedup();
     anyhow::ensure!(!target_elf_paths.is_empty(), "build produced no guest ELF binaries");
@@ -92,7 +101,7 @@ fn execute_build_with_metadata(
         &target_elf_paths,
         &exports,
         &tools,
-        rustflags,
+        &rustflags,
         &cargo_args,
     )?;
     Ok(target_elf_paths)

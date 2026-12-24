@@ -70,7 +70,7 @@ zkdtvm-verify --version
 
 # Zero-import no_std WebAssembly verifier
 cargo build --profile wasm-release --locked --target wasm32-unknown-unknown -p zkdtvm-verifier-wasm
-# Artifact: target/wasm32-unknown-unknown/wasm-release/zkdtvm_verifier_wasm.wasm
+# Artifact: ${CARGO_TARGET_DIR:-$PWD/target}/wasm32-unknown-unknown/wasm-release/zkdtvm_verifier_wasm.wasm
 ```
 
 ### Linux x86-64 AOT Translator (`rv64tox86`)
@@ -563,7 +563,8 @@ and recursive verification for the new profile.
 - **Re-bake `seal-air.deflate` and rebuild verifiers**: Adding or removing a `Profile` changes the physical manifest header layout and every application's `SealKey`. Update the affected manifest and AIR versions, including `RECURSION_AIR_REGISTRY_VERSION` in `crates/foundation/protocol/src/revision.rs`. Rebuild the catalog and verifiers, then derive fresh application keys.
   ```bash
   cargo run --release --locked -p seal-bake -- crates/verifier/seal/seal-air.deflate
-  cargo build --release --locked -p zkdtvm-cli -p zkdtvm-verify
+  cargo build --release --locked -p zkdtvm-cli
+  cargo build --release --locked -p zkdtvm-verify
   ```
 - **Test end-to-end with a minimal guest**. In the modified checkout, create `xor-guest/Cargo.toml`:
   ```toml

@@ -1,14 +1,12 @@
 # zkDTVM
 
-zkDTVM is an open-source, general-purpose RISC-V verifiable virtual machine (zkVM) developed by [AntChain OpenLabs](https://openlabs-intl.antdigital.com/home). This unreleased revision proves the execution of `RV64IM` programs using only standard hashing. It produces compact proofs for real-time workloads, including Ethereum block proving, light clients, cross-chain verification, and verifiable off-chain computation.
+zkDTVM is an open-source, general-purpose RISC-V verifiable virtual machine (zkVM) developed by [AntChain OpenLabs](https://openlabs-intl.antdigital.com/home). Version **1.1.0-alpha** proves the execution of `RV64IM` programs using only standard hashing. It produces compact proofs for real-time workloads, including Ethereum block proving, light clients, cross-chain verification, and verifiable off-chain computation.
 
 [OpenLabs Website](https://openlabs-intl.antdigital.com/home) · [GitHub](https://github.com/AntChainOpenLabs) · [X](https://x.com/AntChainOpenLab)
 
 The [technical whitepaper (PDF)](paper/zkDTVM-whitepaper.pdf) describes zkDTVM **1.0.0-alpha (RV32IM)**. In a sample of 10,000 Ethereum mainnet blocks, the 99th-percentile proving time for a single block was 8.26 seconds on one GeForce RTX 5090.
 
 ---
-
-The public [`v1.0.0-alpha` release](https://github.com/AntChainOpenLabs/zkDTVM/tree/v1.0.0-alpha) targets RV32IM. The unreleased RV64 workspace still uses the alpha package versions.
 
 Each proof is a compact, self-contained **Seal** that anyone can check against a single trusted 32-byte **`SealKey`** using the Rust SDK, a standalone command-line verifier, or a dependency-free WebAssembly module.
 
@@ -45,10 +43,10 @@ See [Architecture](docs/architecture.md) for the full pipeline, key derivation, 
 
 ## Quick Start
 
-Start in a trusted RV64 source checkout. Use the same revision for the CLI, guest and SDK. If cloning from GitHub, set `RV64_REF` to the published RV64 branch or tag you trust. The `v1.0.0-alpha` tag targets RV32IM.
+Use the same trusted revision for the CLI, guest and SDK. The command below checks out the RV64 release tag. To try a candidate before the tag is published, set `RV64_REF` to the reviewed branch and confirm its commit before building. The earlier [`v1.0.0-alpha` tag](https://github.com/AntChainOpenLabs/zkDTVM/tree/v1.0.0-alpha) targets RV32IM.
 
 ```bash
-git clone --branch "${RV64_REF:?select a published RV64 ref}" https://github.com/AntChainOpenLabs/zkDTVM.git
+git clone --branch "${RV64_REF:-v1.1.0-alpha}" https://github.com/AntChainOpenLabs/zkDTVM.git
 cd zkDTVM
 ```
 
@@ -140,8 +138,9 @@ RELEASE_TREE=$(bash scripts/release-source.sh "$OUT/zkdtvm.tar")
 mkdir "$OUT/source"
 tar xf "$OUT/zkdtvm.tar" -C "$OUT/source"
 cd "$OUT/source"
+export CARGO_TARGET_DIR="$OUT/host"
 cargo build --release --locked -p zkdtvm-cli
-export PATH="$PWD/target/release:$PATH"
+export PATH="$CARGO_TARGET_DIR/release:$PATH"
 zkdtvm setup
 ```
 

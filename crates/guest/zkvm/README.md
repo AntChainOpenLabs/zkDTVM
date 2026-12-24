@@ -4,7 +4,7 @@ RV64IM guest entrypoint, allocator, host I/O, `HINT_ORACLE` client, and cryptogr
 
 ## Usage
 
-Define a guest entrypoint with `zkdtvm_guest::entrypoint!(main)`, read inputs via `zkdtvm_guest::io::read_vec` / `read`, and commit public outputs via `zkdtvm_guest::io::commit_slice` / `commit`.
+Define a guest entrypoint with `zkdtvm_guest::entrypoint!(main)`. Use `zkdtvm_guest::io::read_vec` and `zkdtvm_guest::io::commit_slice` for raw bytes. Enable the `codec` feature on `zkdtvm-guest` to use the typed `io::read` and `io::commit` functions.
 
 The macro exports a C ABI `main`. ECALL validates all 64 bits of `t0`. Zero-extend the u32 selector, keep bits 9–15 clear and use an immediate in bits 16–31 only where defined. Pass zero in reserved argument slots. `syscall_blake2b_rounds` performs BLAKE2F compression. Callers handle message framing and finalization.
 

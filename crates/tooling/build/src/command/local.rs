@@ -526,16 +526,6 @@ fn guest_compilation_with_homes<'a>(
                 .then_some(&dependency.pkg)
         }));
     }
-    if metadata.packages.iter().any(|package| {
-        package.name == "zkdtvm-guest"
-            && reachable.contains(&package.id)
-            && nodes[&package.id].features.iter().any(|feature| feature == "memory-precompiles")
-    }) {
-        // The guest target links through rust-lld directly.
-        for symbol in ["memcpy", "memmove", "memset"] {
-            flags.push_str(&format!("\x1f-C\x1flink-arg=--wrap={symbol}"));
-        }
-    }
     // Rust metadata can retain the artifact/output directory even when every source path is
     // remapped.  Since `target_directory` follows an outer `CARGO_TARGET_DIR`, omitting this
     // mapping makes otherwise identical checkouts produce different dependency metadata and,
@@ -593,6 +583,34 @@ fn guest_compilation_with_homes<'a>(
         flags.push_str(&format!("{}={stable}", root.display()));
     }
     Ok(GuestCompilation { rustflags: flags, packages, reachable })
+}
+
+/// Workspace metadata merges features across members. Ask the pinned Cargo for the
+/// target units of this exact build, excluding build dependencies compiled for the host.
+pub(crate) fn uses_memory_precompiles(
+    mut command: Command,
+    metadata: &cargo_metadata::Metadata,
+) -> Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct UnitGraph {
+        units: Vec<Unit>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Unit {
+        pkg_id: PackageId,
+        platform: Option<String>,
+        features: Vec<String>,
+    }
+
+    command.args(["-Zunstable-options", "--unit-graph"]);
+    let graph: UnitGraph =
+        serde_json::from_str(&command_output(command, "cargo build --unit-graph")?)
+            .context("invalid guest build unit graph")?;
+    Ok(graph.units.iter().any(|unit| {
+        unit.platform.is_some()
+            && unit.features.iter().any(|feature| feature == "memory-precompiles")
+            && metadata.packages.iter().any(|p| p.id == unit.pkg_id && p.name == "zkdtvm-guest")
+    }))
 }
 
 /// Get the command to build the program locally.

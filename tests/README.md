@@ -6,7 +6,7 @@ RISC-V guest toolchain.
 
 The independent `guests` workspace contains test guest source. Build the
 ELFs with `cargo xtask build-guests`. By default this writes to
-`target/guest-elfs` under the workspace root. To reuse a build, point
+`guest-elfs` under Cargo's target directory. To reuse a build, point
 `ZKDTVM_PREBUILT_ELF_DIR` at the output directory. It contains separate
 `minimal` and `minimal-blake3` artifacts. The host `e2e` workspace builds
 missing artifacts on demand when this variable is unset.
@@ -16,10 +16,10 @@ Use a trusted build of all ten generic guests. The execution suite checks frames
 At the Hart layer, `request_closure` checks physical request closure and requires `internal-modes`. The same command also runs `hint_keccak`, which can run without that feature. It proves hash guest case 2 and verifies the Hart proof against independently computed Keccak output.
 
 ```bash
-export ZKDTVM_PREBUILT_ELF_DIR="$PWD/target/guest-elfs"
+export ZKDTVM_PREBUILT_ELF_DIR="${CARGO_TARGET_DIR:-$PWD/target}/guest-elfs"
 cargo test --release --locked --manifest-path tests/e2e/Cargo.toml --test execution --test cpu_seal -- --test-threads=1
 cargo test --release --locked --manifest-path tests/e2e/Cargo.toml --features internal-modes --test request_closure --test hint_keccak
-elf="$PWD/target/guest-elfs/minimal"
+elf="$ZKDTVM_PREBUILT_ELF_DIR/minimal"
 RV64_TEST_ELF="$elf" cargo test --release --locked -p rv64 --test elf64 -- --ignored
 unset ZKDTVM_TEST_AOT_INPUT
 ZKDTVM_TEST_AOT_ELF="$elf" cargo test --release --locked -p aot --test rv64 --test window -- --include-ignored --test-threads=1

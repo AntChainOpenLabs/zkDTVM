@@ -1,9 +1,27 @@
 # Changelog
 
-## Unreleased
+## 1.1.0-alpha — 2026-12-24
 
-- Move guest execution and proving to RV64IM/LP64 and use `rv64tox86` for ahead-of-time execution on Linux x86-64.
-- Add a BLAKE2F compression precompile for RV64 Guests with CPU and CUDA proving paths.
+### Migrating from 1.0.0-alpha
+
+- Guest execution and proving now target **RV64IM** with the LP64 ABI. Rebuild RV32 guests as little-endian ELF64 executables using the bundled `riscv64im-antchain-zkvm-elf` target. Review any assumptions about pointer and `usize` widths.
+- Build the guest, CLI and SDK from the same tag. Derive a fresh trusted `SealKey` for each rebuilt ELF and output hash, and update the keys pinned by verifiers. See the [Quick Start](README.md#quick-start).
+- On Linux x86-64, replace `rv2x86` with [`rv64tox86`](docs/user-guide.md#linux-x86-64-aot-translator-rv64tox86) for ahead-of-time execution.
+
+### Execution and proving
+
+- Add BLAKE2F compression through `syscall_blake2b_rounds` with CPU and CUDA proving support.
+- Route Keccak permutations through the RV64 precompile with the updated `sha3` 0.10.8 guest patch.
+- Adapt CUDA proving to available host memory and device workspace capacity.
+
+### Builds and verification
+
+- Add [release scripts](README.md#release-guest-identity) to archive the source tree and verify ten guest builds against a separately retained manifest.
+- Select memory wrappers from the guest being built, so another workspace member can enable `memory-precompiles` without breaking the selected guest's link.
+- Accept space- or comma-separated feature and Rust flag lists in the CLI. Make `--warning-level minimal` suppress compiler warnings while preserving errors.
+- Accept key filenames beginning with `0x` or `zkdt:` in both verification tools. Complete key literals still take precedence over filenames.
+- Build the standalone verifier separately from the prover and honor external `CARGO_TARGET_DIR` paths in release and test instructions.
+- Raise the Tendermint guest's minimum `time` version to 0.3.47 and lock it to 0.3.55.
 
 ## 1.0.0-alpha
 

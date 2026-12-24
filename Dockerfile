@@ -36,7 +36,9 @@ RUN cmake -S crates/runtime/aot/native -B /tmp/rv64tox86 -DCMAKE_BUILD_TYPE=Rele
 
 # Link against the CUDA driver stub at build time. The host supplies the driver at runtime.
 RUN LIBRARY_PATH="$CUDA_HOME/lib64/stubs" cargo build --release --locked \
-        -p zkdtvm-cli -p zkdtvm-verify --no-default-features --features zkdtvm-cli/cuda
+        -p zkdtvm-cli --no-default-features --features zkdtvm-cli/cuda
+# Keep prover features out of the standalone verifier's dependency graph.
+RUN cargo build --release --locked -p zkdtvm-verify
 RUN mkdir -p /usr/local/share/doc/whir-pcs \
     && cp "$CARGO_HOME"/git/checkouts/whir-pcs-*/*/LICENSE-* /usr/local/share/doc/whir-pcs/
 

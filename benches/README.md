@@ -62,7 +62,7 @@ and pass its path.
 
 ```sh
 cargo build --release --locked -p zkdtvm-verify
-cargo xtask bench run --suite smoke --verifier-bin target/release/zkdtvm-verify
+cargo xtask bench run --suite smoke --verifier-bin "${CARGO_TARGET_DIR:-$PWD/target}/release/zkdtvm-verify"
 ```
 
 The summary uses formal samples and reports the largest Seal size at each

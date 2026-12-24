@@ -12,13 +12,8 @@ use crate::{
 };
 
 pub fn read_key(argument: &Path) -> Result<SealKey, Box<dyn core::error::Error>> {
-    if let Some(text) = argument.to_str() {
-        if text.starts_with("zkdt:")
-            || text.starts_with("0x")
-            || (text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        {
-            return Ok(text.parse()?);
-        }
+    if let Some(key) = argument.to_str().and_then(|text| text.parse::<SealKey>().ok()) {
+        return Ok(key);
     }
     let raw = read_bounded(File::open(argument)?, 128)?;
     match <[u8; 32]>::try_from(raw.as_slice()) {
@@ -84,6 +79,17 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    #[test]
+    fn prefixed_key_filename_is_read_as_a_path() {
+        let filename = alloc::format!("0x{:x}.key", std::process::id());
+        let path = Path::new(&filename);
+        let key = SealKey::from_bytes([0x42; 32]);
+        let mut file = File::create_new(path).unwrap();
+        let _cleanup = RemoveOnDrop(path.to_path_buf());
+        std::io::Write::write_all(&mut file, key.to_string().as_bytes()).unwrap();
+        assert_eq!(read_key(path).unwrap(), key);
     }
 
     #[test]

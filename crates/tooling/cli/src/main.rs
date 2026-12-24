@@ -76,7 +76,15 @@ fn main() -> Result {
             Ok(())
         }
         #[cfg(feature = "build")]
-        Command::Build(args) => {
+        Command::Build(mut args) => {
+            // Only CLI list values need splitting. SDK callers supply individual arguments.
+            for list in [&mut args.features, &mut args.rustflags] {
+                *list = list
+                    .iter()
+                    .flat_map(|s| s.split_ascii_whitespace())
+                    .map(str::to_owned)
+                    .collect();
+            }
             for (name, path) in zkdtvm_build::execute_build_program(&args, None)? {
                 println!("{name}: {path}");
             }

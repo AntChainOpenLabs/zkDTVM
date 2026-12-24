@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 
 [[package]]
 name = "batch-settlement-program"
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "batch-settlement-types"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "serde",
 ]
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "zkdtvm-guest"
-version = "1.0.0-alpha"
+version = "1.1.0-alpha"
 dependencies = [
  "abi",
  "bincode",

@@ -11,6 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified by the zkDTVM contributors to use the guest ABI memory limit
+// and handle zero-size allocations with the embedded allocator.
 
 /// Exclusive byte end of the guest allocator address range.
 pub const MAX_MEMORY: usize = abi::consts::GUEST_MEMORY_LIMIT;
